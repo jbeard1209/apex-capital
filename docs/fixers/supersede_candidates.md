@@ -152,3 +152,12 @@ rerun-job rows for the ML loop: `loop-sig-a9c8bd129799` and `loop-sig-2733dd4cbc
 11-27. Both jobs ran on their own (`logs/ml_improve_20261127.log` 06:30Z, `logs/ml_feature_drift.log`
 20:19Z), so the reruns do nothing. `grep -c RERUN_REPEAT_WINDOW_DAYS board_dispatch.py` on the VM
 is still 0: #86 is not deployed.
+
+## specialist-fixer-run 2026-11-28 ~23:45Z (read-only on the VM; stamp d8b4986, deployed 2026-11-25 21:43Z)
+
+No code fix and nothing claimed. Precondition held. 130 open rows (queued/needs_human, not
+chairman, not escalated) in 24 groups. No row has `queued_at` or `dispatched_at` after the
+11-27 20:19Z filings already recorded at ~05:45Z today (Saturday: no pipeline run). The 22:10Z
+stamps on loop rows are `last_reseen_at` refreshes only. `grep -c RERUN_REPEAT_WINDOW_DAYS
+board_dispatch.py` on the VM is still 0 (#86 not deployed). Every open group in risk, ops,
+wiring, fe, research and kalshi has an open fixer PR or a recorded check above.
