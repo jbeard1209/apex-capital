@@ -161,3 +161,12 @@ chairman, not escalated) in 24 groups. No row has `queued_at` or `dispatched_at`
 stamps on loop rows are `last_reseen_at` refreshes only. `grep -c RERUN_REPEAT_WINDOW_DAYS
 board_dispatch.py` on the VM is still 0 (#86 not deployed). Every open group in risk, ops,
 wiring, fe, research and kalshi has an open fixer PR or a recorded check above.
+
+## specialist-fixer-run 2026-11-29 ~11:45Z (read-only on the VM; stamp d8b4986, deployed 2026-11-25 21:43Z)
+
+No code fix and nothing claimed. Precondition held (`fixer_routing.py` present, 1 `def claim`).
+Same 24 groups as the 11-28 ~23:45Z run. No row has `queued_at` or `dispatched_at` after
+2026-11-28T23:00Z (Sunday: no pipeline run). `grep -c RERUN_REPEAT_WINDOW_DAYS board_dispatch.py`
+on the VM is still 0 (#86 not deployed). Every open group in risk, ops, wiring, fe, research
+and kalshi has an open fixer PR or a recorded check above. The backlog now waits on merges and
+a deploy (Jack's call), not on fixer runs.
