@@ -91,3 +91,44 @@ Backup before claim: VM `data/cit_implementation_queue.before-fixer-claim.<UTC s
 The PT-collision row's second half ("PROCESS_IMPROVEMENT unrouted") is not fixed: PT proposals go to
 `rd_pod_pending.json` → `rd_pod_board` → `rd_pod_approved.json`, and no executor reads
 `rd_pod_approved.json`. Whether R&D pod approvals should reach `board_dispatch` is a design call.
+
+## specialist-fixer-run 2026-11-29 (read-only checks on the VM, ~15:45-16:20Z; VM at d8b4986, deployed 2026-11-25)
+
+No code fix this run. Every open group in risk, ops, wiring, fe, research and kalshi already has an
+open fixer PR (#64-#98) or a recorded check above. `main.py` and `alpaca_trader.py` md5 on the VM
+match `origin/main`; the CRITICAL `PHM-20261124190050-PROD` row is merge-to-deploy lag (VM d8b4986,
+main fcda389), which is Jack's deploy call, not a fixer fix.
+
+**New: why the FE stale-cron loops come back under new signatures.** `loop-sig-d0c9c8eebabc`
+(FE CIT agent) and `loop-sig-d768c57533e8` (FE watchlist monitor) were filed 2026-11-27, twins of
+`loop-sig-21837bc97ded` / `loop-sig-e890ba6a27c3`. The detector stopped raising them in September:
+`_CRON_LOG_CHECKS` in `apex_system_cit_agent.py` (VM md5 = main) no longer lists either job, and
+`fe_watchlist_monitor.py` does not exist on the VM. The problem_lifecycle entries still read
+`present: True, last_seen 2026-11-29T12:55Z, kinds ['chairman']` because four July rows in VM
+`data/chairman_action_required.json` are still `awaiting_chairman`:
+`apex-sys-cit-20260730-2145-cron_job_stale_on_we-{8a903d,cfaeda}` and
+`apex-sys-cit-20260827-1300-..-8a903d`, `apex-sys-cit-20260731-1421-..-cfaeda`. Their mirrors in
+`chairman_decision_queue.json` are `resolved_upstream` ("cron check misdirected globs fixed
+2026-09-24", autoresolve sweep 2026-10-05). Nothing re-observes them as cleared, because the check
+that would have closed them (`chairman_queue.resolve`) was removed with the job. So the sentinel sees
+a 0x-resolved problem that never goes away and files a fresh `[LOOP]` row each time.
+
+Scale (VM, today): 209 of 231 open `chairman_action_required` rows are already closed in the
+Chairman's inbox (113 `resolved_upstream`, 76 `escalated_to_board`, 20 `resolved`). 71 of them are
+the 2026-10-05 autoresolve sweep. `reclose_stale_reopened.py` (dry run) closes 0 of them: its
+evidence rule needs a same-id closed record in `chairman_resolved_archive.json`, and an inbox-only
+close never writes one.
+
+Not fixed here, because it decides which file is authoritative for a Chairman decision: should a
+close in `chairman_decision_queue.json` (Chairman, proxy, or authorized autoresolve) close the
+upstream `chairman_action_required.json` row it mirrors? Today only the reverse direction exists
+(`chairman_decision_sla._close_resolved_upstream`). The 76 `escalated_to_board` rows need the
+board verdict to travel the same way. Until that is decided, the FE / ML stale-cron loop rows stay
+`needs_human` and will keep reappearing under new signatures.
+
+| Row(s) | Premise | Check | Verdict |
+|---|---|---|---|
+| `loop-sig-d0c9c8eebabc`, `loop-sig-d768c57533e8` | FE CIT / FE watchlist cron stale | detector no longer checks either; FE CIT has 0 crontab lines; watchlist script absent | false as a cron problem; kept alive by the inbox/upstream split above |
+| `PHM-20261124190050-PROD` | VM stale | deploy_stamp d8b4986 (11-25); main fcda389; main.py/alpaca_trader.py md5 match | true but lag, Jack's deploy call |
+| `job-failure-3f4f9ec2aa16` (ml, not in this run's areas) | ml_research_team_leader crash | `unsupported format character` 72x in its log, but the 2026-11-29 07:00 run completed in 17.4s | recurrent; ML area, not worked |
+| `COUNCIL-HR-etf_picks-20261123120002` | ETF pod 0 picks | PR #96 notes the bear/VIX-28 tape still triggers the exit by design | true, market-driven, not a code defect |
