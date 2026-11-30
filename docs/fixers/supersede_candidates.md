@@ -151,3 +151,13 @@ All three are the same mechanism recorded on 2026-11-29: the lifecycle entries r
 `resolved_upstream` or `escalated_to_board`. Superseding the loop rows will not stop them: the
 sentinel re-files under a new signature while those upstream rows stay open. The fix is the
 design call recorded on 2026-11-29 (which file is authoritative for a Chairman close).
+
+## specialist-fixer-run 2026-11-30 evening (read-only checks on the VM, ~21:10-21:20Z; VM at d8b4986)
+
+No code fix this run. Five rows were filed since the 03:25Z run; every other open group is unchanged
+and covered by the records above or an open fixer PR.
+
+| Row(s) | Premise | Check | Verdict |
+|---|---|---|---|
+| `PHM-20261130153003-PROD` (CRITICAL, routed `fallback:unrouted`) | VM runs stale code | `deploy_stamp.json` d8b4986 (11-25); main fcda389. md5 on VM vs `origin/main`: `job_failure_monitor.py` 9a01e1f5… vs e721ff1d…, `ml_data_watchdog.py` f6a35829… vs fe7ee6bc… (PR #99 not deployed) | true, deploy lag: Jack's call. PR #87 routes this row to ops once merged |
+| `LT-135855`, `LT-161147`, `LT-180423`, `LT-202638` `-loss_no_attribution` | no current loss attribution | same problem as risk `LO-20261118201625-unexplained_loss`; a written attribution is a board/Chairman judgment. Re-filing every run stops with PR #76; routing to risk with PR #87 | not a fixer row |
