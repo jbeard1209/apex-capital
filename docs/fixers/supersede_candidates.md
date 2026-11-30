@@ -132,3 +132,22 @@ board verdict to travel the same way. Until that is decided, the FE / ML stale-c
 | `PHM-20261124190050-PROD` | VM stale | deploy_stamp d8b4986 (11-25); main fcda389; main.py/alpaca_trader.py md5 match | true but lag, Jack's deploy call |
 | `job-failure-3f4f9ec2aa16` (ml, not in this run's areas) | ml_research_team_leader crash | `unsupported format character` 72x in its log, but the 2026-11-29 07:00 run completed in 17.4s | recurrent; ML area, not worked |
 | `COUNCIL-HR-etf_picks-20261123120002` | ETF pod 0 picks | PR #96 notes the bear/VIX-28 tape still triggers the exit by design | true, market-driven, not a code defect |
+
+## specialist-fixer-run 2026-11-30 (read-only checks on the VM, ~03:15-03:25Z; VM at d8b4986)
+
+No code fix this run. Three rows were filed since the 2026-11-29 run (all 2026-11-30T00:12Z); every
+other open group is unchanged and covered by the records above or an open fixer PR.
+
+| Row(s) | Premise | Check | Verdict |
+|---|---|---|---|
+| `loop-sig-7f729b188e4b`, `loop-sig-c908c7cdf23c` (fe) | EDGAR cache 21/84 and 84/84 files older than 30d | `check_edgar_cache` reads `_EDGAR_CACHE_DIR = data/fe_fundamentals_cache` (VM md5 = main). On the VM: 899 files, `find -mtime +30` = 0, 783 written 2026-11-30. (`data/edgar_cache/`, a different dir, is empty since 08-24 and nothing checks it.) | false today, supersede |
+| `loop-sig-f603ffc9385e` (ops) | Portfolio risk dashboard log missing | twin of `loop-sig-3616daec9161` (recorded 2026-11-19): 0 crontab lines, script present | true as "never scheduled"; schedule-or-retire is a VM deploy, Jack's call |
+
+All three are the same mechanism recorded on 2026-11-29: the lifecycle entries read
+`kinds ['chairman'], present True, times_resolved 0`, kept open by July–September rows still
+`awaiting_chairman` in VM `chairman_action_required.json` (`apex-sys-cit-20260730-2145-edgar_cache_partiall`,
+`-20260731-1840-…`, `-20260801-1300-…`, `-20260904/0910/0911/0916-1300-…`, and
+`apex-sys-cit-2026073{0-2145,1-1421}-cron_job_stale_on_we-022107`) whose inbox mirrors are
+`resolved_upstream` or `escalated_to_board`. Superseding the loop rows will not stop them: the
+sentinel re-files under a new signature while those upstream rows stay open. The fix is the
+design call recorded on 2026-11-29 (which file is authoritative for a Chairman close).
