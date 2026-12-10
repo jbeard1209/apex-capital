@@ -11339,6 +11339,240 @@ class TestVMStateMonitor(unittest.TestCase):
                         "vm_state_monitor imports this; it must exist")
 
 
+class TestKalshiRealMoneyGates(unittest.TestCase):
+    """M04 (2026-12-10). The copy-trader spends real money, and until this audit
+    no test touched its dollar caps, price band, halt file or loss breaker.
+
+    Every path is moved into a temp dir, the exchange is a fake, and no test
+    can reach the network."""
+
+    def setUp(self):
+        import tempfile
+        from unittest import mock
+        from datetime import datetime, timezone
+        import kalshi_client as kc
+        import kalshi_copytrade as ct
+        self.ct, self.kc, self.mock = ct, kc, mock
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        d = self.dir = Path(tmp.name)
+        self.now = datetime(2026, 12, 10, 12, 0, tzinfo=timezone.utc)
+        for mod, name, val in (
+                (ct, "CONFIG_FILE", d / "config.json"), (ct, "STATE_FILE", d / "state.json"),
+                (ct, "LEDGER_FILE", d / "ledger.jsonl"), (ct, "HALT_FILE", d / "halted"),
+                (ct, "ARM_FILE", d / "arm_copy"), (ct, "LOCK_FILE", d / "run.lock"),
+                (ct, "SPEND_LOCK_FILE", d / "spend.lock"), (kc, "ARM_FILE", d / "arm_account"),
+                (kc, "env_name", lambda: "live"),
+                (ct, "settle_time", lambda t, cache: self.now),
+                (ct, "game_state", lambda m, cache: ("clear", "test"))):
+            p = mock.patch.object(mod, name, val)
+            p.start()
+            self.addCleanup(p.stop)
+        self.cfg = dict(ct.DEFAULTS, leaders=["lead"], per_trade_usd=1.0, per_day_usd=3.0)
+        self.sent = []
+
+    # ------------------------------------------------------------- helpers --
+
+    def _arm(self):
+        for p in (self.ct.ARM_FILE, self.kc.ARM_FILE):
+            p.write_text(json.dumps({"env": "live", "armed": True}))
+
+    def _fill(self, i, ticker, price=0.40, side="yes"):
+        return {"trade_id": "t%d" % i, "taker_nickname": "lead", "taker_side": side,
+                "taker_action": "buy", "price_dollars": "%.2f" % price,
+                "create_date": self.now.isoformat(), "count_fp": "100", "ticker": ticker}
+
+    def _place(self, **kw):
+        self.sent.append(kw)
+        return {"order_id": "o", "fill_count": str(kw["count"])}
+
+    def _poll(self, fills, place=None):
+        state = {"seen": {}, "initialised": ["lead"], "polled_leaders": ["lead"]}
+        feed = {"trades": list(reversed(fills))}
+        return self.ct.poll_once(self.cfg, state, now=self.now, fetch=lambda n: feed,
+                                 place=place or self._place)
+
+    # ------------------------------------------------------------------ F1 --
+
+    def test_price_band_edges_are_in_and_one_cent_past_is_out(self):
+        for side, price, want in (("yes", 0.85, "order"), ("yes", 0.86, "skip"),
+                                  ("yes", 0.15, "order"), ("yes", 0.14, "skip"),
+                                  ("no", 0.15, "order"), ("no", 0.14, "skip"),
+                                  ("no", 0.85, "order"), ("no", 0.86, "skip")):
+            got = self.ct.decide(self._fill(1, "M", price, side), "lead", self.cfg, 0.0,
+                                 now=self.now)
+            self.assertEqual(got["action"], want, (side, price, got.get("reason")))
+
+    def test_one_dollar_per_market_however_many_fills(self):
+        self._arm()
+        rows = self._poll([self._fill(i, "M") for i in range(6)])
+        spent = sum(r.get("cost_usd", 0) for r in rows if r["status"] == "placed")
+        self.assertEqual(len(rows), 6)
+        self.assertGreater(spent, 0)
+        self.assertLessEqual(spent, 1.0)
+
+    def test_three_dollars_per_day_across_markets(self):
+        self._arm()
+        rows = self._poll([self._fill(i, "M%d" % i) for i in range(10)])
+        spent = sum(r.get("cost_usd", 0) for r in rows if r["status"] == "placed")
+        self.assertGreater(spent, 2.0)
+        self.assertLessEqual(spent, 3.0)
+        self.assertTrue(any("daily cap" in r.get("reason", "") for r in rows))
+
+    def test_an_unknown_order_outcome_still_uses_up_the_cap(self):
+        row = {"status": "error", "ticker": "M", "at": self.now.isoformat(),
+               "cost_usd": 0.9, "count": 2}
+        for error, charged in (("TimeoutError: timed out", 0.9),
+                               ("URLError: <urlopen error reset>", 0.9),
+                               ("KalshiOrderRejected: HTTP 504 on POST", 0.9),
+                               ("KalshiOrderRejected: HTTP 400 insufficient_balance", 0.0),
+                               ("KalshiNotArmed: no", 0.0)):
+            rows = [dict(row, error=error)]
+            self.assertEqual(self.ct.spent_today(rows, now=self.now, live=True), charged, error)
+            self.assertEqual(self.ct.market_spent("M", rows, live=True), charged, error)
+            self.assertEqual(self.ct.market_contracts("M", rows, live=True),
+                             2.0 if charged else 0.0, error)
+            self.assertEqual(self.ct.spent_today(rows, now=self.now, live=False), 0.0)
+
+    def test_a_timed_out_order_is_not_retried_into_the_same_market(self):
+        self._arm()
+
+        def times_out(**kw):
+            self.sent.append(kw)
+            raise TimeoutError("timed out")
+        self._poll([self._fill(i, "M") for i in range(3)], place=times_out)
+        self.assertEqual(len(self.sent), 1)
+
+    # ------------------------------------------------------------------ F2 --
+
+    def test_halt_file_stops_the_next_cycle(self):
+        self._arm()
+        self.assertEqual(self.ct.armed(), (True, ""))
+        self.ct.HALT_FILE.write_text("{}")
+        rows = self._poll([self._fill(1, "M")])
+        self.assertEqual(self.sent, [])
+        self.assertEqual([r["status"] for r in rows], ["paper"])
+
+    def test_three_order_errors_halt_within_the_same_pass(self):
+        self._arm()
+
+        def rejects(**kw):
+            self.sent.append(kw)
+            raise self.kc.KalshiOrderRejected("HTTP 400 no")
+        self._poll([self._fill(i, "M%d" % i) for i in range(6)], place=rejects)
+        self.assertEqual(len(self.sent), 3)
+        self.assertTrue(self.ct.HALT_FILE.exists())
+
+    def test_timeouts_across_markets_also_halt(self):
+        self._arm()
+
+        def times_out(**kw):
+            self.sent.append(kw)
+            raise TimeoutError("timed out")
+        self._poll([self._fill(i, "M%d" % i) for i in range(6)], place=times_out)
+        self.assertEqual(len(self.sent), 3)
+        self.assertTrue(self.ct.HALT_FILE.exists())
+
+    def _breaker(self, loss_usd, opened_days_ago, settled_days_ago):
+        """Run the Manager over one settled-NO position; True if it halted."""
+        from datetime import timedelta
+        import kalshi_copytrade_manager as mgr
+        import kalshi_copytrade_scout as sc
+        import kalshi_weather_edge as wx
+        price = 0.5
+        n = int(round(loss_usd / price))
+        self.ct.HALT_FILE.unlink(missing_ok=True)
+        self.ct.LEDGER_FILE.write_text(json.dumps({
+            "status": "placed", "ticker": "M", "side": "bid", "price": price,
+            "count": n, "fill_count": n, "leader": "lead",
+            "at": (self.now - timedelta(days=opened_days_ago)).isoformat()}) + "\n")
+        self.ct.STATE_FILE.write_text("{}")
+        self.ct.CONFIG_FILE.write_text(json.dumps({"per_trade_usd": 1, "per_day_usd": 3}))
+        market = {"result": "no", "settlement_ts":
+                  (self.now - timedelta(days=settled_days_ago)).isoformat()}
+        with self.mock.patch.object(mgr, "STATE_FILE", self.dir / "mgr_state.json"), \
+                self.mock.patch.object(mgr, "REPORT_FILE", self.dir / "mgr_report.json"), \
+                self.mock.patch.object(sc, "REPORT_FILE", self.dir / "scout.json"), \
+                self.mock.patch.object(mgr, "_market", lambda t, cache: market), \
+                self.mock.patch.object(wx, "health", lambda now: []):
+            mgr.run_check(now=self.now, send_urgent=lambda *a, **k: True,
+                          send_digest=lambda **k: True, rescout=lambda: None)
+        return self.ct.HALT_FILE.exists()
+
+    def test_breaker_writes_the_halt_file_past_six_dollars(self):
+        self.assertTrue(self._breaker(7.0, 1, 0))
+        self.assertFalse(self._breaker(5.0, 1, 0))
+
+    def test_breaker_counts_a_loss_for_seven_days_after_it_settles(self):
+        self.assertTrue(self._breaker(7.0, 20, 1),
+                        "a position held 3 weeks that lost yesterday must still count")
+        self.assertFalse(self._breaker(7.0, 20, 9))
+
+    # ------------------------------------------------------------------ F3 --
+
+    def test_no_live_order_unless_both_arm_files_say_live(self):
+        yes = json.dumps({"env": "live", "armed": True})
+        demo = json.dumps({"env": "demo", "armed": True})
+        for account, copier in ((None, None), (yes, None), (None, yes), (yes, demo),
+                                (demo, yes), (yes, "not json")):
+            for path, body in ((self.kc.ARM_FILE, account), (self.ct.ARM_FILE, copier)):
+                path.unlink(missing_ok=True)
+                if body is not None:
+                    path.write_text(body)
+            self.assertFalse(self.ct.armed()[0], (account, copier))
+            self._poll([self._fill(1, "M")])
+        self.assertEqual(self.sent, [])
+
+    def test_no_code_writes_an_arm_file(self):
+        import re
+        writes = re.compile(
+            r"(?<![A-Z_])(?:MIRROR_)?ARM_FILE\.(?:write_text|write_bytes|touch|open\(\s*['\"][wa])"
+            r"|_write_json\(\s*(?:\w+\.)?(?:MIRROR_)?ARM_FILE\b")
+        files = [p for p in Path(__file__).resolve().parent.glob("*.py")
+                 if not p.name.startswith("test_") and "ARM_FILE" in p.read_text(errors="ignore")]
+        self.assertGreaterEqual(len(files), 4)
+        self.assertEqual([p.name for p in files if writes.search(p.read_text())], [])
+
+    # ------------------------------------------------------ liveness + scout --
+
+    def test_poll_once_reports_only_the_feeds_it_could_read(self):
+        def fetch(name):
+            if name == "broken":
+                raise OSError("down")
+            return {"trades": [], "visibility_state": "hidden" if name == "private" else "ok"}
+        read = set()
+        self.ct.poll_once(dict(self.cfg, leaders=["broken", "private", "open"]), {},
+                          now=self.now, fetch=fetch, place=self._place, read=read)
+        self.assertEqual(read, {"open"})
+
+    def test_following_nobody_sends_no_heartbeat(self):
+        self.ct.CONFIG_FILE.write_text(json.dumps({"leaders": []}))
+        with self.mock.patch("liveness.beat") as beat:
+            self.ct.run_for(0.05)
+        beat.assert_not_called()
+
+        def reads_one(cfg, state, cash=None, read=None):
+            read.add("lead")
+            return []
+        with self.mock.patch.object(self.ct, "poll_once", reads_one), \
+                self.mock.patch("liveness.beat") as beat:
+            self.ct.run_for(0.05)
+        beat.assert_called_once_with("kalshi_copy_trader", 0, 0)
+
+    def test_a_scout_dry_run_leaves_the_report_the_alarm_reads(self):
+        import kalshi_copytrade_scout as sc
+        report = self.dir / "scout.json"
+        board = [{"nickname": "x", "value": 1.0}]
+        graded = {"nickname": "x", "eligible": False, "fails": ["trades hidden"]}
+        with self.mock.patch.object(sc, "REPORT_FILE", report), \
+                self.mock.patch.object(sc, "leaderboard", lambda m, p: board), \
+                self.mock.patch.object(sc, "evaluate", lambda *a: dict(graded)):
+            sc.scout(dry_run=True, now=self.now)
+            self.assertFalse(report.exists())
+            sc.scout(dry_run=False, now=self.now)
+            self.assertTrue(report.exists())
+
+
 class TestKalshiSector(unittest.TestCase):
     """The Kalshi wing, guarded at the three places it can quietly lose money.
 
@@ -35931,7 +36165,10 @@ class TestKalshiCopytradeCannotOverspendOrMisfire(unittest.TestCase):
                 state = {"seen": {"Leader": ["x"]}, "initialised": ["Leader"]}
                 feed = {"trades": [self._trade(trade_id=f"e{i}") for i in range(4)]}
                 def boom(**k):
-                    raise RuntimeError("exchange said no")
+                    # An explicit rejection (M04, 2026-12-10): an unknown
+                    # outcome now uses up the market's cap, so it cannot repeat.
+                    import kalshi_client as kc
+                    raise kc.KalshiOrderRejected("HTTP 400 exchange said no")
                 with patch.object(ct, "armed", return_value=(True, "")):
                     rows = ct.poll_once(self._cfg(leaders=["Leader"], per_day_usd=100),
                                         state, now=self.NOW, fetch=lambda n: feed,

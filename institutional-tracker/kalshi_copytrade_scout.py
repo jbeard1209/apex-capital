@@ -459,7 +459,9 @@ def scout(dry_run=False, now=None):
             g["nickname"] for g in graded if "trades hidden" not in g["fails"]
             and "copyable_share" in g})
         ct._write_json(ct.CONFIG_FILE, cfg_raw)
-    ct._write_json(REPORT_FILE, report)
+        # inside the `if`: the Manager reads this file's age to tell whether
+        # the daily scout ran, so a hand-run dry run must not refresh it
+        ct._write_json(REPORT_FILE, report)
     return report
 
 
