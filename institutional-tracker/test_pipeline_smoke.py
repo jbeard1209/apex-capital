@@ -9058,6 +9058,59 @@ class TestHRSeesTheWholeFirm(unittest.TestCase):
                          "the import style used to probe it")
 
 
+class TestChairmanQueueRemoteWriteIsNotShared(unittest.TestCase):
+    """The VM-side write must not share one tmp file between concurrent writers.
+
+    2026-12-09: the SessionStart inbox reported "the VM was REACHED and the merge
+    REFUSED to write (mv: cannot stat …tmp)". The merge had refused nothing:
+    _write_remote cat'd every session's payload into the SAME
+    `<name>.tmp` on the VM, so two sessions starting together truncated each
+    other's payload and raced the mv. _write_local was fixed for this exact
+    race on 2026-10-03; the remote half kept the shared name.
+    """
+
+    def _run_locally(self, base):
+        import chairman_queue_sync as sync
+        calls = []
+        real_run = subprocess.run   # sync.subprocess IS this module: keep the original
+
+        def fake_run(argv, **kw):
+            self.assertEqual(argv[:2], ["ssh", sync.VM_HOST])
+            calls.append(argv[2])
+            return real_run(["bash", "-c", argv[2]], **kw)
+        return calls, fake_run
+
+    def test_two_writes_use_different_tmp_files_and_land_whole(self):
+        import chairman_queue_sync as sync
+        with tempfile.TemporaryDirectory() as d:
+            os.makedirs(os.path.join(d, "data"))
+            calls, fake_run = self._run_locally(d)
+            with patch.object(sync, "VM_BASE", d), \
+                 patch.object(sync.subprocess, "run", side_effect=fake_run):
+                sync._write_remote("q.json", [{"id": "a"}])
+                sync._write_remote("q.json", [{"id": "b"}])
+            tmps = [re.search(r"cat > (\S+)", c).group(1) for c in calls]
+            self.assertEqual(len(set(tmps)), 2,
+                             "both writers used one tmp path on the VM — concurrent "
+                             "sessions truncate each other and race the mv")
+            for c, t in zip(calls, tmps):
+                self.assertIn(f"mv {t} ", c, "mv must rename the file THIS call wrote")
+            with open(os.path.join(d, "data", "q.json")) as f:
+                self.assertEqual(json.load(f), [{"id": "b"}])
+            self.assertEqual([p for p in os.listdir(os.path.join(d, "data"))
+                              if p.endswith(".tmp")], [],
+                             "a successful write left its tmp file behind")
+
+    def test_a_failed_write_raises(self):
+        import chairman_queue_sync as sync
+        with tempfile.TemporaryDirectory() as d:   # no data/ dir: cat fails
+            _, fake_run = self._run_locally(d)
+            with patch.object(sync, "VM_BASE", d), \
+                 patch.object(sync.subprocess, "run", side_effect=fake_run):
+                with self.assertRaises(RuntimeError):
+                    sync._write_remote("q.json", [{"id": "a"}])
+
+
 class TestChairmanQueueCannotRefork(unittest.TestCase):
     """One identity function for the whole Chairman-queue contract.
 
@@ -21592,6 +21645,12 @@ class TestPreTradeRiskGate(unittest.TestCase):
                          lambda: {"cash_floor": 0.20, "max_positions": 20})
         p.start()
         self.addCleanup(p.stop)
+        # The live data/buy_pause.json is production state: an emergency-board
+        # pause on the VM (2026-12-09) turned 17 of these red as BLOCK_BOARD_PAUSE,
+        # which says nothing about the rule under test. Pause has its own tests.
+        p = patch.object(risk_gate, "pause_state", lambda now=None: None)
+        p.start()
+        self.addCleanup(p.stop)
 
     @staticmethod
     def _snap(cash, pv, positions):
@@ -21946,7 +22005,9 @@ class TestTheHedgeCarveOutIsNarrow(unittest.TestCase):
                                lambda: {"cash_floor": 0.20, "max_positions": 20}),
                   patch.object(portfolio_beta, "measured_beta",
                                lambda s, use_cache=True: self._measured.get(
-                                   str(s).upper()))):
+                                   str(s).upper())),
+                  # Live buy_pause.json is production state, not a fixture.
+                  patch.object(risk_gate, "pause_state", lambda now=None: None)):
             p.start()
             self.addCleanup(p.stop)
         self._measured = {"KO": 1.0, "VZ": -0.3027}
@@ -38117,8 +38178,9 @@ class TestM01OrderPathAudit(unittest.TestCase):
 
     def test_gate_refuses_cap_and_cash_floor_but_not_exits(self):
         import risk_gate
-        orig = risk_gate.limits
+        orig, orig_pause = risk_gate.limits, risk_gate.pause_state
         risk_gate.limits = lambda: {"cash_floor": 0.20, "max_positions": 3}
+        risk_gate.pause_state = lambda now=None: None   # live pause is not a fixture
         try:
             held = {"A": 10, "B": 10, "C": -10}
             cases = [
@@ -38133,7 +38195,7 @@ class TestM01OrderPathAudit(unittest.TestCase):
                 allowed, v, why = risk_gate.check(sym, side, qty, px, snap=snap)
                 self.assertEqual((allowed, v), (ok, verdict), f"{sym} {side} {qty}: {why}")
         finally:
-            risk_gate.limits = orig
+            risk_gate.limits, risk_gate.pause_state = orig, orig_pause
 
     # F4: a non-writer host may exit but not enter
     def test_single_writer_blocks_entries_on_the_non_writer_host(self):
