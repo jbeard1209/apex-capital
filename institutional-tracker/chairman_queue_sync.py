@@ -619,11 +619,23 @@ def _write_local(name: str, obj) -> None:
         tmp.unlink(missing_ok=True)
 
 
+def _remote_tmp_name(name: str) -> str:
+    # Same race _write_local fixed on 2026-10-03, on the other host. A shared
+    # "<name>.tmp" on the VM let two Mac sessions whose SessionStart hooks fired
+    # together both `cat >` into ONE file (truncating each other's payload) and
+    # then race the mv: the loser printed "mv: cannot stat '…/<name>.tmp'", which
+    # reconcile() reports as "the merge REFUSED to write — does not self-heal"
+    # (seen 2026-12-09). Worse than the false alarm, the winner could rename a
+    # file the other session was still writing into place. Unique per call.
+    return f"{name}.{os.getpid()}.{os.urandom(4).hex()}.tmp"
+
+
 def _write_remote(name: str, obj) -> None:
     payload = json.dumps(obj, indent=2)
+    tmp = f"{VM_BASE}/data/{_remote_tmp_name(name)}"
     r = subprocess.run(
-        ["ssh", VM_HOST, f"cat > {VM_BASE}/data/{name}.tmp && "
-                         f"mv {VM_BASE}/data/{name}.tmp {VM_BASE}/data/{name}"],
+        ["ssh", VM_HOST, f"cat > {tmp} && mv {tmp} {VM_BASE}/data/{name} "
+                         f"|| {{ rm -f {tmp}; exit 1; }}"],
         input=payload, capture_output=True, text=True, timeout=120)
     if r.returncode != 0:
         raise RuntimeError(f"cannot write {name} on {VM_HOST}: {r.stderr.strip()[:200]}")
