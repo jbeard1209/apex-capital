@@ -35377,6 +35377,53 @@ class TestPodHealthWeekdayPipelinesAreNotStaleOnWeekends(unittest.TestCase):
                     self.assertEqual(r["problems"][0][0], "STALE")
 
 
+class TestPodHealthDoesNotRefileAnApprovedFinding(unittest.TestCase):
+    """Approval moves a PHM proposal out of cit_pending_proposals.json into the
+    implementation queue, and the PHM id carries a timestamp, so the pending-only
+    dedup missed it and board_dispatch.standing_ids (id-keyed) could not see it
+    either. On the VM by 2026-12-10: the same "[PROD] STALE_CODE: Deploy drift"
+    finding approved 11 times, one fresh CRITICAL row every weekday, plus 7 daily
+    copies of the ETF one. An open queue row with the same title blocks a re-file;
+    a finished one (DONE_STATUSES) does not, so a real recurrence is voted again."""
+
+    def _run(self, queue_rows):
+        import pod_health_monitor as phm
+        with tempfile.TemporaryDirectory() as d:
+            d = Path(d)
+            (d / "q.json").write_text(json.dumps(queue_rows))
+            with patch.object(phm, "CIT_PENDING", d / "p.json"), \
+                 patch.object(phm, "CHAIRMAN_ACTIONS", d / "c.json"), \
+                 patch.object(phm, "IMPL_QUEUE", d / "q.json"):
+                phm._escalate("PROD", {"name": "Deploy drift", "fix": "f",
+                                       "owner": "Chairman"},
+                              "STALE_CODE", "MEDIUM", "detail")
+            p = d / "p.json"
+            return json.loads(p.read_text()) if p.exists() else []
+
+    def test_open_approved_row_blocks_refile(self):
+        title = "[PROD] STALE_CODE: Deploy drift pod health"
+        for status in ("queued", "awaiting_chairman", "pr_open"):
+            filed = self._run([{"proposal_id": "PHM-20261209153002-PROD",
+                                "title": title, "status": status}])
+            self.assertEqual(filed, [], status)
+
+    def test_finished_row_or_other_title_still_files(self):
+        title = "[PROD] STALE_CODE: Deploy drift pod health"
+        filed = self._run([{"proposal_id": "PHM-20261209153002-PROD",
+                            "title": title, "status": "implemented"}])
+        self.assertEqual([x["title"] for x in filed], [title])
+        # the queue keeps older copies of a row; the newest copy decides
+        filed = self._run([{"proposal_id": "PHM-20261209153002-PROD",
+                            "title": title, "status": "queued"},
+                           {"proposal_id": "PHM-20261209153002-PROD",
+                            "title": title, "status": "superseded"}])
+        self.assertEqual([x["title"] for x in filed], [title])
+        filed = self._run([{"proposal_id": "PHM-20261209153002-ETF",
+                            "title": "[ETF] ZERO_PICKS: Macro/ETF pod health",
+                            "status": "queued"}])
+        self.assertEqual([x["title"] for x in filed], [title])
+
+
 class TestLtiaScriptOutputsAreReallyWritten(unittest.TestCase):
     """_SCRIPT_OUTPUTS named review_agent_log.json, pod_ledger.json and
     ml_live_tests.json — files no script writes — so a failure of those

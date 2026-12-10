@@ -46,6 +46,7 @@ DATA_DIR = BASE_DIR / "data"
 LOGS_DIR = BASE_DIR / "logs"
 CIT_PENDING = DATA_DIR / "cit_pending_proposals.json"
 CHAIRMAN_ACTIONS = DATA_DIR / "chairman_action_required.json"
+IMPL_QUEUE = DATA_DIR / "cit_implementation_queue.json"   # approved rows (board_dispatch)
 FIRM_CHANNEL = DATA_DIR / "firm_channel.json"
 
 ERROR_FLOOD_THRESHOLD = 50   # ERROR lines/day above this = a flood worth fixing
@@ -247,15 +248,40 @@ def _sev_rank(s: str) -> int:
     return {"OK": 0, "MEDIUM": 1, "HIGH": 2, "CRITICAL": 3}.get(s, 0)
 
 
+def _open_approved_titles() -> set:
+    """Titles of approved PHM rows whose execution is not finished.
+
+    Approval moves a proposal out of cit_pending_proposals.json into the
+    implementation queue, and the PHM id carries a timestamp, so a pending-only
+    dedup filed the same finding again every weekday under a fresh id that
+    board_dispatch.standing_ids (id-keyed) cannot recognise. On the VM by
+    2026-12-10 the PROD deploy-drift finding had been approved 11 times. A
+    finished row (DONE_STATUSES) does not block: a recurrence after a real fix
+    is a new problem and gets a fresh vote. Same fix as logic_team's
+    _open_approved_findings."""
+    try:
+        from board_dispatch import DONE_STATUSES
+    except Exception:
+        DONE_STATUSES = frozenset({"implemented", "executed", "superseded"})
+    rows = _load(IMPL_QUEUE, [])
+    latest = {}                      # the queue keeps older copies; newest wins
+    for r in rows if isinstance(rows, list) else []:
+        if isinstance(r, dict) and str(r.get("proposal_id") or "").startswith("PHM-"):
+            latest[r["proposal_id"]] = r
+    return {r.get("title", "") for r in latest.values()
+            if r.get("status") not in DONE_STATUSES}
+
+
 def _escalate(pod: str, spec: dict, kind: str, severity: str, detail: str):
     """File a board proposal AND a Chairman action item with a concrete fix plan."""
     title = f"[{pod}] {kind}: {spec['name']} pod health"
     plan = (f"{detail}\n\nRecommended fix: {spec['fix']}\n"
             f"Owner: {spec['owner']}. Auto-raised by pod_health_monitor.")
 
-    # 1) Board proposal (dedup by title)
+    # 1) Board proposal (dedup by title, against pending AND approved-but-open rows)
     pending = _load(CIT_PENDING, [])
-    if isinstance(pending, list) and title not in {p.get("title", "") for p in pending}:
+    if (isinstance(pending, list) and title not in {p.get("title", "") for p in pending}
+            and title not in _open_approved_titles()):
         pending.append({
             "id": f"PHM-{datetime.now().strftime('%Y%m%d%H%M%S')}-{pod}",
             "source": "Pod Health Monitor", "category": "INTEGRATION",

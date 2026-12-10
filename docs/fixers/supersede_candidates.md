@@ -91,3 +91,23 @@ Backup before claim: VM `data/cit_implementation_queue.before-fixer-claim.<UTC s
 The PT-collision row's second half ("PROCESS_IMPROVEMENT unrouted") is not fixed: PT proposals go to
 `rd_pod_pending.json` → `rd_pod_board` → `rd_pod_approved.json`, and no executor reads
 `rd_pod_approved.json`. Whether R&D pod approvals should reach `board_dispatch` is a design call.
+
+## specialist-fixer-run 2026-12-10 (read-only checks on the VM, ~06:45-07:10Z; VM at d8b4986, deployed 2026-11-25)
+
+New since the 2026-11-30 runs: 7 `PHM-*-PROD` rows (one per weekday, 12-01..12-09) and 32 more
+`LT-*-loss_no_attribution` rows (the re-filing PR #76 fixes; routing to risk is PR #87). Every
+other open group is unchanged and covered by the records above or an open fixer PR.
+
+**Fixed in this run (branch `claude/fixer-wiring-20261210`): Pod Health Monitor re-files an approved
+finding every weekday.** `pod_health_monitor._escalate` deduped only against
+`cit_pending_proposals.json` and stamps a timestamp into the id, so once the board approved a finding
+the next 15:30 cron filed it again under a new id that `board_dispatch.standing_ids` cannot match.
+Check on the VM: `pod_health_monitor.py` md5 c60404c9… = `origin/main`; `cit_approved_proposals.json`
+holds 11 approvals of `PHM-*-PROD`; `cit_pending_proposals.json` already has a 12th
+(`PHM-20261210001155-PROD`). The fix skips a title that has an approved PHM queue row not in
+`DONE_STATUSES`; a finished row still lets a recurrence through.
+
+| Row(s) | Premise | Check | Verdict |
+|---|---|---|---|
+| `PHM-20261130153003-PROD` … `PHM-20261209153002-PROD` (8 rows) | VM runs stale code | duplicates of `PHM-20261124190050-PROD`, same title; deploy_stamp d8b4986 vs main 1c63cf8 | the drift is true (Jack's deploy call); the 8 later rows are duplicates, supersede after this PR deploys and keep the 11-24 row |
+| `PHM-20261120153001-ETF` … `PHM-20261127153001-ETF` (7 rows, `awaiting_chairman`) | ETF pod 0 picks | same title each day; same mechanism | duplicates; Chairman rows, not touched by a fixer |
