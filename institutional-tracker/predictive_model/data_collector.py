@@ -123,6 +123,49 @@ def _get_current_price(ticker: str) -> Optional[float]:
     return None
 
 
+def _get_price_histories(tickers) -> dict:
+    """{ticker: Close Series} covering the last HISTORY_DAYS, one batched
+    download. Any failure returns what it has (possibly {}): a price outage
+    must cost the features, never the snapshot row itself."""
+    from predictive_model.price_features import HISTORY_DAYS
+    tickers = sorted({t for t in tickers if t})
+    if not tickers:
+        return {}
+    try:
+        import yfinance as yf
+        start = (date.today() - timedelta(days=HISTORY_DAYS)).isoformat()
+        raw = yf.download(tickers, start=start, auto_adjust=True,
+                          progress=False, threads=True)
+    except Exception as e:
+        logger.warning(f"  data_collector: price history download failed: {e}")
+        return {}
+    if raw is None or raw.empty or "Close" not in raw.columns.get_level_values(0):
+        return {}
+    close = raw["Close"]
+    out = {}
+    if getattr(close, "ndim", 1) == 1:          # single ticker, flat frame
+        s = close.dropna()
+        if not s.empty:
+            out[tickers[0]] = s
+        return out
+    for t in tickers:
+        if t in close.columns:
+            s = close[t].dropna()
+            if not s.empty:
+                out[t] = s
+    return out
+
+
+def _ensure_price_feature_columns(conn: sqlite3.Connection):
+    """The historical builder's DB already has these; a fresh one may not."""
+    from predictive_model.price_features import PRICE_FEATURE_COLS
+    have = {r[1] for r in conn.execute("PRAGMA table_info(pipeline_snapshots)")}
+    for c in PRICE_FEATURE_COLS:
+        if c not in have:
+            conn.execute(f"ALTER TABLE pipeline_snapshots ADD COLUMN {c} REAL")
+    conn.commit()
+
+
 def collect_snapshot(signals=None) -> int:
     """
     Log current pipeline signals as a snapshot record.
@@ -171,6 +214,13 @@ def collect_snapshot(signals=None) -> int:
             if isinstance(pos, dict):
                 weight_map[pos.get("symbol", "")] = pos.get("market_value_pct", 0.0)
 
+    # 2026-12-19: the four price features were never written here, so every
+    # live row was NULL on them (see predictive_model/price_features.py).
+    from predictive_model.price_features import compute_features, PRICE_FEATURE_COLS
+    _ensure_price_feature_columns(conn)
+    histories = _get_price_histories(
+        [s.get("ticker", "") for s in signals if isinstance(s, dict)])
+
     inserted = 0
     for sig in signals:
         if not isinstance(sig, dict):
@@ -198,13 +248,17 @@ def collect_snapshot(signals=None) -> int:
                 pass
 
         entry_price = _get_current_price(ticker)
+        hist = histories.get(ticker)
+        feats = (compute_features(hist, today) if hist is not None else None) or {}
 
         conn.execute(
             """INSERT INTO pipeline_snapshots
                (snapshot_date, snapshot_ts, ticker, institution, conviction_score,
                 n_institutions, signal_type, days_since_filing, herding_flag,
-                quant_consensus, portfolio_weight, entry_price)
-               VALUES (?,?,?,?,?,?,?,?,?,?,?,?)""",
+                quant_consensus, portfolio_weight, entry_price,
+                price_momentum_20d, price_momentum_5d, volatility_20d,
+                price_vs_52w_high)
+               VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
             (
                 today, now, ticker,
                 # signal_engine's confluence rows name this "institutions"
@@ -221,6 +275,7 @@ def collect_snapshot(signals=None) -> int:
                 1 if sig.get("quant_consensus", False) else 0,
                 weight_map.get(ticker, 0.0),
                 entry_price,
+                *(feats.get(c) for c in PRICE_FEATURE_COLS),
             )
         )
         inserted += 1

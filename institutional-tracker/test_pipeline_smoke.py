@@ -5838,6 +5838,9 @@ class TestLTExperimentsAreRealExperiments(unittest.TestCase):
     def _run_queue(self, entries):
         import importlib
         R = importlib.import_module("ml_longterm_experiment_runner")
+        if not R.DB_PATH.exists():
+            # The runner trains on the real 13F DB (gitignored, hosts only).
+            self.skipTest(f"no {R.DB_PATH.name} on this host")
         tmp = Path(tempfile.mkdtemp())
         orig = (R.QUEUE_FILE, R.RESULTS_FILE, R.MODEL_PATH, R.MODEL_META, R.DATA_DIR)
         try:
@@ -6031,8 +6034,10 @@ class TestLiveSnapshotPathActuallyRecords(unittest.TestCase):
             return c
 
         orig_db, orig_px = DC.get_db, DC._get_current_price
+        orig_hist = DC._get_price_histories
         DC.get_db = _tmp_db
         DC._get_current_price = lambda t: price
+        DC._get_price_histories = lambda tickers: {}   # no network in tests
         try:
             n = DC.collect_snapshot(signals) if signals is not None \
                 else DC.collect_snapshot()
@@ -6046,6 +6051,7 @@ class TestLiveSnapshotPathActuallyRecords(unittest.TestCase):
             return n, rows
         finally:
             DC.get_db, DC._get_current_price = orig_db, orig_px
+            DC._get_price_histories = orig_hist
             shutil.rmtree(tmp, ignore_errors=True)
 
     def test_signals_passed_in_memory_are_recorded(self):
@@ -6085,6 +6091,92 @@ class TestLiveSnapshotPathActuallyRecords(unittest.TestCase):
     def test_an_empty_signal_list_records_nothing_and_does_not_raise(self):
         n, rows = self._collect([])
         self.assertEqual((n, rows), (0, []))
+
+
+class TestLiveSnapshotsCarryPriceFeatures(unittest.TestCase):
+    """The four price features were 100% NULL in every live snapshot row.
+
+    Found 2026-11-28 (ml_data_watchdog: price_momentum_5d / _20d,
+    volatility_20d, price_vs_52w_high empty for 30 days on the VM), fixed
+    2026-12-19. Only the HISTORICAL builder computed them; the live writer,
+    data_collector.collect_snapshot, inserted entry_price and nothing else,
+    and price_feature_backfill.py (the only other writer) was on no
+    scheduler. So every row the model could learn from in the live era was
+    missing the features FEATURE_COLS trains on. The writer must compute
+    them at insert time from the same function the backfill uses.
+    """
+
+    COLS = ("price_momentum_20d", "price_momentum_5d",
+            "volatility_20d", "price_vs_52w_high")
+
+    def _history(self):
+        import pandas as pd
+        from datetime import date, timedelta
+        idx = pd.bdate_range(end=pd.Timestamp(date.today()), periods=300)
+        # steady climb to a 52w high 30 sessions ago, then a 10% slide
+        px = [100 + i * 0.5 for i in range(270)]
+        top = px[-1]
+        px += [top * (1 - 0.10 * (k + 1) / 30) for k in range(30)]
+        return pd.Series(px, index=idx)
+
+    def _collect(self, history):
+        import tempfile, sqlite3, shutil
+        from predictive_model import data_collector as DC
+        tmp = tempfile.mkdtemp()
+        db = Path(tmp) / "t.db"
+        def _tmp_db():
+            c = sqlite3.connect(db)
+            c.row_factory = sqlite3.Row
+            return c
+        orig = DC.get_db, DC._get_current_price, DC._get_price_histories
+        DC.get_db = _tmp_db
+        DC._get_current_price = lambda t: 100.0
+        DC._get_price_histories = lambda tickers: {t: history for t in tickers} \
+            if history is not None else {}
+        try:
+            n = DC.collect_snapshot(TestLiveSnapshotPathActuallyRecords.LIVE)
+            con = sqlite3.connect(db)
+            con.row_factory = sqlite3.Row
+            try:
+                row = dict(con.execute("SELECT * FROM pipeline_snapshots").fetchone())
+            finally:
+                con.close()
+            return n, row
+        finally:
+            DC.get_db, DC._get_current_price, DC._get_price_histories = orig
+            shutil.rmtree(tmp, ignore_errors=True)
+
+    def test_a_live_row_has_all_four_price_features(self):
+        n, row = self._collect(self._history())
+        self.assertEqual(n, 1)
+        for c in self.COLS:
+            self.assertIsNotNone(row.get(c), f"{c} written as NULL on a live row")
+
+    def test_the_values_are_the_backfills_values(self):
+        """One definition: the live row must equal what the backfill computes."""
+        from predictive_model.price_features import compute_features
+        h = self._history()
+        _, row = self._collect(h)
+        want = compute_features(h, row["snapshot_date"])
+        for c in self.COLS:
+            self.assertAlmostEqual(row[c], want[c], places=9, msg=c)
+        self.assertLess(row["price_vs_52w_high"], -0.05, "slide below the high not seen")
+
+    def test_no_price_history_still_records_the_row(self):
+        """A yfinance outage must cost the features, never the snapshot."""
+        n, row = self._collect(None)
+        self.assertEqual(n, 1)
+        for c in self.COLS:
+            self.assertIsNone(row.get(c))
+
+    def test_the_backfill_and_the_writer_share_one_definition(self):
+        import ast
+        src = (Path(__file__).parent / "price_feature_backfill.py").read_text()
+        defs = {n.name for n in ast.walk(ast.parse(src)) if isinstance(n, ast.FunctionDef)}
+        self.assertNotIn("compute_features", defs,
+                         "a second copy of compute_features drifts from the writer's")
+        self.assertNotIn("/home/jackbeard", src,
+                         "hardcoded VM path: the backfill cannot run on the Mac")
 
 
 class TestLabelColumnContract(unittest.TestCase):
@@ -7809,7 +7901,10 @@ class TestWrongfulRetirement(unittest.TestCase):
         "I could not look here", which a silent pass does not.
         """
         import hr_retirement_audit as A
-        hist = json.load(open(Path(__file__).parent / "data" / "hr_history.json"))
+        _hp = Path(__file__).parent / "data" / "hr_history.json"
+        if not _hp.exists():
+            self.skipTest("no data/hr_history.json on this host (gitignored)")
+        hist = json.load(open(_hp))
         vacated = [(cn, ev)
                    for cn, rec in (hist.get("agent_records") or {}).items()
                    for ev in (rec.get("events") or [])
@@ -13940,6 +14035,10 @@ class TestReentrySlateCannotLieByOmission(unittest.TestCase):
         import datetime as _dt
         hist = A._read(A.HR_HISTORY_PATH, {}) if hasattr(A, "_read") else None
         if hist is None:
+            if not Path(A.HR_HISTORY_PATH).exists():
+                # Fresh clone / cloud (queue #20, 2026-12-19): hr_history.json
+                # is gitignored host state. Skip loudly, never pass on nothing.
+                self.skipTest(f"no {A.HR_HISTORY_PATH} on this host")
             with open(A.HR_HISTORY_PATH) as f:
                 hist = json.load(f)
         expected = sorted(A._monitored(hist, _dt.date.today()))
@@ -21381,6 +21480,57 @@ class TestABoardDecisionIsNotASilentDrop(unittest.TestCase):
                         "undated approvals are why 727 rows cannot be matched")
 
 
+class TestReconciliationKeepsAHistory(unittest.TestCase):
+    """Only the latest reconciliation report was kept (audit M01, 2026-11-16):
+    data/reconciliation_report.json is overwritten each run, so "was the book
+    clean for the last 10 runs?" could not be answered. Each run now appends a
+    one-line summary to data/reconciliation_history.jsonl, capped."""
+
+    def test_each_run_appends_one_summary_line(self):
+        import tempfile, json, reconciliation_check as rc
+        with tempfile.TemporaryDirectory() as d:
+            path = Path(d) / "h.jsonl"
+            for i in range(3):
+                rc.append_history({"generated_at": f"t{i}", "status": "CLEAN",
+                                   "n_critical": 0, "n_high": i, "n_medium": 0,
+                                   "flags": [{"check": "CASH_FLOOR", "severity": "HIGH"}] * i,
+                                   "checks_total": 9, "checks_skipped": []}, path)
+            rows = [json.loads(l) for l in path.read_text().splitlines()]
+        self.assertEqual([r["generated_at"] for r in rows], ["t0", "t1", "t2"])
+        self.assertEqual(rows[2]["checks"], ["CASH_FLOOR", "CASH_FLOOR"])
+        self.assertNotIn("flags", rows[2], "the history is a summary, not a copy")
+
+    def test_the_history_is_capped(self):
+        import tempfile, reconciliation_check as rc
+        with tempfile.TemporaryDirectory() as d:
+            path = Path(d) / "h.jsonl"
+            for i in range(rc.HISTORY_MAX + 5):
+                rc.append_history({"generated_at": str(i), "flags": []}, path)
+            lines = path.read_text().splitlines()
+        self.assertEqual(len(lines), rc.HISTORY_MAX)
+        self.assertIn('"generated_at": "%d"' % (rc.HISTORY_MAX + 4), lines[-1])
+
+    def test_a_broken_history_never_breaks_the_reconciler(self):
+        import reconciliation_check as rc
+        rc.append_history({"generated_at": "x"}, Path("/proc/definitely/not/writable.jsonl"))
+
+    def test_run_reconciliation_writes_it(self):
+        import ast
+        tree = ast.parse((Path(__file__).parent / "reconciliation_check.py").read_text())
+        fn = next(f for f in ast.walk(tree)
+                  if isinstance(f, ast.FunctionDef) and f.name == "run_reconciliation")
+        calls = [n for n in ast.walk(fn) if isinstance(n, ast.Call)
+                 and getattr(n.func, "id", None) == "append_history"]
+        self.assertTrue(calls, "run_reconciliation never records its history")
+
+    def test_the_history_file_is_not_committed(self):
+        import subprocess
+        r = subprocess.run(["git", "check-ignore", "-q",
+                            "data/reconciliation_history.jsonl"],
+                           cwd=Path(__file__).parent)
+        self.assertEqual(r.returncode, 0, "runtime history would be committed")
+
+
 class TestAReconciliationHIGHReachesSomebody(unittest.TestCase):
     """A guardrail reporting its own bypass into a briefing paragraph.
 
@@ -21624,6 +21774,66 @@ class TestTheSLAViewIsRecognisedAfterItsIdIsGone(unittest.TestCase):
         self.assertEqual([], literals,
                          "a second copy of the title format is a second thing "
                          "that can drift out of sync with the sentinel")
+
+
+class TestSingleNameCapIsMeasuredAtTheGate(unittest.TestCase):
+    """The 7% single-name cap, in SHADOW at the one choke point.
+
+    Audit M01 (2026-11-16): risk_gate enforced only the slot cap and cash
+    floor. config.MAX_POSITION_SIZE_PCT lived in AlpacaTrader._size_position,
+    so head_agent, the ETF-pod BUY and the hedge buys could build a position of
+    any size. Shadow first (queue item #10, 2026-12-19): the gate MEASURES the
+    breach and logs SHADOW_BLOCK_POSITION_PCT, it does not refuse the order.
+    Turning it into a block is a Chairman decision once the log shows what it
+    would have stopped.
+    """
+
+    @staticmethod
+    def _snap(cash, pv, positions):
+        return {"cash": cash, "portfolio_value": pv,
+                "positions": {s: {"qty": q, "price": px}
+                              for s, (q, px) in positions.items()}}
+
+    def setUp(self):
+        import risk_gate
+        self.G = risk_gate
+
+    def test_a_buy_that_would_pass_the_cap_is_flagged(self):
+        snap = self._snap(50000.0, 100000.0, {"NVDA": (30.0, 200.0)})  # 6%
+        v = self.G.position_pct_shadow("NVDA", "buy", 10, price=200.0, snap=snap)
+        self.assertIsNotNone(v, "8% after the buy and the gate said nothing")
+        self.assertAlmostEqual(v["post_pct"], 0.08)
+        self.assertAlmostEqual(v["cap"], 0.07)
+
+    def test_POISON_PILL_a_buy_inside_the_cap_is_not_flagged(self):
+        snap = self._snap(50000.0, 100000.0, {"NVDA": (20.0, 200.0)})  # 4%
+        self.assertIsNone(self.G.position_pct_shadow("NVDA", "buy", 5, price=200.0, snap=snap))
+
+    def test_a_new_name_bought_too_big_is_flagged(self):
+        snap = self._snap(50000.0, 100000.0, {})
+        self.assertIsNotNone(self.G.position_pct_shadow("AMAT", "buy", 100, price=100.0, snap=snap))
+
+    def test_an_exit_or_a_sell_is_never_judged(self):
+        snap = self._snap(50000.0, 100000.0, {"NVDA": (50.0, 200.0)})  # 10%
+        self.assertIsNone(self.G.position_pct_shadow("NVDA", "sell", 5, price=200.0, snap=snap))
+
+    def test_an_unpriceable_or_unreadable_order_is_not_guessed(self):
+        self.assertIsNone(self.G.position_pct_shadow("NVDA", "buy", 5, price=None, snap=None))
+
+    def test_the_cap_is_the_reconcilers_stricter_reading(self):
+        """One number for the limit: the same mirror limits() already uses."""
+        import config
+        self.assertLessEqual(self.G.position_cap_pct(), config.MAX_POSITION_SIZE_PCT)
+
+    def test_the_choke_point_logs_the_shadow_verdict_and_does_not_block(self):
+        """Wiring: order_ledger must call it, and must not raise on it."""
+        import ast
+        src = (Path(__file__).parent / "order_ledger.py").read_text()
+        names = {n.attr for n in ast.walk(ast.parse(src))
+                 if isinstance(n, ast.Attribute)}
+        self.assertIn("position_pct_shadow", names,
+                      "order_ledger never asks the gate about the single-name cap")
+        self.assertIn("SHADOW_BLOCK_POSITION_PCT", src)
 
 
 class TestPreTradeRiskGate(unittest.TestCase):
@@ -33325,6 +33535,10 @@ class TestTheSentinelMeasuresOnTheHostThatOwns(unittest.TestCase):
                          "would be deferred by every host: %s" % bad)
         # And the host tags themselves must still be the ones the firm uses —
         # if this_host() is ever renamed, the manifest silently goes dark.
+        # Only a production host (one with a .env) can answer that: a cloud
+        # container is literally named "vm" and is neither (2026-12-19).
+        if not (Path(__file__).parent / ".env").exists():
+            self.skipTest("not a production host (no .env): host tag not judged")
         self.assertIn(single_writer.this_host(), self.HOSTS)
 
     def test_every_manifest_entry_is_measured_by_at_least_one_host(self):

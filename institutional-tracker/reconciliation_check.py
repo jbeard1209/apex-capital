@@ -31,6 +31,7 @@ import logging
 import os
 import sys
 from datetime import datetime, timedelta
+from pathlib import Path
 
 sys.path.insert(0, os.path.dirname(__file__))
 
@@ -42,6 +43,10 @@ logging.basicConfig(
 logger = logging.getLogger("reconciliation")
 
 REPORT_PATH = "data/reconciliation_report.json"
+# One summary line per run (2026-12-19, audit M01): the report above is
+# overwritten every run, so no earlier verdict could be checked.
+HISTORY_PATH = "data/reconciliation_history.jsonl"
+HISTORY_MAX = 1000
 
 #: Latest-state reconciliation snapshot. Each check rewrites the full picture;
 #: morning_briefing reads the newest reconciliation. No history semantics.
@@ -149,6 +154,25 @@ def _load_json(path: str) -> dict:
     except Exception:
         pass
     return {}
+
+
+def append_history(report: dict, path=HISTORY_PATH) -> None:
+    """Append a one-line summary of `report`, keep the last HISTORY_MAX.
+    Never raises: bookkeeping must not stop a reconciliation."""
+    try:
+        row = {k: report.get(k) for k in ("generated_at", "status", "n_critical",
+                                          "n_high", "n_medium", "checks_total",
+                                          "checks_skipped")}
+        row["checks"] = [f.get("check") for f in (report.get("flags") or [])]
+        p = Path(path)
+        lines = p.read_text().splitlines() if p.exists() else []
+        lines.append(json.dumps(row, default=str))
+        p.parent.mkdir(parents=True, exist_ok=True)
+        tmp = p.with_suffix(p.suffix + ".tmp")
+        tmp.write_text("\n".join(lines[-HISTORY_MAX:]) + "\n")
+        os.replace(tmp, p)
+    except Exception as e:
+        logger.warning(f"  reconciliation history not written: {e}")
 
 
 def run_reconciliation() -> dict:
@@ -613,6 +637,7 @@ def run_reconciliation() -> dict:
     os.makedirs("data", exist_ok=True)
     with open(REPORT_PATH, "w") as f:
         json.dump(report, f, indent=2, default=str)
+    append_history(report)
 
     # ── Post to firm channel ──────────────────────────────────────────────
     try:
