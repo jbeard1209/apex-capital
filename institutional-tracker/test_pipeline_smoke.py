@@ -21715,6 +21715,66 @@ class TestTheSLAViewIsRecognisedAfterItsIdIsGone(unittest.TestCase):
                          "that can drift out of sync with the sentinel")
 
 
+class TestSingleNameCapIsMeasuredAtTheGate(unittest.TestCase):
+    """The 7% single-name cap, in SHADOW at the one choke point.
+
+    Audit M01 (2026-11-16): risk_gate enforced only the slot cap and cash
+    floor. config.MAX_POSITION_SIZE_PCT lived in AlpacaTrader._size_position,
+    so head_agent, the ETF-pod BUY and the hedge buys could build a position of
+    any size. Shadow first (queue item #10, 2026-12-19): the gate MEASURES the
+    breach and logs SHADOW_BLOCK_POSITION_PCT, it does not refuse the order.
+    Turning it into a block is a Chairman decision once the log shows what it
+    would have stopped.
+    """
+
+    @staticmethod
+    def _snap(cash, pv, positions):
+        return {"cash": cash, "portfolio_value": pv,
+                "positions": {s: {"qty": q, "price": px}
+                              for s, (q, px) in positions.items()}}
+
+    def setUp(self):
+        import risk_gate
+        self.G = risk_gate
+
+    def test_a_buy_that_would_pass_the_cap_is_flagged(self):
+        snap = self._snap(50000.0, 100000.0, {"NVDA": (30.0, 200.0)})  # 6%
+        v = self.G.position_pct_shadow("NVDA", "buy", 10, price=200.0, snap=snap)
+        self.assertIsNotNone(v, "8% after the buy and the gate said nothing")
+        self.assertAlmostEqual(v["post_pct"], 0.08)
+        self.assertAlmostEqual(v["cap"], 0.07)
+
+    def test_POISON_PILL_a_buy_inside_the_cap_is_not_flagged(self):
+        snap = self._snap(50000.0, 100000.0, {"NVDA": (20.0, 200.0)})  # 4%
+        self.assertIsNone(self.G.position_pct_shadow("NVDA", "buy", 5, price=200.0, snap=snap))
+
+    def test_a_new_name_bought_too_big_is_flagged(self):
+        snap = self._snap(50000.0, 100000.0, {})
+        self.assertIsNotNone(self.G.position_pct_shadow("AMAT", "buy", 100, price=100.0, snap=snap))
+
+    def test_an_exit_or_a_sell_is_never_judged(self):
+        snap = self._snap(50000.0, 100000.0, {"NVDA": (50.0, 200.0)})  # 10%
+        self.assertIsNone(self.G.position_pct_shadow("NVDA", "sell", 5, price=200.0, snap=snap))
+
+    def test_an_unpriceable_or_unreadable_order_is_not_guessed(self):
+        self.assertIsNone(self.G.position_pct_shadow("NVDA", "buy", 5, price=None, snap=None))
+
+    def test_the_cap_is_the_reconcilers_stricter_reading(self):
+        """One number for the limit: the same mirror limits() already uses."""
+        import config
+        self.assertLessEqual(self.G.position_cap_pct(), config.MAX_POSITION_SIZE_PCT)
+
+    def test_the_choke_point_logs_the_shadow_verdict_and_does_not_block(self):
+        """Wiring: order_ledger must call it, and must not raise on it."""
+        import ast
+        src = (Path(__file__).parent / "order_ledger.py").read_text()
+        names = {n.attr for n in ast.walk(ast.parse(src))
+                 if isinstance(n, ast.Attribute)}
+        self.assertIn("position_pct_shadow", names,
+                      "order_ledger never asks the gate about the single-name cap")
+        self.assertIn("SHADOW_BLOCK_POSITION_PCT", src)
+
+
 class TestPreTradeRiskGate(unittest.TestCase):
     """The cash floor and the position cap, at the point every order shares.
 
