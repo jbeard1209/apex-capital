@@ -6031,8 +6031,10 @@ class TestLiveSnapshotPathActuallyRecords(unittest.TestCase):
             return c
 
         orig_db, orig_px = DC.get_db, DC._get_current_price
+        orig_hist = DC._get_price_histories
         DC.get_db = _tmp_db
         DC._get_current_price = lambda t: price
+        DC._get_price_histories = lambda tickers: {}   # no network in tests
         try:
             n = DC.collect_snapshot(signals) if signals is not None \
                 else DC.collect_snapshot()
@@ -6046,6 +6048,7 @@ class TestLiveSnapshotPathActuallyRecords(unittest.TestCase):
             return n, rows
         finally:
             DC.get_db, DC._get_current_price = orig_db, orig_px
+            DC._get_price_histories = orig_hist
             shutil.rmtree(tmp, ignore_errors=True)
 
     def test_signals_passed_in_memory_are_recorded(self):
@@ -6085,6 +6088,92 @@ class TestLiveSnapshotPathActuallyRecords(unittest.TestCase):
     def test_an_empty_signal_list_records_nothing_and_does_not_raise(self):
         n, rows = self._collect([])
         self.assertEqual((n, rows), (0, []))
+
+
+class TestLiveSnapshotsCarryPriceFeatures(unittest.TestCase):
+    """The four price features were 100% NULL in every live snapshot row.
+
+    Found 2026-11-28 (ml_data_watchdog: price_momentum_5d / _20d,
+    volatility_20d, price_vs_52w_high empty for 30 days on the VM), fixed
+    2026-12-19. Only the HISTORICAL builder computed them; the live writer,
+    data_collector.collect_snapshot, inserted entry_price and nothing else,
+    and price_feature_backfill.py (the only other writer) was on no
+    scheduler. So every row the model could learn from in the live era was
+    missing the features FEATURE_COLS trains on. The writer must compute
+    them at insert time from the same function the backfill uses.
+    """
+
+    COLS = ("price_momentum_20d", "price_momentum_5d",
+            "volatility_20d", "price_vs_52w_high")
+
+    def _history(self):
+        import pandas as pd
+        from datetime import date, timedelta
+        idx = pd.bdate_range(end=pd.Timestamp(date.today()), periods=300)
+        # steady climb to a 52w high 30 sessions ago, then a 10% slide
+        px = [100 + i * 0.5 for i in range(270)]
+        top = px[-1]
+        px += [top * (1 - 0.10 * (k + 1) / 30) for k in range(30)]
+        return pd.Series(px, index=idx)
+
+    def _collect(self, history):
+        import tempfile, sqlite3, shutil
+        from predictive_model import data_collector as DC
+        tmp = tempfile.mkdtemp()
+        db = Path(tmp) / "t.db"
+        def _tmp_db():
+            c = sqlite3.connect(db)
+            c.row_factory = sqlite3.Row
+            return c
+        orig = DC.get_db, DC._get_current_price, DC._get_price_histories
+        DC.get_db = _tmp_db
+        DC._get_current_price = lambda t: 100.0
+        DC._get_price_histories = lambda tickers: {t: history for t in tickers} \
+            if history is not None else {}
+        try:
+            n = DC.collect_snapshot(TestLiveSnapshotPathActuallyRecords.LIVE)
+            con = sqlite3.connect(db)
+            con.row_factory = sqlite3.Row
+            try:
+                row = dict(con.execute("SELECT * FROM pipeline_snapshots").fetchone())
+            finally:
+                con.close()
+            return n, row
+        finally:
+            DC.get_db, DC._get_current_price, DC._get_price_histories = orig
+            shutil.rmtree(tmp, ignore_errors=True)
+
+    def test_a_live_row_has_all_four_price_features(self):
+        n, row = self._collect(self._history())
+        self.assertEqual(n, 1)
+        for c in self.COLS:
+            self.assertIsNotNone(row.get(c), f"{c} written as NULL on a live row")
+
+    def test_the_values_are_the_backfills_values(self):
+        """One definition: the live row must equal what the backfill computes."""
+        from predictive_model.price_features import compute_features
+        h = self._history()
+        _, row = self._collect(h)
+        want = compute_features(h, row["snapshot_date"])
+        for c in self.COLS:
+            self.assertAlmostEqual(row[c], want[c], places=9, msg=c)
+        self.assertLess(row["price_vs_52w_high"], -0.05, "slide below the high not seen")
+
+    def test_no_price_history_still_records_the_row(self):
+        """A yfinance outage must cost the features, never the snapshot."""
+        n, row = self._collect(None)
+        self.assertEqual(n, 1)
+        for c in self.COLS:
+            self.assertIsNone(row.get(c))
+
+    def test_the_backfill_and_the_writer_share_one_definition(self):
+        import ast
+        src = (Path(__file__).parent / "price_feature_backfill.py").read_text()
+        defs = {n.name for n in ast.walk(ast.parse(src)) if isinstance(n, ast.FunctionDef)}
+        self.assertNotIn("compute_features", defs,
+                         "a second copy of compute_features drifts from the writer's")
+        self.assertNotIn("/home/jackbeard", src,
+                         "hardcoded VM path: the backfill cannot run on the Mac")
 
 
 class TestLabelColumnContract(unittest.TestCase):
