@@ -21470,6 +21470,57 @@ class TestABoardDecisionIsNotASilentDrop(unittest.TestCase):
                         "undated approvals are why 727 rows cannot be matched")
 
 
+class TestReconciliationKeepsAHistory(unittest.TestCase):
+    """Only the latest reconciliation report was kept (audit M01, 2026-11-16):
+    data/reconciliation_report.json is overwritten each run, so "was the book
+    clean for the last 10 runs?" could not be answered. Each run now appends a
+    one-line summary to data/reconciliation_history.jsonl, capped."""
+
+    def test_each_run_appends_one_summary_line(self):
+        import tempfile, json, reconciliation_check as rc
+        with tempfile.TemporaryDirectory() as d:
+            path = Path(d) / "h.jsonl"
+            for i in range(3):
+                rc.append_history({"generated_at": f"t{i}", "status": "CLEAN",
+                                   "n_critical": 0, "n_high": i, "n_medium": 0,
+                                   "flags": [{"check": "CASH_FLOOR", "severity": "HIGH"}] * i,
+                                   "checks_total": 9, "checks_skipped": []}, path)
+            rows = [json.loads(l) for l in path.read_text().splitlines()]
+        self.assertEqual([r["generated_at"] for r in rows], ["t0", "t1", "t2"])
+        self.assertEqual(rows[2]["checks"], ["CASH_FLOOR", "CASH_FLOOR"])
+        self.assertNotIn("flags", rows[2], "the history is a summary, not a copy")
+
+    def test_the_history_is_capped(self):
+        import tempfile, reconciliation_check as rc
+        with tempfile.TemporaryDirectory() as d:
+            path = Path(d) / "h.jsonl"
+            for i in range(rc.HISTORY_MAX + 5):
+                rc.append_history({"generated_at": str(i), "flags": []}, path)
+            lines = path.read_text().splitlines()
+        self.assertEqual(len(lines), rc.HISTORY_MAX)
+        self.assertIn('"generated_at": "%d"' % (rc.HISTORY_MAX + 4), lines[-1])
+
+    def test_a_broken_history_never_breaks_the_reconciler(self):
+        import reconciliation_check as rc
+        rc.append_history({"generated_at": "x"}, Path("/proc/definitely/not/writable.jsonl"))
+
+    def test_run_reconciliation_writes_it(self):
+        import ast
+        tree = ast.parse((Path(__file__).parent / "reconciliation_check.py").read_text())
+        fn = next(f for f in ast.walk(tree)
+                  if isinstance(f, ast.FunctionDef) and f.name == "run_reconciliation")
+        calls = [n for n in ast.walk(fn) if isinstance(n, ast.Call)
+                 and getattr(n.func, "id", None) == "append_history"]
+        self.assertTrue(calls, "run_reconciliation never records its history")
+
+    def test_the_history_file_is_not_committed(self):
+        import subprocess
+        r = subprocess.run(["git", "check-ignore", "-q",
+                            "data/reconciliation_history.jsonl"],
+                           cwd=Path(__file__).parent)
+        self.assertEqual(r.returncode, 0, "runtime history would be committed")
+
+
 class TestAReconciliationHIGHReachesSomebody(unittest.TestCase):
     """A guardrail reporting its own bypass into a briefing paragraph.
 

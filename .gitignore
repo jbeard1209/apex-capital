@@ -121,6 +121,7 @@ institutional-tracker/data/capital_efficiency_report.json
 institutional-tracker/data/chief_of_staff_report.json
 institutional-tracker/data/cos_advice_history.json
 institutional-tracker/data/hr_history.json
+institutional-tracker/data/reconciliation_history.jsonl
 institutional-tracker/data/ratchet_integrity_history.json
 institutional-tracker/data/hr_report.json
 institutional-tracker/data/hr_irm_sealed.json
