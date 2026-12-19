@@ -5838,6 +5838,9 @@ class TestLTExperimentsAreRealExperiments(unittest.TestCase):
     def _run_queue(self, entries):
         import importlib
         R = importlib.import_module("ml_longterm_experiment_runner")
+        if not R.DB_PATH.exists():
+            # The runner trains on the real 13F DB (gitignored, hosts only).
+            self.skipTest(f"no {R.DB_PATH.name} on this host")
         tmp = Path(tempfile.mkdtemp())
         orig = (R.QUEUE_FILE, R.RESULTS_FILE, R.MODEL_PATH, R.MODEL_META, R.DATA_DIR)
         try:
@@ -7898,7 +7901,10 @@ class TestWrongfulRetirement(unittest.TestCase):
         "I could not look here", which a silent pass does not.
         """
         import hr_retirement_audit as A
-        hist = json.load(open(Path(__file__).parent / "data" / "hr_history.json"))
+        _hp = Path(__file__).parent / "data" / "hr_history.json"
+        if not _hp.exists():
+            self.skipTest("no data/hr_history.json on this host (gitignored)")
+        hist = json.load(open(_hp))
         vacated = [(cn, ev)
                    for cn, rec in (hist.get("agent_records") or {}).items()
                    for ev in (rec.get("events") or [])
@@ -14029,6 +14035,10 @@ class TestReentrySlateCannotLieByOmission(unittest.TestCase):
         import datetime as _dt
         hist = A._read(A.HR_HISTORY_PATH, {}) if hasattr(A, "_read") else None
         if hist is None:
+            if not Path(A.HR_HISTORY_PATH).exists():
+                # Fresh clone / cloud (queue #20, 2026-12-19): hr_history.json
+                # is gitignored host state. Skip loudly, never pass on nothing.
+                self.skipTest(f"no {A.HR_HISTORY_PATH} on this host")
             with open(A.HR_HISTORY_PATH) as f:
                 hist = json.load(f)
         expected = sorted(A._monitored(hist, _dt.date.today()))
@@ -33525,6 +33535,10 @@ class TestTheSentinelMeasuresOnTheHostThatOwns(unittest.TestCase):
                          "would be deferred by every host: %s" % bad)
         # And the host tags themselves must still be the ones the firm uses —
         # if this_host() is ever renamed, the manifest silently goes dark.
+        # Only a production host (one with a .env) can answer that: a cloud
+        # container is literally named "vm" and is neither (2026-12-19).
+        if not (Path(__file__).parent / ".env").exists():
+            self.skipTest("not a production host (no .env): host tag not judged")
         self.assertIn(single_writer.this_host(), self.HOSTS)
 
     def test_every_manifest_entry_is_measured_by_at_least_one_host(self):
