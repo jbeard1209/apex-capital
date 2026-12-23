@@ -1019,7 +1019,40 @@ def _resolve_pod_id(decision: dict) -> str:
     return "pod1_rd"
 
 
+def _declared_team_for(decision: dict):
+    """The team to record on this decision's order, or None if nobody can say.
+
+    A sell belongs to the pod holding the position. A buy belongs to the pod its
+    source_agent names. A decision with no source_agent is NOT declared:
+    _resolve_pod_id's pod1_rd default is a budget fallback, and recording it as
+    the chooser is how R&D got charged for trades nobody can trace (2026-12-23)."""
+    action = decision.get("manager_action")
+    if _POD_LEDGER_AVAILABLE and action in ("SELL", "TRIM"):
+        try:
+            held = _pod_ledger.holder(decision.get("ticker"))
+            if held:
+                return held[0]
+        except Exception:
+            pass
+    if not (decision.get("source_agent") or "").strip():
+        return None
+    return _resolve_pod_id(decision)
+
+
 def execute_decision(decision: dict, trader, dry_run: bool = False) -> dict:
+    """Execute one decision with its team declared to the order ledger."""
+    team = _declared_team_for(decision)
+    if team:
+        try:
+            import pod_ledger as _pl
+            with _pl.attributing(team):
+                return _execute_decision(decision, trader, dry_run)
+        except ImportError:
+            pass
+    return _execute_decision(decision, trader, dry_run)
+
+
+def _execute_decision(decision: dict, trader, dry_run: bool = False) -> dict:
     """
     Execute the manager-approved action for a single position.
     Returns an execution result dict.
@@ -1989,7 +2022,9 @@ def run_manager(dry_run: bool = False, skip_review: bool = False,
                 logger.info("  [CANARY RED] SH hedge not bought: an SH buy is already "
                             "queued, or the order book could not be read")
             elif not sh_held:
-                order = hedge_trader.submit_buy("SH", conviction_score=0.5)
+                import pod_ledger as _pl_h
+                with _pl_h.attributing("hedge"):
+                    order = hedge_trader.submit_buy("SH", conviction_score=0.5)
                 if order:
                     logger.warning("  [CANARY RED] ✅ Opened SH hedge position (inverse S&P ETF)")
                 else:
