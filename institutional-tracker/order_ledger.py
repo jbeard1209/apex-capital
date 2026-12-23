@@ -51,6 +51,9 @@ logger = logging.getLogger("order_ledger")
 
 DATA = Path(__file__).parent / "data"
 LEDGER = DATA / "order_ledger.json"
+# risk_gate.PAUSE_PATH, read here directly so the freeze survives risk_gate
+# itself failing to import or run (see _frozen_fallback).
+PAUSE_FILE = DATA / "buy_pause.json"
 
 # Orders submitted at/after this instant MUST carry an apex stamp or they are
 # foreign. Set to the moment this shipped to BOTH hosts. Orders older than it
@@ -238,6 +241,53 @@ def known_order_ids() -> set:
     return ids
 
 
+def _frozen_fallback(client, req) -> None:
+    """Used only when risk_gate raised or could not be imported. If a pause
+    or freeze is in force, refuse new exposure; otherwise do nothing.
+
+    2026-12-23: the Chairman freeze ("nothing but the first eagle team should
+    run") was enforced by risk_gate.check, and this module let the order
+    through whenever that check crashed. Reads the pause file with plain json
+    (no risk_gate import). An unreadable file counts as in force, the same
+    reading risk_gate.pause_state uses. A sell passes only when the broker
+    confirms at least that many shares are held, or when the broker cannot be
+    read at all (an exit matters more than a rare short open)."""
+    try:
+        if not PAUSE_FILE.exists():
+            return
+        try:
+            rec = json.loads(PAUSE_FILE.read_text())
+            if not rec.get("active"):
+                return
+            exp = datetime.fromisoformat(str(rec.get("expires_at")))
+            if exp.tzinfo is None:
+                exp = exp.replace(tzinfo=timezone.utc)
+            if datetime.now(timezone.utc) >= exp:
+                return
+        except Exception:
+            rec = {"reason": "pause file unreadable"}
+    except Exception:
+        return
+    sym = str(getattr(req, "symbol", "")).upper()
+    side = str(getattr(req, "side", "")).lower()
+    why = (f"BLOCK_BOARD_PAUSE: risk gate unavailable and a pause/freeze is in "
+           f"force ({str(rec.get('reason', ''))[:80]})")
+    if "sell" in side:
+        try:
+            held = {str(p.symbol).upper(): float(p.qty)
+                    for p in client.get_all_positions()}
+        except Exception:
+            return                       # cannot tell: let the exit through
+        try:
+            qty = float(getattr(req, "qty", 0) or 0)
+        except (TypeError, ValueError):
+            qty = 0.0
+        if held.get(sym, 0.0) >= qty > 0:
+            return
+    logger.warning(f"  [order_ledger] BLOCKED {side} {sym}: {why}")
+    raise RiskLimitBlocked(why)
+
+
 def install():
     """Patch TradingClient.submit_order so EVERY caller is stamped + recorded."""
     global _INSTALLED
@@ -341,6 +391,9 @@ def install():
             raise
         except Exception as e:
             logger.warning(f"  [order_ledger] risk gate unavailable: {e}")
+            # Fail open in general (a crashed gate must not take the firm
+            # offline), but never through a Chairman freeze.
+            _frozen_fallback(self, req)
         try:
             existing = getattr(req, "client_order_id", None)
             if req is not None and not existing:
