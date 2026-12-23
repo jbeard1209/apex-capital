@@ -394,11 +394,55 @@ def _pod_universe() -> frozenset:
         return frozenset()
 
 
-def set_pause(reason: str, source: str = "emergency_board",
-              hours: float = PAUSE_DEFAULT_HOURS, now=None) -> dict:
-    """Put a buy pause in force for `hours`. Returns the record written."""
+FREEZE_YEARS = 10   # "until the Chairman lifts it"; expiry kept for the reader
+
+
+def set_freeze(reason: str, by: str = "chairman", now=None) -> dict:
+    """A Chairman freeze: no new exposure from ANY path, hedges included, with
+    no expiry of its own. Undo with clear_pause() / `--clear-pause`.
+
+    Jack, 2026-12-23: "freeze all of the sectors except the first eagle
+    sector". First Eagle has no order step (fe_pipeline places nothing), so a
+    firm-wide entry freeze is that freeze. The board pause allowed a
+    beta-reducing hedge, and the Nov 20-23 SH burst (to 80% of equity) came
+    through exactly that carve-out, so a freeze turns it off."""
     now = now or datetime.now(timezone.utc)
     from datetime import timedelta
+    rec = {
+        "active": True,
+        "freeze": True,
+        "hedges_allowed": False,
+        "set_at": now.isoformat(),
+        "expires_at": (now + timedelta(days=365 * FREEZE_YEARS)).isoformat(),
+        "source": f"chairman_freeze:{by}",
+        "reason": str(reason)[:500],
+    }
+    _write_pause(rec)
+    logger.warning(f"  [risk_gate] CHAIRMAN FREEZE in force ({rec['reason'][:80]}); "
+                   f"undo: python3 risk_gate.py --clear-pause")
+    return rec
+
+
+def _write_pause(rec: dict) -> None:
+    PAUSE_PATH.parent.mkdir(parents=True, exist_ok=True)
+    tmp = PAUSE_PATH.with_suffix(".json.tmp")
+    tmp.write_text(json.dumps(rec, indent=2))
+    os.replace(tmp, PAUSE_PATH)
+
+
+def set_pause(reason: str, source: str = "emergency_board",
+              hours: float = PAUSE_DEFAULT_HOURS, now=None) -> dict:
+    """Put a buy pause in force for `hours`. Returns the record written.
+
+    Never shortens a Chairman freeze: a 24h board vote written over it would
+    end the freeze a day later with nobody deciding to (2026-12-23)."""
+    now = now or datetime.now(timezone.utc)
+    from datetime import timedelta
+    current = pause_state(now)
+    if current and current.get("freeze"):
+        logger.warning(f"  [risk_gate] {source} pause not written: a Chairman "
+                       f"freeze is already in force")
+        return current
     rec = {
         "active": True,
         "set_at": now.isoformat(),
@@ -481,7 +525,7 @@ def check(symbol="", side="", qty=0, price=None, snap=None, now=None) -> tuple:
             hedge = (_hedge_verdict(symbol, side, qty, price, snap)
                      if snap is not None else
                      {"allowed": False, "consulted": False, "reason": ""})
-            if not hedge["allowed"]:
+            if not hedge["allowed"] or pause.get("hedges_allowed") is False:
                 return (False, "BLOCK_BOARD_PAUSE",
                         f"new exposure is paused until {pause.get('expires_at')} "
                         f"by {pause.get('source')}: {str(pause.get('reason'))[:120]}"
@@ -929,6 +973,12 @@ def unverified_streak(entries=None) -> int:
 if __name__ == "__main__":
     import sys
     logging.basicConfig(level=logging.INFO)
+    if "--freeze" in sys.argv:
+        _i = sys.argv.index("--freeze")
+        _why = " ".join(sys.argv[_i + 1:]) or "Chairman freeze"
+        _r = set_freeze(_why, by="cli")
+        print(f"FREEZE in force: {_r['reason']} (undo: python3 risk_gate.py --clear-pause)")
+        sys.exit(0)
     if "--clear-pause" in sys.argv:
         print("pause cleared" if clear_pause(by="cli") else "no pause record to clear")
         sys.exit(0)
