@@ -206,6 +206,14 @@ def _load_ledger() -> list:
         return []
 
 
+def _declared_team() -> str:
+    try:
+        import pod_ledger
+        return pod_ledger.current_attribution() or pod_ledger.UNATTRIBUTED
+    except Exception:
+        return "unattributed"
+
+
 def record(order_id, client_order_id, symbol, side, qty, source=""):
     """Append one placed order. Never raises — a ledger failure must not stop a
     trade, and a missing entry still gets caught by the stamp check."""
@@ -218,6 +226,9 @@ def record(order_id, client_order_id, symbol, side, qty, source=""):
             "side": str(side),
             "qty": str(qty),
             "source": source or (parse_stamp(client_order_id) or {}).get("source", ""),
+            # The team that CHOSE the order (pod_ledger.attributing), not the
+            # program that placed it. 81% of trades had no team on 2026-12-23.
+            "team": _declared_team(),
             "host": _host_tag(),
             "ts": datetime.now(timezone.utc).isoformat(),
         })
