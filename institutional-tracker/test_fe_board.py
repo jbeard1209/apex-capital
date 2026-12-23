@@ -248,6 +248,15 @@ class TestTheScoringSuiteSeesYears(unittest.TestCase):
         self.assertEqual(a.get("da", []), [None, None, None])
         self.assertIsNone(aligned({"source": "YFINANCE", "revenue": [1.0]}).get("years"))
 
+    def test_liabilities_from_assets_minus_equity_when_not_filed(self):
+        # GD and CRUS file no "Liabilities" total: the moat researcher's ROIC
+        # read "0/0 years above 10%". Derive it; never overwrite a filed one.
+        from fe_edgar_fundamentals import aligned
+        d = {**self.EDGAR, "by_year": {**self.EDGAR["by_year"],
+             "total_equity": {"2023": 120.0, "2024": 999.0, "2025": 112.0}}}
+        a = aligned(d)
+        self.assertEqual(a["total_liabilities"], [80.0, 100.0, 98.0])
+
     def test_piotroski_and_altman_score_edgar_data(self):
         import fe_piotroski, fe_altman
         with mock.patch("fe_edgar_fundamentals.get_edgar_fundamentals",

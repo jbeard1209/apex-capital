@@ -31,7 +31,7 @@ CACHE_TTL  = timedelta(hours=24)   # fundamentals change slowly
 # are refetched: before v2 (2026-11-19) shares_outstanding could be a stale,
 # other-class count (BRK-B: 943,242 Class A shares from 2011), and every FE
 # consumer would keep reading it for up to CACHE_TTL after a deploy.
-CACHE_SCHEMA = 3   # v3 (2026-12-23): gross_profit, current_assets, current_liabilities
+CACHE_SCHEMA = 4   # v3 (2026-12-23): gross_profit, current_assets, current_liabilities; v4: total_equity
 # A field whose latest fiscal year lags the filing's latest year by more than
 # this is a concept the issuer stopped using, not a current number.
 MAX_FIELD_LAG_YEARS = 1
@@ -343,6 +343,11 @@ def _fetch_edgar_fundamentals(ticker: str, cik: str) -> Optional[dict]:
         "gross_profit":       (("GrossProfit",), True),
         "current_assets":     (("AssetsCurrent",), False),
         "current_liabilities": (("LiabilitiesCurrent",), False),
+        # GD, CRUS and many others never file a "Liabilities" total, so the
+        # moat researcher's ROIC read 0/0 years. Equity lets aligned() derive
+        # liabilities = assets - equity, which is what the balance sheet says.
+        "total_equity":       (("StockholdersEquityIncludingPortionAttributableToNoncontrollingInterest",
+                                "StockholdersEquity"), False),
     }
     out = {"source": "EDGAR", "cik": cik, "by_year": {}}
     for field, (names, flow) in specs.items():
@@ -433,6 +438,13 @@ def aligned(data: Optional[dict]) -> Optional[dict]:
     for f, series in norm.items():
         out[f] = [series.get(y) for y in years]
     out["years"] = years
+    # Filers without a "Liabilities" line: assets - equity (incl. minority).
+    if "total_assets" in out and "total_equity" in out:
+        liab = list(out.get("total_liabilities") or [None] * len(years))
+        for i, (a, e) in enumerate(zip(out["total_assets"], out["total_equity"])):
+            if liab[i] is None and a is not None and e is not None:
+                liab[i] = a - e
+        out["total_liabilities"] = liab
     return out
 
 
