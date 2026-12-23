@@ -1,0 +1,1148 @@
+#!/usr/bin/env python3
+"""
+APEX CAPITAL — FUNDAMENTAL (SKEENA-STYLE) PAPER TRIAL
+=====================================================
+Jack's idea (2026-12-22): in certain sectors a stock should only be bought after
+the full fundamental process he ran for his TBC pitch on Skeena Resources —
+2-3 drivers, 2-3 theses, a model where every typed number is sourced, worked out
+in the open, or labelled as a judgment, and the question "what is today's price
+already paying for?". Fewer buys, better ones.
+
+The test that came before this file (docs/audit/2026-12-23-skeena-process-test.md)
+found the current research picks add nothing inside their sector (-0.02% over 20
+days vs the sector ETF, n=319) and that a backtest of AI-written models would leak
+hindsight. So this is a FORWARD trial, and it scores **every call** (BUY, PASS,
+AVOID with its value per share), not just the buys: about 40-90 scored calls are
+needed to tell an edge from luck, and buys alone would take years.
+
+Jack chose 2026-12-23: four sectors whose drivers are published in filings —
+mining, REITs, consumer staples, defense.
+
+WHAT THIS FILE DOES NOT DO — by design, until Jack says otherwise:
+  * It places no orders. There is no broker import here, and
+    test_fundamental_trial.TestNoOrders pins that. A BUY call is written to
+    data/fundamental_trial_proposals.json with status "awaiting_jack".
+  * It is not wired into main.py or any crontab. Run it by hand:
+
+      python3 fundamental_trial.py --writeup NNN        # one write-up + call
+      python3 fundamental_trial.py --run --limit 10     # next 10 names due
+      python3 fundamental_trial.py --score              # score matured calls
+      python3 fundamental_trial.py --report             # trial scoreboard
+
+Traceability rule (Jack's model rule, enforced in code): every number in a
+model is a Fact whose source is one of
+    sec:<accession>:<tag>:<period end>      printed in one SEC filing
+    market:<provider>:<date>                a market price, pinned to one date
+    calc:<formula>                          worked out from other Facts
+    judgment:<reason>                       a choice, with the reason
+    inputs:<citation>                       hand-entered from a cited document
+    factset:<page>:<date>                   read off one FactSet page (stage 2)
+A write-up with any untraced number makes no call (status UNTRACED).
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import logging
+import math
+import statistics
+import sys
+from dataclasses import dataclass, field, asdict
+from datetime import date, datetime, timedelta, timezone
+from pathlib import Path
+from typing import Callable, Optional
+
+logger = logging.getLogger("fundamental_trial")
+
+BASE_DIR = Path(__file__).parent
+DATA_DIR = BASE_DIR / "data"
+WRITEUP_DIR = DATA_DIR / "fundamental_trial" / "writeups"
+CALLS_PATH = DATA_DIR / "fundamental_trial_calls.json"
+PROPOSALS_PATH = DATA_DIR / "fundamental_trial_proposals.json"
+MINING_INPUTS_PATH = DATA_DIR / "fundamental_trial_mining_inputs.json"
+
+# A call needs this much margin of safety either way; in between is PASS.
+# 15% mirrors the "margin of safety" idea in the Skeena write-up: the base case
+# must not need the thesis to be right to break even.
+BUY_MARGIN = 0.15
+AVOID_MARGIN = -0.15
+# A name is written up again only after this many days.
+REWRITE_AFTER_DAYS = 30
+SCORE_HORIZONS = (20, 60)   # trading days
+
+# ── Universe ─────────────────────────────────────────────────────────────────
+# US SEC filers only, so every statement number comes from XBRL with an
+# accession number. Benchmarks are the sector ETF, because the question is
+# stock-picking skill inside the sector, not the sector bet.
+SECTORS: dict[str, dict] = {
+    "reits": {
+        "label": "Real Estate (REITs)",
+        "benchmark": "XLRE",
+        "model": "reit_nav",
+        "discount_rate": 0.080,      # stage 2 only (per-share DCF of consensus FCF)
+        "tickers": ["NNN", "O", "ADC", "EPRT", "FCPT", "VICI", "GLPI", "SPG",
+                    "PLD", "PSA", "EXR", "WPC"],
+        "drivers": [
+            "Cap rate the REIT buys at versus its cost of capital (external growth)",
+            "Occupancy and tenant credit (does the rent keep coming?)",
+            "Interest rates: a REIT is priced like a long bond",
+        ],
+    },
+    "staples": {
+        "label": "Consumer Staples",
+        "benchmark": "XLP",
+        "model": "dcf",
+        "discount_rate": 0.080,
+        "tickers": ["PG", "KO", "PEP", "CL", "KMB", "GIS", "MDLZ", "HSY",
+                    "KHC", "CHD", "CLX", "SJM"],
+        "drivers": [
+            "Volume versus price: can it keep raising prices without losing units?",
+            "Gross margin: input costs against pricing power",
+            "Cash conversion: how much of earnings turns into free cash flow",
+        ],
+    },
+    "defense": {
+        "label": "Defense & Aerospace",
+        "benchmark": "ITA",
+        "model": "dcf",
+        "discount_rate": 0.085,
+        "tickers": ["LMT", "NOC", "GD", "RTX", "LHX", "HII", "TXT", "BWXT",
+                    "CW", "TDG"],
+        "drivers": [
+            "Backlog (remaining performance obligations) versus revenue",
+            "Program margins: fixed-price contracts can lose money",
+            "Government budget cycle",
+        ],
+    },
+    # First Eagle candidates outside the four sectors (Jack, 2026-12-23: the
+    # process belongs mainly to the First Eagle pod). Generic DCF, scored vs SPY.
+    "fe_other": {
+        "label": "First Eagle candidate (other sector)",
+        "benchmark": "SPY",
+        "model": "dcf",
+        "discount_rate": 0.090,
+        "tickers": [],
+        "drivers": [
+            "Free cash flow and what drives it (read the 10-K's MD&A)",
+            "Balance sheet: can it survive a bad year?",
+            "What the price already pays for",
+        ],
+    },
+    "mining": {
+        "label": "Mining (precious metals)",
+        "benchmark": "GDX",
+        "model": "mining_nav",
+        "tickers": ["NEM", "RGLD", "CDE", "HL", "SSRM", "FCX"],
+        "drivers": [
+            "Reserves and mine life (from the S-K 1300 technical report)",
+            "All-in sustaining cost per ounce against the metal price",
+            "Metal price: the base case holds today's price flat",
+        ],
+    },
+}
+
+
+FE_APPROVED_PATH = DATA_DIR / "fe_approved_picks.json"
+
+
+def sector_of(ticker: str, fe_ok: bool = True) -> Optional[str]:
+    t = ticker.upper()
+    for k, s in SECTORS.items():
+        if t in s["tickers"]:
+            return k
+    if fe_ok and t in fe_candidates():
+        return "fe_other"
+    return None
+
+
+def fe_candidates() -> list[str]:
+    """Tickers the First Eagle board approved. FE has no order executor (no
+    fe_* module or manager path places its picks, checked 2026-12-23), so its
+    approvals were never bought; the trial is where they get the full process."""
+    d = _load(FE_APPROVED_PATH, {})
+    rows = d.get("approved", []) if isinstance(d, dict) else d
+    return sorted({str(r.get("ticker", "")).upper() for r in rows if r.get("ticker")})
+
+
+# ── Facts ────────────────────────────────────────────────────────────────────
+SOURCE_KINDS = ("sec:", "market:", "calc:", "judgment:", "inputs:", "factset:")
+
+
+@dataclass
+class Fact:
+    label: str
+    value: float
+    source: str
+    unit: str = "USD"
+
+    def traced(self) -> bool:
+        if self.value is None or (isinstance(self.value, float) and math.isnan(self.value)):
+            return False
+        return any(self.source.startswith(k) and len(self.source) > len(k) + 1
+                   for k in SOURCE_KINDS)
+
+    @property
+    def is_judgment(self) -> bool:
+        return self.source.startswith("judgment:")
+
+
+def untraced(facts: list[Fact]) -> list[Fact]:
+    return [f for f in facts if not f.traced()]
+
+
+def calc(label: str, value: float, formula: str, unit: str = "USD") -> Fact:
+    return Fact(label, value, f"calc:{formula}", unit)
+
+
+# ── SEC XBRL reading, with the accession of every number ─────────────────────
+FORMS = ("10-K", "10-Q", "10-K/A", "10-Q/A")
+
+
+def _entries(facts: dict, tag: str, unit: str = "USD") -> list[dict]:
+    for ns in ("us-gaap", "dei"):
+        node = facts.get("facts", {}).get(ns, {}).get(tag)
+        if node and unit in node.get("units", {}):
+            return [e for e in node["units"][unit] if e.get("form") in FORMS]
+    return []
+
+
+def _span(e: dict) -> Optional[int]:
+    if not e.get("start"):
+        return None
+    return (date.fromisoformat(e["end"]) - date.fromisoformat(e["start"])).days
+
+
+def balance_sheet_date(facts: dict) -> Optional[str]:
+    ends = [e["end"] for e in _entries(facts, "Assets")]
+    return max(ends) if ends else None
+
+
+def instant(facts: dict, tag: str, at: str, unit: str = "USD") -> Optional[Fact]:
+    """Value of a balance-sheet tag exactly at the balance-sheet date `at`.
+
+    Exact-date only: NNN tags LongTermDebt for a single note dated 2026-01-15
+    ($200M) while its real debt is ~$5.0B, so "latest value of the tag" picks a
+    wrong number. A tag missing at `at` is missing, not stale-filled."""
+    hits = [e for e in _entries(facts, tag, unit) if e["end"] == at]
+    if not hits:
+        return None
+    e = sorted(hits, key=lambda e: e.get("filed", ""))[-1]
+    return Fact(tag, float(e["val"]), f"sec:{e['accn']}:{tag}:{e['end']}", unit)
+
+
+# A tag whose newest period ends this long before the balance sheet is one the
+# issuer stopped using (LMT tagged capex PaymentsToAcquirePropertyPlantAndEquipment
+# until 2013, then PaymentsToAcquireProductiveAssets): treat it as missing so
+# first_ttm() moves on, instead of pairing 2026 cash flow with 2013 capex.
+MAX_STALE_DAYS = 120
+
+
+def ttm(facts: dict, tag: str, unit: str = "USD") -> Optional[Fact]:
+    """Trailing-twelve-month value of a flow tag.
+
+    Latest annual value if it is the newest period; otherwise
+    FY + current YTD - prior-year YTD of the same length (Q4 is never filed on
+    its own, so summing quarters doesn't work)."""
+    es = [e for e in _entries(facts, tag, unit) if _span(e)]
+    if not es:
+        return None
+    latest_end = max(e["end"] for e in es)
+    bs = balance_sheet_date(facts)
+    if bs and (date.fromisoformat(bs) - date.fromisoformat(latest_end)).days > MAX_STALE_DAYS:
+        return None
+    annual = [e for e in es if 350 <= _span(e) <= 380]
+    if not annual:
+        return None
+    fy = max(annual, key=lambda e: (e["end"], e.get("filed", "")))
+    if fy["end"] == latest_end:
+        return Fact(f"{tag} (TTM)", float(fy["val"]),
+                    f"sec:{fy['accn']}:{tag}:{fy['end']}", unit)
+    cur = [e for e in es if e["end"] == latest_end and e["start"] > fy["end"] and _span(e) < 350]
+    if not cur:
+        return None
+    ytd = max(cur, key=lambda e: _span(e))
+    prior_end = (date.fromisoformat(ytd["end"]) - timedelta(days=365))
+    prior = [e for e in es if abs((date.fromisoformat(e["end"]) - prior_end).days) <= 7
+             and abs(_span(e) - _span(ytd)) <= 7]
+    if not prior:
+        return None
+    py = max(prior, key=lambda e: e.get("filed", ""))
+    val = float(fy["val"]) + float(ytd["val"]) - float(py["val"])
+    return Fact(f"{tag} (TTM)", val,
+                f"sec:{ytd['accn']}:{tag}:{ytd['end']} (FY {fy['end']} {fy['accn']} "
+                f"+ YTD {ytd['end']} - YTD {py['end']} {py['accn']})", unit)
+
+
+def first_ttm(facts: dict, *tags: str) -> Optional[Fact]:
+    for t in tags:
+        f = ttm(facts, t)
+        if f:
+            return f
+    return None
+
+
+def annual_series(facts: dict, tag: str, recent_years: int = 5) -> dict[str, Fact]:
+    """Annual 10-K values of a tag, by fiscal-year end, last `recent_years` only."""
+    out: dict[str, Fact] = {}
+    bs = balance_sheet_date(facts)
+    floor = str(int(bs[:4]) - recent_years) if bs else "0000"
+    for e in _entries(facts, tag):
+        if e["end"][:4] <= floor:
+            continue
+        s = _span(e)
+        if s and 350 <= s <= 380 and e.get("form", "").startswith("10-K"):
+            y = e["end"][:4]
+            if y not in out or e.get("filed", "") > out[y].source:
+                out[y] = Fact(f"{tag} FY{y}", float(e["val"]),
+                              f"sec:{e['accn']}:{tag}:{e['end']}")
+    return out
+
+
+# Debt: the first set whose REQUIRED tags all exist at the balance-sheet date
+# wins; OPTIONAL tags are added if present. Sets never mix a total with its own
+# parts, so nothing is double-counted. The write-up lists the tags used, so a
+# reviewer can check them against the balance sheet.
+_ST = ("CommercialPaper", "ShortTermBorrowings", "NotesAndLoansPayable")
+DEBT_SETS: list[tuple[tuple[str, ...], tuple[str, ...]]] = [
+    (("DebtLongtermAndShorttermCombinedAmount",), ()),
+    (("LongTermDebtAndCapitalLeaseObligationsIncludingCurrentMaturities",), _ST),
+    (("LongTermDebt",), _ST),
+    (("LongTermDebtNoncurrent", "LongTermDebtCurrent"), _ST),
+    (("LongTermDebtNoncurrent", "DebtCurrent"), ()),
+    (("LongTermDebtAndCapitalLeaseObligations", "LongTermDebtAndCapitalLeaseObligationsCurrent"), _ST),
+    (("LongTermDebtAndCapitalLeaseObligations", "DebtCurrent"), ()),
+    (("LongTermDebtAndCapitalLeaseObligations",), _ST + ("LineOfCredit",)),
+    (("NotesPayable",), ("LinesOfCreditCurrent", "LineOfCredit", "LoansPayable", "CommercialPaper")),
+    (("UnsecuredDebt",), ("LineOfCredit", "LinesOfCreditCurrent", "SecuredDebt")),
+    (("SeniorNotes",), ("LineOfCredit", "LinesOfCreditCurrent", "LoansPayable")),
+    (("LongTermDebtNoncurrent",), _ST),
+]
+
+
+def total_debt(facts: dict, at: str) -> tuple[Optional[Fact], list[Fact]]:
+    for required, optional in DEBT_SETS:
+        req = [instant(facts, t, at) for t in required]
+        if any(p is None for p in req):
+            continue
+        parts = req + [p for p in (instant(facts, t, at) for t in optional) if p is not None]
+        val = sum(p.value for p in parts)
+        return calc("Total debt", val, " + ".join(p.label for p in parts)), parts
+    return None, []
+
+
+def shares_outstanding(facts: dict) -> Optional[Fact]:
+    """Cover-page share count (summed across classes filed on the same date).
+    Falls back to the latest quarter's diluted weighted-average count when the
+    cover count is missing or zero (SPG files a 0 row for its partnership)."""
+    es = [e for e in _entries(facts, "EntityCommonStockSharesOutstanding", "shares")
+          if float(e.get("val") or 0) > 0]
+    if es:
+        last = max(e["end"] for e in es)
+        rows = [e for e in es if e["end"] == last]
+        latest_filed = max(e.get("filed", "") for e in rows)
+        rows = {(e.get("frame"), e["val"]): e for e in rows if e.get("filed", "") == latest_filed}
+        val = sum(float(e["val"]) for e in rows.values())
+        e0 = next(iter(rows.values()))
+        return Fact("Shares outstanding", val,
+                    f"sec:{e0['accn']}:EntityCommonStockSharesOutstanding:{last}", "shares")
+    wa = [e for e in _entries(facts, "WeightedAverageNumberOfDilutedSharesOutstanding", "shares")
+          if _span(e) and _span(e) < 100 and float(e.get("val") or 0) > 0]
+    if not wa:
+        return None
+    e = max(wa, key=lambda e: (e["end"], e.get("filed", "")))
+    return Fact("Shares (diluted weighted average, latest quarter)", float(e["val"]),
+                f"sec:{e['accn']}:WeightedAverageNumberOfDilutedSharesOutstanding:{e['end']}",
+                "shares")
+
+
+CASH_TAGS = ("CashAndCashEquivalentsAtCarryingValue",
+             "CashAndCashEquivalentsAtCarryingValueIncludingDiscontinuedOperations",
+             "CashCashEquivalentsRestrictedCashAndRestrictedCashEquivalents", "Cash")
+
+
+def cash_at(facts: dict, at: Optional[str]) -> Optional[Fact]:
+    if not at:
+        return None
+    for t in CASH_TAGS:
+        f = instant(facts, t, at)
+        if f:
+            return f
+    return None
+
+
+# ── Market data ──────────────────────────────────────────────────────────────
+def _yahoo_closes(ticker: str, start: date, end: date) -> dict[str, float]:
+    import yfinance as yf
+    df = yf.download(ticker, start=start.isoformat(),
+                     end=(end + timedelta(days=1)).isoformat(),
+                     progress=False, auto_adjust=True)
+    if df is None or df.empty:
+        return {}
+    col = df["Close"]
+    if hasattr(col, "columns"):          # yfinance >=0.2.50 returns a frame
+        col = col.iloc[:, 0]
+    return {d.strftime("%Y-%m-%d"): float(v) for d, v in col.dropna().items()}
+
+
+def price_fact(ticker: str, closes_fn: Callable = _yahoo_closes,
+               today: Optional[date] = None) -> Optional[Fact]:
+    today = today or date.today()
+    c = closes_fn(ticker, today - timedelta(days=10), today)
+    if not c:
+        return None
+    d = max(c)
+    return Fact(f"{ticker} close", c[d], f"market:yahoo:{d}")
+
+
+# ── Valuation templates ──────────────────────────────────────────────────────
+@dataclass
+class Model:
+    value_per_share: Optional[float] = None
+    facts: list[Fact] = field(default_factory=list)
+    theses: list[str] = field(default_factory=list)
+    sensitivity: list[str] = field(default_factory=list)
+    growth_hist: Optional[float] = None   # sourced revenue CAGR, reused by stage 2
+    status: str = "OK"            # OK | NEEDS_INPUTS | NO_DATA | UNTRACED | CHECK_DATA
+    notes: list[str] = field(default_factory=list)
+
+
+def _dcf_equity(fcf: float, g1: float, r: float, tg: float, years: int = 10) -> float:
+    """Two-stage DCF of enterprise value: g1 for 5 years, fading linearly to the
+    terminal rate by year 10, Gordon terminal value, mid-year discounting."""
+    v, f = 0.0, fcf
+    for y in range(1, years + 1):
+        g = g1 if y <= 5 else g1 + (tg - g1) * (y - 5) / (years - 5)
+        f *= 1 + g
+        v += f / (1 + r) ** (y - 0.5)
+    tv = f * (1 + tg) / (r - tg)
+    return v + tv / (1 + r) ** years
+
+
+def _solve(fn: Callable[[float], float], target: float, lo: float, hi: float) -> Optional[float]:
+    flo, fhi = fn(lo) - target, fn(hi) - target
+    if flo * fhi > 0:
+        return None
+    for _ in range(80):
+        mid = (lo + hi) / 2
+        fm = fn(mid) - target
+        if flo * fm <= 0:
+            hi, fhi = mid, fm
+        else:
+            lo, flo = mid, fm
+    return (lo + hi) / 2
+
+
+def model_dcf(ticker: str, sector: str, facts: dict, price: Fact) -> Model:
+    m = Model()
+    at = balance_sheet_date(facts)
+    ocf = first_ttm(facts, "NetCashProvidedByUsedInOperatingActivities",
+                    "NetCashProvidedByUsedInOperatingActivitiesContinuingOperations")
+    capex = first_ttm(facts, "PaymentsToAcquirePropertyPlantAndEquipment",
+                      "PaymentsToAcquireProductiveAssets", "PaymentsForCapitalImprovements")
+    rev = first_ttm(facts, "Revenues", "RevenueFromContractWithCustomerExcludingAssessedTax",
+                    "RevenueFromContractWithCustomerIncludingAssessedTax", "SalesRevenueNet")
+    sh = shares_outstanding(facts)
+    cash = cash_at(facts, at)
+    debt, debt_parts = total_debt(facts, at) if at else (None, [])
+    missing = [n for n, v in [("operating cash flow", ocf), ("capex", capex),
+                              ("revenue", rev), ("shares", sh), ("cash", cash),
+                              ("debt", debt)] if v is None]
+    if missing:
+        m.status, m.notes = "NO_DATA", [f"Missing in XBRL: {', '.join(missing)}"]
+        return m
+    fcf_ttm = calc("Free cash flow (TTM)", ocf.value - capex.value, "operating cash flow - capex")
+    # Base FCF = the MEDIAN of the last three fiscal years and the TTM. Cash
+    # flow swings with one-offs both ways: defense TTM is lifted by customer
+    # advances (GD's TTM made it a +36% "BUY" on the first run; FactSet
+    # consensus FCF/share valued it below the price), and KO's 2024 is cut by
+    # a tax deposit. A median ignores one bad or one lucky year.
+    ocf_y = annual_series(facts, ocf.label.split(" ")[0], 4)
+    cap_y = annual_series(facts, capex.label.split(" ")[0], 4)
+    yrs = sorted(set(ocf_y) & set(cap_y))[-3:]
+    fcf = fcf_ttm
+    if len(yrs) == 3:
+        vals = [ocf_y[y].value - cap_y[y].value for y in yrs] + [fcf_ttm.value]
+        m.facts += [ocf_y[y] for y in yrs] + [cap_y[y] for y in yrs]
+        fcf = calc("Free cash flow (base)", statistics.median(vals),
+                   "median of FCF for FY" + ", FY".join(yrs) + " and TTM")
+    hist = annual_series(facts, rev.label.split(" ")[0])
+    years = sorted(hist)
+    if len(years) >= 4:
+        a, b = hist[years[-4]], hist[years[-1]]
+        cagr = (b.value / a.value) ** (1 / 3) - 1 if a.value > 0 else 0.0
+        cagr_f = calc("Revenue growth, 3-yr CAGR", cagr,
+                      f"({b.label} / {a.label})^(1/3) - 1", "ratio")
+        m.facts += [a, b]
+    else:
+        cagr_f = Fact("Revenue growth, 3-yr CAGR", 0.0,
+                      "judgment:fewer than 4 annual filings; assume no growth", "ratio")
+    m.growth_hist = cagr_f.value
+    g1 = Fact("Growth, years 1-5", max(0.0, min(cagr_f.value, 0.08)),
+              "judgment:3-yr revenue CAGR, floored at 0% and capped at 8% "
+              "(a mature company rarely compounds faster)", "ratio")
+    r = Fact("Discount rate", SECTORS[sector]["discount_rate"],
+             "judgment:sector cost of capital for a large, stable US company", "ratio")
+    tg = Fact("Terminal growth", 0.025, "judgment:about long-run nominal GDP less a margin",
+              "ratio")
+    ev = _dcf_equity(fcf.value, g1.value, r.value, tg.value)
+    ev_f = calc("Enterprise value (DCF)", ev, "two-stage DCF of free cash flow")
+    eq = calc("Equity value", ev - debt.value + cash.value, "EV - debt + cash")
+    vps = calc("Value per share", eq.value / sh.value, "equity value / shares", "USD/share")
+    mcap = price.value * sh.value
+    implied = _solve(lambda g: _dcf_equity(fcf.value, g, r.value, tg.value) - debt.value + cash.value,
+                     mcap, -0.10, 0.30)
+    m.facts += [price, rev, ocf, capex, fcf_ttm, fcf, cash, *debt_parts, debt, sh, cagr_f, g1, r,
+                tg, ev_f, eq, vps]
+    m.value_per_share = vps.value
+    if implied is not None:
+        imp = calc("Growth the price implies, years 1-5", implied,
+                   "solve DCF(g) = market cap", "ratio")
+        m.facts.append(imp)
+        verb = "more" if implied > cagr_f.value else "less"
+        m.theses.append(
+            f"What the price pays for: {implied:.1%} a year of cash-flow growth for five years, "
+            f"{verb} than the {cagr_f.value:.1%} revenue growth of the last three years.")
+    else:
+        m.theses.append("What the price pays for: outside a -10% to +30% growth range; "
+                        "the DCF cannot explain this price.")
+    # Sector driver, sourced
+    if sector == "defense":
+        rpo = instant(facts, "RevenueRemainingPerformanceObligation", at)
+        if rpo:
+            cov = calc("Backlog / revenue", rpo.value / rev.value,
+                       "remaining performance obligations / TTM revenue", "years")
+            m.facts += [rpo, cov]
+            m.theses.append(f"Backlog covers {cov.value:.1f} years of revenue, which is how much of "
+                            "the five-year growth is already contracted.")
+        else:
+            m.notes.append("Backlog (RevenueRemainingPerformanceObligation) not tagged at the "
+                           "balance-sheet date; read it from the 10-K by hand.")
+    if sector == "staples":
+        gp = ttm(facts, "GrossProfit")
+        if gp:
+            gm = calc("Gross margin (TTM)", gp.value / rev.value, "gross profit / revenue", "ratio")
+            m.facts += [gp, gm]
+            m.theses.append(f"Gross margin is {gm.value:.1%}: pricing power is the driver to watch "
+                            "against input costs.")
+    m.theses.append(f"Cash conversion: base free cash flow is {fcf.value / rev.value:.1%} of revenue.")
+    for dr in (-0.01, 0.01):
+        alt = (_dcf_equity(fcf.value, g1.value, r.value + dr, tg.value) - debt.value + cash.value) / sh.value
+        m.sensitivity.append(f"Discount rate {r.value + dr:.1%}: ${alt:,.2f} a share")
+    for dg in (-0.02, 0.02):
+        alt = (_dcf_equity(fcf.value, max(-0.05, g1.value + dg), r.value, tg.value) - debt.value
+               + cash.value) / sh.value
+        m.sensitivity.append(f"Growth {g1.value + dg:.1%}: ${alt:,.2f} a share")
+    return m
+
+
+# Cap rates are judgments. NNN's 10-Q prints its own 2026 acquisition and
+# disposition cap rates (7.3% / 7.3%); for others, a subtype default is used
+# until a write-up replaces it with the REIT's own printed number.
+# Cap rates are judgments, by property type, until a write-up replaces one
+# with the REIT's own printed number (NNN prints 7.3% for 2026 deals).
+# A single 7% for everything made PSA (self-storage) -73% and PLD (industrial)
+# -37% on the first live run: those trade near 5-5.5% privately.
+REIT_SUBTYPE = {
+    "NNN": "net_lease", "O": "net_lease", "ADC": "net_lease", "EPRT": "net_lease",
+    "FCPT": "net_lease", "WPC": "net_lease", "VICI": "gaming", "GLPI": "gaming",
+    "SPG": "mall", "PLD": "industrial", "PSA": "storage", "EXR": "storage",
+}
+SUBTYPE_CAP = {"net_lease": 0.070, "gaming": 0.070, "mall": 0.065, "industrial": 0.050,
+               "storage": 0.055}
+REIT_CAP_RATES: dict[str, tuple[float, str]] = {
+    "NNN": (0.073, "NNN's own 9M-2026 acquisition and disposition cap rate, 10-Q "
+                   "0001193125-26-446273"),
+}
+
+
+def reit_cap_rate(ticker: str) -> tuple[float, str]:
+    if ticker in REIT_CAP_RATES:
+        return REIT_CAP_RATES[ticker]
+    sub = REIT_SUBTYPE.get(ticker, "net_lease")
+    return SUBTYPE_CAP[sub], (f"typical private-market cap rate for US {sub.replace('_', ' ')} "
+                              "property; replace with the REIT's own printed number")
+
+
+def model_reit_nav(ticker: str, facts: dict, price: Fact) -> Model:
+    """NAV the Skeena way, for property: value today's property cash earnings
+    at a cap rate, less debt, plus cash. Cash earnings = EBITDAre (NAREIT's
+    definition: net income + interest + taxes + D&A + impairments - gains on
+    sale), because every REIT files those lines; OperatingIncomeLoss is missing
+    for O and FCPT."""
+    m = Model()
+    at = balance_sheet_date(facts)
+    ni = first_ttm(facts, "NetIncomeLoss", "ProfitLoss", "NetIncomeLossAvailableToCommonStockholdersBasic")
+    intx = first_ttm(facts, "InterestExpense", "InterestExpenseNonoperating", "InterestExpenseDebt",
+                     "InterestExpenseOperating", "InterestAndDebtExpense")
+    tax = ttm(facts, "IncomeTaxExpenseBenefit")
+    da = first_ttm(facts, "DepreciationAndAmortization", "DepreciationDepletionAndAmortization",
+                   "RealEstateDepreciationAndAmortization", "DepreciationAmortizationAndAccretionNet")
+    if da is None:
+        da = Fact("D&A", 0.0, "judgment:no D&A tag filed; leases booked as financing receivables "
+                              "(e.g. VICI, GLPI) are not depreciated")
+    imp = first_ttm(facts, "ImpairmentOfRealEstate", "AssetImpairmentCharges")
+    gains = first_ttm(facts, "GainsLossesOnSalesOfInvestmentRealEstate", "GainLossOnSaleOfProperties")
+    sh = shares_outstanding(facts)
+    cash = cash_at(facts, at)
+    debt, debt_parts = total_debt(facts, at) if at else (None, [])
+    liab = instant(facts, "Liabilities", at) if at else None
+    missing = [n for n, v in [("net income", ni), ("interest", intx), ("shares", sh),
+                              ("cash", cash), ("debt", debt)] if v is None]
+    if missing:
+        m.status, m.notes = "NO_DATA", [f"Missing in XBRL: {', '.join(missing)}"]
+        return m
+    adds = [x for x in (tax, da, imp) if x]
+    noi = calc("Property cash earnings (EBITDAre, TTM)",
+               ni.value + intx.value + sum(x.value for x in adds) - (gains.value if gains else 0.0),
+               "net income + interest + taxes + D&A + impairments - gains on sale")
+    cap_v, cap_why = reit_cap_rate(ticker)
+    cap = Fact("Cap rate", cap_v, f"judgment:{cap_why}", "ratio")
+    gav = calc("Property value", noi.value / cap.value, "NOI / cap rate")
+    nav = calc("NAV", gav.value - debt.value + cash.value, "property value - debt + cash")
+    vps = calc("NAV per share", nav.value / sh.value, "NAV / shares", "USD/share")
+    m.facts += [price, ni, intx, *adds] + ([gains] if gains else []) + [
+        noi, cap, gav, cash, *debt_parts, debt, sh, nav, vps]
+    m.value_per_share = vps.value
+    if liab and debt.value < 0.4 * liab.value:
+        m.notes.append(f"Debt found (${debt.value/1e6:,.0f}M) is under 40% of total liabilities "
+                       f"(${liab.value/1e6:,.0f}M); a debt tag may be missing. Check the balance sheet.")
+    ev = price.value * sh.value + debt.value - cash.value
+    implied = calc("Cap rate the price implies", noi.value / ev, "NOI / (market cap + debt - cash)",
+                   "ratio")
+    m.facts.append(implied)
+    m.theses.append(
+        f"What the price pays for: a {implied.value:.2%} cap rate on today's properties, against "
+        f"{cap.value:.2%} used here. A lower implied cap rate means the market prices the "
+        "properties richer than they trade privately.")
+    if da.value > 0:
+        ffo = calc("FFO (TTM)", ni.value + da.value + (imp.value if imp else 0.0)
+                   - (gains.value if gains else 0.0),
+                   "net income + D&A + impairments - gains on sale")
+        m.facts.append(ffo)
+        m.theses.append(f"Price is {price.value * sh.value / ffo.value:.1f}x FFO.")
+    for dc in (-0.005, 0.005):
+        alt = (noi.value / (cap.value + dc) - debt.value + cash.value) / sh.value
+        m.sensitivity.append(f"Cap rate {cap.value + dc:.2%}: ${alt:,.2f} a share")
+    return m
+
+
+def load_mining_inputs() -> dict:
+    try:
+        return json.loads(MINING_INPUTS_PATH.read_text())
+    except Exception:
+        return {}
+
+
+def model_mining_nav(ticker: str, facts: dict, price: Fact, metal_price: Optional[Fact],
+                     inputs: Optional[dict] = None) -> Model:
+    """Skeena's method: add up each year's free cash flow until the reserves run
+    out, discount at 5% mid-year, no terminal value, less debt plus cash.
+
+    Reserves, production and AISC are not in XBRL; they come from the S-K 1300
+    technical report and are hand-entered with a citation in
+    data/fundamental_trial_mining_inputs.json. No inputs -> no call."""
+    m = Model()
+    inp = (inputs if inputs is not None else load_mining_inputs()).get(ticker)
+    if not inp:
+        m.status = "NEEDS_INPUTS"
+        m.notes.append(f"Add {ticker} to {MINING_INPUTS_PATH.name}: reserves_oz, "
+                       "production_oz_per_year, aisc_per_oz, each with its source.")
+        return m
+    if metal_price is None:
+        m.status, m.notes = "NO_DATA", ["No gold price"]
+        return m
+    at = balance_sheet_date(facts)
+    sh = shares_outstanding(facts)
+    cash = cash_at(facts, at)
+    debt, debt_parts = total_debt(facts, at) if at else (None, [])
+    if not (sh and cash and debt):
+        m.status, m.notes = "NO_DATA", ["Missing shares, cash or debt in XBRL"]
+        return m
+    res = Fact("Reserves (oz)", float(inp["reserves_oz"]),
+               f"inputs:{inp['reserves_source']}", "oz")
+    prod = Fact("Production per year (oz)", float(inp["production_oz_per_year"]),
+                f"inputs:{inp['production_source']}", "oz")
+    aisc = Fact("All-in sustaining cost", float(inp["aisc_per_oz"]),
+                f"inputs:{inp['aisc_source']}", "USD/oz")
+    tax = Fact("Tax rate", 0.30, "judgment:blended mining tax rate", "ratio")
+    r = Fact("Discount rate", 0.05, "judgment:Jack's Skeena convention (5%, industry standard)",
+             "ratio")
+    life = calc("Mine life", res.value / prod.value, "reserves / production", "years")
+    margin = calc("Margin per oz", metal_price.value - aisc.value, "gold price - AISC", "USD/oz")
+    yearly = prod.value * margin.value * (1 - tax.value)
+    full, frac = int(life.value), life.value - int(life.value)
+    pv = sum(yearly / (1 + r.value) ** (y - 0.5) for y in range(1, full + 1))
+    pv += frac * yearly / (1 + r.value) ** (full + frac / 2)
+    pv_f = calc("PV of reserve cash flows", pv,
+                "sum of production x margin x (1 - tax), discounted mid-year, until reserves run out")
+    nav = calc("NAV", pv - debt.value + cash.value, "PV - debt + cash")
+    vps = calc("NAV per share", nav.value / sh.value, "NAV / shares", "USD/share")
+    m.facts += [price, metal_price, res, prod, aisc, tax, r, life, margin, pv_f, cash,
+                *debt_parts, debt, sh, nav, vps]
+    m.value_per_share = vps.value
+    target = price.value * sh.value + debt.value - cash.value
+    be = _solve(lambda g: sum(prod.value * (g - aisc.value) * (1 - tax.value) / (1 + r.value) ** (y - 0.5)
+                              for y in range(1, full + 1)), target, 0, 20000)
+    if be:
+        m.facts.append(calc("Gold price the share price implies", be, "solve NAV(gold) = market EV",
+                            "USD/oz"))
+        m.theses.append(f"What the price pays for: gold at about ${be:,.0f}/oz held flat for the "
+                        f"{life.value:.1f}-year reserve life, against ${metal_price.value:,.0f} today.")
+    m.theses.append("Upside left out of the value: reserves added beyond today's report, and any "
+                    "producer rerate (the Skeena lesson: keep it out of the target).")
+    for dp in (-0.10, 0.10):
+        g = metal_price.value * (1 + dp)
+        alt_pv = sum(prod.value * (g - aisc.value) * (1 - tax.value) / (1 + r.value) ** (y - 0.5)
+                     for y in range(1, full + 1))
+        m.sensitivity.append(f"Gold ${g:,.0f}: ${(alt_pv - debt.value + cash.value) / sh.value:,.2f} a share")
+    return m
+
+
+# ── Write-up and call ────────────────────────────────────────────────────────
+# Verdicts are SECTOR-RELATIVE. The first live run (2026-12-23) with absolute
+# verdicts called 19 of 31 names AVOID, every staple among them: a mechanical
+# 8% discount rate makes a whole sector look dear (the FE pod found the same,
+# memory fe-valuation-fix). That measures the discount rate, not the company.
+# The trial scores each call against its sector ETF, so the call must say
+# whether a stock is cheap *against its sector peers* — Jack's own Skeena
+# comparison was against peers on price to NAV.
+MIN_PEERS_FOR_RELATIVE = 4
+PEER_WINDOW_DAYS = 45
+
+
+def verdict_for(upside: Optional[float], peer_median: Optional[float] = None) -> str:
+    if upside is None:
+        return "NONE"
+    rel = upside - (peer_median or 0.0)
+    if rel >= BUY_MARGIN:
+        return "BUY"
+    if rel <= AVOID_MARGIN:
+        return "AVOID"
+    return "PASS"
+
+
+def _fmt(f: Fact) -> str:
+    if f.unit == "ratio":
+        return f"{f.value:.2%}"
+    if f.unit == "shares":
+        return f"{f.value / 1e6:,.2f}M"
+    if f.unit == "years":
+        return f"{f.value:,.1f}"
+    if f.unit == "oz":
+        return f"{f.value:,.0f}"
+    if f.unit in ("USD/share", "USD/oz"):
+        return f"${f.value:,.2f}"
+    if abs(f.value) >= 1e6:
+        return f"${f.value / 1e6:,.1f}M"
+    return f"${f.value:,.2f}"
+
+
+def render_writeup(c: dict, m: Model, price: Fact) -> str:
+    s = SECTORS[c["sector"]]
+    judg = [f for f in m.facts if f.is_judgment]
+    lines = [
+        f"# {c['ticker']}: {s['label']} — {c['verdict']}",
+        "",
+        f"Run {c['date']}. Price {_fmt(price)} ({price.source}). Benchmark {s['benchmark']}. "
+        f"Model: {s['model']}. Status: {c['status']}. Paper trial only: no order is placed "
+        "from this write-up.",
+        "",
+        "## Drivers",
+        *[f"- {d}" for d in s["drivers"]],
+        "",
+        "## Theses",
+        *[f"{i}. {t}" for i, t in enumerate(m.theses, 1)],
+        "",
+        "## Model",
+        "| Item | Value | Source |",
+        "|---|---|---|",
+        *[f"| {f.label} | {_fmt(f)} | {f.source} |" for f in m.facts],
+        "",
+    ]
+    if m.sensitivity:
+        lines += ["## Sensitivity", *[f"- {x}" for x in m.sensitivity], ""]
+    lines += ["## Judgments", *[f"- {f.label}: {f.source[len('judgment:'):]}" for f in judg], ""]
+    if m.notes:
+        lines += ["## Notes for the reviewer", *[f"- {n}" for n in m.notes], ""]
+    if c["upside"] is not None:
+        pm = c.get("peer_median_upside")
+        peer = (f"Sector peers' median: {pm:+.1%} (n={c['n_peers']}), so relative {c['upside'] - pm:+.1%}."
+                if pm is not None else
+                f"Fewer than {MIN_PEERS_FOR_RELATIVE} sector peers valued, so the call is absolute.")
+        lines += [f"## Verdict: {c['verdict']}",
+                  f"Value {m.value_per_share:,.2f} a share against {price.value:,.2f} "
+                  f"({c['upside']:+.1%}). {peer} BUY needs {BUY_MARGIN:+.0%} or more, AVOID "
+                  f"{AVOID_MARGIN:+.0%} or less; in between is PASS.", ""]
+    fs = c.get("factset")
+    if fs:
+        lines += ["## Stage 2: FactSet consensus check", f"Status: {fs['status']}."]
+        for f in fs.get("facts", []):
+            lines.append(f"- {f['label']}: {f['value']:,.4g} ({f['source']})")
+        if fs.get("implied_growth") is not None:
+            lines.append(f"- Growth the price implies on consensus: {fs['implied_growth']:.1%} a year")
+        if fs.get("target_price"):
+            lines.append(f"- FactSet mean target price: ${fs['target_price']:,.2f}")
+        lines.append("")
+    lines.append(f"Traceability: {len(m.facts)} numbers, {len(untraced(m.facts))} untraced, "
+                 f"{len(judg)} judgments.")
+    return "\n".join(lines) + "\n"
+
+
+def _load(path: Path, default):
+    try:
+        return json.loads(path.read_text())
+    except Exception:
+        return default
+
+
+def _save(path: Path, obj) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_suffix(path.suffix + ".tmp")
+    tmp.write_text(json.dumps(obj, indent=2, default=str))
+    tmp.replace(path)
+
+
+def _fetch_facts(ticker: str) -> Optional[dict]:
+    from fe_edgar_fundamentals import _get_cik, _fetch_facts_json
+    cik = _get_cik(ticker)
+    return _fetch_facts_json(ticker, cik) if cik else None
+
+
+# A note that starts with one of these means a number may be wrong: no call.
+DATA_WARNINGS = ("Debt found",)
+
+
+def evaluate(ticker: str, *, facts_fn: Callable = _fetch_facts,
+             closes_fn: Callable = _yahoo_closes, today: Optional[date] = None,
+             mining_inputs: Optional[dict] = None) -> tuple[dict, Model, Optional[Fact]]:
+    """Build one stock's model. No verdict yet (that needs its peers)."""
+    ticker = ticker.upper()
+    today = today or date.today()
+    sector = sector_of(ticker)
+    if not sector:
+        raise ValueError(f"{ticker} is not in the trial universe")
+    price = price_fact(ticker, closes_fn, today)
+    facts = facts_fn(ticker) if price is not None else None
+    if price is None or not facts:
+        m = Model(status="NO_DATA", notes=["No price" if price is None else "No SEC facts"])
+    else:
+        kind = SECTORS[sector]["model"]
+        if kind == "dcf":
+            m = model_dcf(ticker, sector, facts, price)
+        elif kind == "reit_nav":
+            m = model_reit_nav(ticker, facts, price)
+        else:
+            gold = price_fact("GC=F", closes_fn, today)
+            if gold:
+                gold = Fact("Gold price (front-month future)", gold.value, gold.source, "USD/oz")
+            m = model_mining_nav(ticker, facts, price, gold, mining_inputs)
+    if m.status == "OK" and untraced(m.facts):
+        m.status = "UNTRACED"
+        m.notes.append("Untraced: " + ", ".join(f.label for f in untraced(m.facts)))
+    if m.status == "OK" and any(n.startswith(DATA_WARNINGS) for n in m.notes):
+        m.status = "CHECK_DATA"
+    upside = (m.value_per_share / price.value - 1
+              if m.status == "OK" and m.value_per_share is not None and price.value > 0 else None)
+    c = {
+        "ticker": ticker, "sector": sector, "benchmark": SECTORS[sector]["benchmark"],
+        "date": today.isoformat(), "price_date": price.source.split(":")[-1] if price else None,
+        "price": price.value if price else None, "value_per_share": m.value_per_share,
+        "upside": upside, "verdict": "NONE", "status": m.status,
+        "n_facts": len(m.facts), "n_judgments": sum(f.is_judgment for f in m.facts),
+        "n_untraced": len(untraced(m.facts)), "notes": m.notes, "scores": {},
+        "growth_hist": m.growth_hist,
+    }
+    return c, m, price
+
+
+def peer_upsides(calls: list[dict], sector: str, today: date, exclude: set[str]) -> dict[str, float]:
+    """Latest valued upside per ticker in the sector, from recent ledger calls."""
+    out: dict[str, tuple[str, float]] = {}
+    for c in calls:
+        if c.get("sector") != sector or c.get("upside") is None or c["ticker"] in exclude:
+            continue
+        if (today - date.fromisoformat(c["date"])).days > PEER_WINDOW_DAYS:
+            continue
+        if c["ticker"] not in out or c["date"] >= out[c["ticker"]][0]:
+            out[c["ticker"]] = (c["date"], c["upside"])
+    return {t: u for t, (_, u) in out.items()}
+
+
+def finalize(batch: list[tuple[dict, Model, Optional[Fact]]], ledger: list[dict],
+             today: date, factset_entries: Optional[dict] = None) -> None:
+    """Set each call's verdict against its sector peers (this batch + ledger)."""
+    for c, m, price in batch:
+        if c["upside"] is None:
+            continue
+        peers = {x["ticker"]: x["upside"] for x, _, _ in batch
+                 if x["sector"] == c["sector"] and x["upside"] is not None and x["ticker"] != c["ticker"]}
+        older = peer_upsides(ledger, c["sector"], today, exclude=set(peers) | {c["ticker"]})
+        peers.update(older)
+        if len(peers) >= MIN_PEERS_FOR_RELATIVE:
+            c["peer_median_upside"] = statistics.median(peers.values())
+            c["n_peers"] = len(peers)
+        c["screen_verdict"] = verdict_for(c["upside"], c.get("peer_median_upside"))
+        c["verdict"] = c["screen_verdict"]
+        if c["screen_verdict"] == "BUY":
+            fs = factset_confirm(c, factset_entries, today)
+            c["factset"] = fs
+            if fs["status"] != "CONFIRMED":
+                # Not confident enough: the call is a PASS until FactSet agrees.
+                c["verdict"] = "PASS"
+                m.notes.append("Screen said BUY; FactSet stage: " + fs["status"] + (
+                    f" (consensus value {fs['value_per_share']:,.2f}, {fs['upside']:+.1%})"
+                    if fs.get("value_per_share") else ""))
+    for c, m, price in batch:
+        if price is not None:
+            c["writeup"] = str((WRITEUP_DIR / f"{c['date']}_{c['ticker']}.md").relative_to(BASE_DIR))
+            c["_markdown"] = render_writeup(c, m, price)
+
+
+def record(batch: list[tuple[dict, Model, Optional[Fact]]]) -> None:
+    """Append calls to the ledger, write each write-up, and list each BUY for
+    Jack. Never places an order."""
+    calls = _load(CALLS_PATH, [])
+    props = _load(PROPOSALS_PATH, [])
+    for c, m, price in batch:
+        md = c.pop("_markdown", None)
+        if md:
+            p = BASE_DIR / c["writeup"]
+            p.parent.mkdir(parents=True, exist_ok=True)
+            p.write_text(md)
+        calls.append(c)
+        if c["verdict"] == "BUY":
+            props.append({"ticker": c["ticker"], "date": c["date"], "price": c["price"],
+                          "value_per_share": c["value_per_share"], "upside": c["upside"],
+                          "peer_median_upside": c.get("peer_median_upside"),
+                          "factset_value_per_share": (c.get("factset") or {}).get("value_per_share"),
+                          "writeup": c.get("writeup"), "status": "awaiting_jack"})
+    _save(CALLS_PATH, calls)
+    _save(PROPOSALS_PATH, props)
+
+
+def run_batch(tickers: list[str], *, save: bool = True, today: Optional[date] = None,
+              factset_entries: Optional[dict] = None, **kw) -> list[dict]:
+    today = today or date.today()
+    batch = []
+    for t in tickers:
+        try:
+            batch.append(evaluate(t, today=today, **kw))
+        except Exception as e:      # one bad filing must not stop the batch
+            logger.warning("%s: %s", t, e)
+            c = {"ticker": t, "sector": sector_of(t), "benchmark": SECTORS[sector_of(t)]["benchmark"],
+                 "date": today.isoformat(), "upside": None, "verdict": "NONE", "status": "ERROR",
+                 "notes": [repr(e)], "scores": {}}
+            batch.append((c, Model(status="ERROR"), None))
+    finalize(batch, _load(CALLS_PATH, []), today, factset_entries)
+    out = [dict(c) for c, _, _ in batch]
+    if save:
+        record(batch)
+    return out
+
+
+def write_up(ticker: str, *, save: bool = True, **kw) -> dict:
+    return run_batch([ticker], save=save, **kw)[0]
+
+
+def due_tickers(calls: list[dict], today: date, sector: Optional[str] = None) -> list[str]:
+    last: dict[str, str] = {}
+    for c in calls:
+        last[c["ticker"]] = max(last.get(c["ticker"], ""), c["date"])
+    out = []
+    for k, s in SECTORS.items():
+        if sector and k != sector:
+            continue
+        for t in (fe_candidates() if k == "fe_other" else s["tickers"]):
+            if k == "fe_other" and sector_of(t, fe_ok=False):
+                continue                     # already covered by its own sector
+            d = last.get(t)
+            if not d or (today - date.fromisoformat(d)).days >= REWRITE_AFTER_DAYS:
+                out.append(t)
+    # oldest (or never) first, interleaving sectors so calls accrue in all four
+    return sorted(out, key=lambda t: last.get(t, ""))
+
+
+# ── Stage 2: FactSet confirmation ────────────────────────────────────────────
+# Jack (2026-12-23): "only invest in a company when you're confident in your
+# theses and the model predicts a positive outcome", using FactSet. FactSet has
+# no feed into Apex: a Claude session reads each candidate's FactSet pages one
+# at a time (Estimate Summary, All Estimates) and records the few consensus
+# numbers below, with the page and date, in data/fundamental_trial_factset.json:
+#   {"GD": {"date": "2026-12-23", "fcf_per_share_fy2": 18.07, "fy2": "2027",
+#           "page": "my.apps.factset.com/.../estimate-summary/GD-US",
+#           "target_price": 410.59, "notes": "..."}}
+# A BUY reaches Jack only if the screen (SEC) AND this consensus model agree.
+FACTSET_PATH = DATA_DIR / "fundamental_trial_factset.json"
+FACTSET_MAX_AGE_DAYS = 14
+# Stage-2 growth, years 2-5: the company's own 3-yr revenue CAGR from its 10-Ks,
+# held between -3% and +5%. A fixed 5% made shrinking Kraft Heinz look 112%
+# cheap on 2.40 of consensus FCF/share. REITs: contractual rent escalators.
+STAGE2_GROWTH_FLOOR, STAGE2_GROWTH_CAP = -0.03, 0.05
+REIT_STAGE2_GROWTH = 0.015
+FACTSET_TERMINAL = 0.025
+
+
+def _per_share_dcf(fcf1: float, g: float, r: float, tg: float, years: int = 10) -> float:
+    v, f = 0.0, fcf1
+    for y in range(1, years + 1):
+        if y > 1:
+            f *= 1 + (g if y <= 5 else g + (tg - g) * (y - 5) / (years - 5))
+        v += f / (1 + r) ** (y - 0.5)
+    return v + f * (1 + tg) / (r - tg) / (1 + r) ** years
+
+
+def factset_confirm(call: dict, entries: Optional[dict] = None,
+                    today: Optional[date] = None) -> dict:
+    """Value the stock on FactSet consensus FCF/share. Returns a dict with
+    status CONFIRMED | NOT_CONFIRMED | NEEDS_FACTSET and the traced facts."""
+    today = today or date.today()
+    e = (entries if entries is not None else _load(FACTSET_PATH, {})).get(call["ticker"])
+    if not e or (today - date.fromisoformat(e["date"])).days > FACTSET_MAX_AGE_DAYS:
+        return {"status": "NEEDS_FACTSET"}
+    r = SECTORS[call["sector"]].get("discount_rate", 0.085)
+    src = f"factset:{e['page']}:{e['date']}"
+    if call["sector"] == "reits" or call.get("growth_hist") is None:
+        g = Fact("Growth, years 2-5", REIT_STAGE2_GROWTH,
+                 "judgment:typical contractual rent escalators (1-2% a year)", "ratio")
+    else:
+        g = Fact("Growth, years 2-5",
+                 max(STAGE2_GROWTH_FLOOR, min(call["growth_hist"], STAGE2_GROWTH_CAP)),
+                 f"judgment:3-yr revenue CAGR from the 10-Ks ({call['growth_hist']:.1%}), held "
+                 "between -3% and +5%", "ratio")
+    facts = [Fact(f"Consensus FCF/share FY{e['fy2']}", e["fcf_per_share_fy2"], src, "USD/share"),
+             g, Fact("Discount rate", r, "judgment:sector cost of capital", "ratio")]
+    v = _per_share_dcf(e["fcf_per_share_fy2"], g.value, r, FACTSET_TERMINAL)
+    up = v / call["price"] - 1
+    implied = _solve(lambda g: _per_share_dcf(e["fcf_per_share_fy2"], g, r, FACTSET_TERMINAL),
+                     call["price"], -0.30, 0.30)
+    facts.append(calc("Value per share (FactSet consensus)", v, "per-share DCF of consensus FCF",
+                      "USD/share"))
+    if up < BUY_MARGIN:
+        status = "NOT_CONFIRMED"
+    elif implied is None or implied < STAGE2_GROWTH_FLOOR:
+        # The price implies cash flow shrinking more than 3% a year for years,
+        # so the model says "cheap" only because it disagrees with the market. That is a bet against the market
+        # (VICI, GLPI, KHC, GIS on 2026-12-23: 10%+ FCF yields). Jack's rule is
+        # "only when you're confident in the theses", so this needs a written
+        # thesis on why the market is wrong before it can be a BUY.
+        status = "CONTRARIAN"
+    else:
+        status = "CONFIRMED"
+    return {"status": status,
+            "value_per_share": v, "upside": up, "implied_growth": implied,
+            "target_price": e.get("target_price"), "facts": [asdict(f) for f in facts],
+            "all_traced": not untraced(facts)}
+
+
+# ── Scoring every call ───────────────────────────────────────────────────────
+def score_calls(calls: list[dict], closes_fn: Callable = _yahoo_closes,
+                today: Optional[date] = None) -> int:
+    """Fill each call's 20/60-trading-day return vs its sector ETF, starting the
+    close after the call (so the call can't see its own day). Returns how many
+    scores were added."""
+    today = today or date.today()
+    added = 0
+    for c in calls:
+        if c.get("verdict") not in ("BUY", "PASS", "AVOID"):
+            continue
+        need = [h for h in SCORE_HORIZONS if str(h) not in c.get("scores", {})]
+        if not need:
+            continue
+        d0 = date.fromisoformat(c["date"])
+        s = closes_fn(c["ticker"], d0, today)
+        b = closes_fn(c["benchmark"], d0, today)
+        days = sorted(d for d in s if d in b and d > c["date"])
+        for h in need:
+            if len(days) > h:
+                a, z = days[0], days[h]
+                exc = (s[z] / s[a] - 1) - (b[z] / b[a] - 1)
+                c.setdefault("scores", {})[str(h)] = {"from": a, "to": z, "excess": exc}
+                added += 1
+    return added
+
+
+def scoreboard(calls: list[dict], horizon: int = 20) -> dict:
+    rows = [c for c in calls if str(horizon) in c.get("scores", {})]
+    by: dict[str, list[float]] = {}
+    for c in rows:
+        by.setdefault(c["verdict"], []).append(c["scores"][str(horizon)]["excess"])
+    out = {"horizon": horizon, "n_scored": len(rows),
+           "n_calls": sum(c.get("verdict") in ("BUY", "PASS", "AVOID") for c in calls),
+           "by_verdict": {k: {"n": len(v), "mean_excess": statistics.mean(v),
+                              "hit_rate": sum((x > 0) if k == "BUY" else (x < 0) if k == "AVOID"
+                                              else (abs(x) < 0.05) for x in v) / len(v)}
+                          for k, v in by.items()}}
+    pairs = [(c["upside"], c["scores"][str(horizon)]["excess"]) for c in rows
+             if c.get("upside") is not None]
+    if len(pairs) >= 3:
+        out["rank_ic"] = _spearman([p[0] for p in pairs], [p[1] for p in pairs])
+    if "BUY" in by and "AVOID" in by:
+        out["buy_minus_avoid"] = statistics.mean(by["BUY"]) - statistics.mean(by["AVOID"])
+    # ~39 scored calls detect +3%/20d at t=2 given the 9.3% spread measured 2026-12-23
+    out["enough_to_judge"] = len(rows) >= 40
+    return out
+
+
+def _spearman(x: list[float], y: list[float]) -> Optional[float]:
+    def ranks(v):
+        order = sorted(range(len(v)), key=lambda i: v[i])
+        r = [0.0] * len(v)
+        for pos, i in enumerate(order):
+            r[i] = float(pos)
+        return r
+    rx, ry = ranks(x), ranks(y)
+    try:
+        return statistics.correlation(rx, ry)
+    except Exception:
+        return None
+
+
+# ── CLI ──────────────────────────────────────────────────────────────────────
+def main(argv=None) -> int:
+    ap = argparse.ArgumentParser(description=__doc__.split("\n")[1])
+    ap.add_argument("--writeup", metavar="TICKER")
+    ap.add_argument("--run", action="store_true", help="write up the next names due")
+    ap.add_argument("--limit", type=int, default=10)
+    ap.add_argument("--sector", choices=sorted(SECTORS),
+                    help="fe_other = First Eagle board approvals outside the 4 sectors")
+    ap.add_argument("--dry-run", action="store_true", help="print, record nothing")
+    ap.add_argument("--score", action="store_true")
+    ap.add_argument("--report", action="store_true")
+    a = ap.parse_args(argv)
+    logging.basicConfig(level=logging.WARNING)
+    if a.writeup:
+        c = write_up(a.writeup, save=not a.dry_run)
+        print(c.get("_markdown") or json.dumps(c, indent=2, default=str))
+        return 0
+    if a.run:
+        calls = _load(CALLS_PATH, [])
+        due = due_tickers(calls, date.today(), a.sector)[: a.limit]
+        for c in run_batch(due, save=not a.dry_run):
+            up = f"{c['upside']:+.1%}" if c.get("upside") is not None else ""
+            pm = c.get("peer_median_upside")
+            rel = f"(peers {pm:+.1%})" if pm is not None else ""
+            print(f"{c['ticker']:6s} {c['sector']:8s} {c['status']:10s} {c['verdict']:6s} {up} {rel}")
+        return 0
+    if a.score:
+        calls = _load(CALLS_PATH, [])
+        n = score_calls(calls)
+        _save(CALLS_PATH, calls)
+        print(f"added {n} scores")
+        return 0
+    if a.report:
+        calls = _load(CALLS_PATH, [])
+        for h in SCORE_HORIZONS:
+            print(json.dumps(scoreboard(calls, h), indent=2, default=str))
+        props = _load(PROPOSALS_PATH, [])
+        print(f"BUY proposals awaiting Jack: {sum(p['status'] == 'awaiting_jack' for p in props)}")
+        for st, label in (("NEEDS_FACTSET", "Screen BUYs waiting for a FactSet check"),
+                          ("CONTRARIAN", "Cheap only if the market is wrong (need a written thesis)")):
+            names = sorted({c["ticker"] for c in calls if (c.get("factset") or {}).get("status") == st})
+            print(f"{label}: " + (", ".join(names) or "none"))
+        return 0
+    ap.print_help()
+    return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())
