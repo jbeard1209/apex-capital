@@ -170,6 +170,35 @@ class TestModels(unittest.TestCase):
         m = ft.model_dcf("PG", "staples", f, ft.Fact("p", 40.0, "market:yahoo:2026-12-21"))
         self.assertEqual(m.status, "NO_DATA")
 
+    def test_debt_free_company_is_modelled_with_zero_debt(self):
+        # CRUS and STRA file no borrowing tag at all: that is zero debt, a
+        # judgment the reviewer sees, not "missing" (which made no call).
+        f = make_facts()
+        del f["facts"]["us-gaap"]["LongTermDebt"]
+        m = ft.model_dcf("CRUS", "staples", f, ft.Fact("p", 40.0, "market:yahoo:2026-12-21"))
+        self.assertEqual(m.status, "OK", m.notes)
+        debt = [x for x in m.facts if x.label == "Total debt"]
+        self.assertTrue(debt and debt[0].value == 0 and debt[0].is_judgment)
+
+    def test_debt_repaid_over_a_year_ago_counts_as_zero(self):
+        # STRA: $61M LongTermDebtNoncurrent last filed mid-2024, then dropped.
+        f = make_facts({"LongTermDebtNoncurrent": [{"end": "2024-06-30", "val": 61e6,
+                        "accn": "S-Q", "form": "10-Q", "filed": "2024-07-30"}]})
+        del f["facts"]["us-gaap"]["LongTermDebt"]
+        m = ft.model_dcf("STRA", "staples", f, ft.Fact("p", 40.0, "market:yahoo:2026-12-21"))
+        self.assertEqual(m.status, "OK", m.notes)
+        debt = next(x for x in m.facts if x.label == "Total debt")
+        self.assertIn("2024-06-30", debt.source)
+
+    def test_unrecognised_debt_tag_still_fails_closed(self):
+        # A nonzero LineOfCredit alone matches no DEBT_SETS combination; the
+        # debt is real, so guessing 0 would overstate value. No call.
+        f = make_facts({"LineOfCredit": [{"end": BS, "val": 3e9, "accn": "A-Q3",
+                                          "form": "10-Q", "filed": BS}]})
+        del f["facts"]["us-gaap"]["LongTermDebt"]
+        m = ft.model_dcf("X", "staples", f, ft.Fact("p", 40.0, "market:yahoo:2026-12-21"))
+        self.assertEqual(m.status, "NO_DATA")
+
     def test_mining_without_cited_inputs_makes_no_call(self):
         m = ft.model_mining_nav("NEM", make_facts(), ft.Fact("p", 100.0, "market:yahoo:d"),
                                 ft.Fact("gold", 3700.0, "market:yahoo:d", "USD/oz"), inputs={})

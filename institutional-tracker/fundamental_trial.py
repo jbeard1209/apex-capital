@@ -390,6 +390,33 @@ def total_debt(facts: dict, at: str) -> tuple[Optional[Fact], list[Fact]]:
     return None, []
 
 
+# Every tag a filer might put borrowings under. A company that has filed none
+# of them with a nonzero value for a year of balance sheets has no debt to
+# report (CRUS never had any; STRA repaid $61M in mid-2024 and dropped the
+# tag): that is debt = 0, a judgment the reviewer sees, not missing data. A
+# nonzero tag inside the year and we stay fail-closed, because then the debt
+# is real but filed under a combination DEBT_SETS doesn't cover.
+_ALL_DEBT_TAGS = sorted({t for req, opt in DEBT_SETS for t in req + opt}
+                        | set(_ST) | {"LineOfCredit", "LinesOfCreditCurrent",
+                                      "LoansPayable", "SecuredDebt",
+                                      "ConvertibleNotesPayable",
+                                      "LongTermLineOfCredit"})
+
+
+def no_debt(facts: dict, at: str, window_days: int = 370) -> Optional[Fact]:
+    floor = (date.fromisoformat(at) - timedelta(days=window_days)).isoformat()
+    last_seen = ""
+    for t in _ALL_DEBT_TAGS:
+        for e in _entries(facts, t):
+            if e["end"] <= at and float(e.get("val") or 0) != 0:
+                if e["end"] >= floor:
+                    return None
+                last_seen = max(last_seen, e["end"])
+    why = (f"last nonzero borrowing tag {last_seen}, none since" if last_seen
+           else "no borrowing tag with a nonzero value in any filing")
+    return Fact("Total debt", 0.0, f"judgment:{why} (to {at}); check the balance sheet")
+
+
 def shares_outstanding(facts: dict) -> Optional[Fact]:
     """Cover-page share count (summed across classes filed on the same date).
     Falls back to the latest quarter's diluted weighted-average count when the
@@ -504,6 +531,8 @@ def model_dcf(ticker: str, sector: str, facts: dict, price: Fact) -> Model:
     sh = shares_outstanding(facts)
     cash = cash_at(facts, at)
     debt, debt_parts = total_debt(facts, at) if at else (None, [])
+    if debt is None and at:
+        debt = no_debt(facts, at)
     missing = [n for n, v in [("operating cash flow", ocf), ("capex", capex),
                               ("revenue", rev), ("shares", sh), ("cash", cash),
                               ("debt", debt)] if v is None]
