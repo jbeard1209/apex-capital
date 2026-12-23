@@ -32335,6 +32335,60 @@ class TestATruncatedStampIsAWrongAge(unittest.TestCase):
             "move to time_utils.age_hours:\n  " + "\n  ".join(live))
 
 
+class TestTheChairmansKalshiBuildAnswerSticks(unittest.TestCase):
+    """Jack answered build-or-drop on 2026-12-23: scan-only.
+
+    chairman_queue.submit() dedups only against OPEN rows, so closing the row
+    by hand brought it back the next morning from `--report`. The answer has to
+    hold until the evidence changes, and no longer: a HARVESTABLE cost verdict
+    is new evidence and must reach the Chairman again.
+    """
+
+    def _raise(self, path, cost_verdict):
+        import kalshi_calibration as kk
+        agg = TestTheKalshiBuildDecisionIsRecordedNotJustMailed.AGG
+        return kk.queue_build_decision(
+            [], path=path,
+            premise=("DEAD", "premise reason", {"settled": 2007}),
+            proven=(False, "edge reason"),
+            cost=(cost_verdict, "cost reason",
+                  {"settled": 2007, "strata": {}, "aggregate": agg}))
+
+    def test_a_decided_question_is_not_asked_again(self):
+        import kalshi_calibration as kk
+        self.assertTrue(kk.CHAIRMAN_DECISION, "the 2026-12-23 answer is gone")
+        with tempfile.TemporaryDirectory() as d:
+            p = str(Path(d) / "q.json")
+            Path(p).write_text("[]")
+            for verdict in ("UNHARVESTABLE", "MARGINAL", "CANNOT_TELL"):
+                n, why = self._raise(p, verdict)
+                self.assertEqual(0, n, f"{verdict} re-raised a decided question")
+                self.assertIn("Chairman decided", why)
+            self.assertEqual([], json.loads(Path(p).read_text()))
+
+    def test_an_open_row_from_before_the_answer_is_closed_with_the_answer(self):
+        import kalshi_calibration as kk
+        with tempfile.TemporaryDirectory() as d:
+            p = str(Path(d) / "q.json")
+            Path(p).write_text(json.dumps([{
+                "id": "kalshi-build-20261111-c9f4d8", "source": kk.QUEUE_SOURCE,
+                "status": "awaiting_chairman",
+                "dedup_key": "kalshi-build-or-drop|DEAD|NOT_PROVEN|UNHARVESTABLE",
+                "description": "KALSHI BUILD-OR-DROP"}]))
+            self._raise(p, "UNHARVESTABLE")
+            rows = json.loads(Path(p).read_text())
+            self.assertEqual("resolved", rows[0]["status"])
+            self.assertIn("scan-only", rows[0].get("resolved_by", ""))
+
+    def test_new_evidence_reopens_the_question(self):
+        with tempfile.TemporaryDirectory() as d:
+            p = str(Path(d) / "q.json")
+            Path(p).write_text("[]")
+            n, _ = self._raise(p, "HARVESTABLE")
+            self.assertEqual(1, n, "a HARVESTABLE verdict must reach the "
+                                   "Chairman even after he said drop")
+
+
 class TestTheKalshiBuildDecisionIsRecordedNotJustMailed(unittest.TestCase):
     """The build-or-drop verdict must reach a queue, not only an inbox.
 
@@ -32358,6 +32412,15 @@ class TestTheKalshiBuildDecisionIsRecordedNotJustMailed(unittest.TestCase):
                     "spread": 0.01829, "fee": 0.00083, "total": 0.01912},
            "net_point": -0.00309, "net_best_case": 0.00865,
            "direction": "market OVERPRICES yes"}
+
+    def setUp(self):
+        # These pin the raising machinery itself, so they run as if the
+        # Chairman had not yet answered. TestTheChairmansKalshiBuildAnswerSticks
+        # pins what happens once he has.
+        import kalshi_calibration as kk
+        p = patch.object(kk, "CHAIRMAN_DECISION", None)
+        p.start()
+        self.addCleanup(p.stop)
 
     def _raise(self, path, cost_verdict="MARGINAL", agg=None, settled=2007):
         import kalshi_calibration as kk
@@ -39190,6 +39253,48 @@ class TestBoardPauseAndPodSlots(unittest.TestCase):
         self.assertTrue(self.G.clear_pause(by="test"))
         self.assertTrue(self.G.PAUSE_PATH.exists(), "clearing must not delete the record")
         self.assertIsNone(self.G.pause_state())
+
+    # ── chairman freeze (Jack, 2026-12-23: freeze every team but First Eagle) ──
+
+    def test_a_freeze_blocks_even_a_genuine_hedge(self):
+        """The Nov 20-23 SH burst came through the hedge carve-out. A freeze
+        means no new positions at all, hedges included."""
+        self.G.set_freeze("chairman freeze", by="test")
+        yes = {"allowed": True, "consulted": True, "reason": "reduces beta"}
+        with patch.object(self.G, "_hedge_verdict", lambda *a, **k: dict(yes)):
+            ok, verdict, _ = self.G.check("SH", "buy", 1, price=10.0, snap=self._snap({}))
+        self.assertFalse(ok)
+        self.assertEqual("BLOCK_BOARD_PAUSE", verdict)
+
+    def test_a_freeze_blocks_a_short_open_and_allows_an_exit(self):
+        self.G.set_freeze("chairman freeze", by="test")
+        ok, _, _ = self.G.check("NVDA", "sell", 5, price=100.0, snap=self._snap({}))
+        self.assertFalse(ok, "a sell with nothing held opens a short: new exposure")
+        ok, verdict, _ = self.G.check("NVDA", "sell", 5, price=100.0,
+                                      snap=self._snap({"NVDA": (5.0, 100.0)}))
+        self.assertTrue(ok)
+        self.assertEqual("ALLOW_EXIT", verdict)
+
+    def test_a_board_vote_cannot_shorten_a_freeze(self):
+        """board_meeting writes a 24h pause on a PAUSE_NEW_BUYS vote. Writing
+        over the freeze would end it a day later without anyone deciding to."""
+        self.G.set_freeze("chairman freeze", by="test")
+        self.G.set_pause("emergency vote", source="emergency_board", hours=24)
+        st = self.G.pause_state()
+        self.assertTrue(st.get("freeze"), "the board's 24h pause replaced the freeze")
+        from datetime import datetime, timezone, timedelta
+        later = datetime.now(timezone.utc) + timedelta(days=30)
+        self.assertIsNotNone(self.G.pause_state(now=later))
+
+    def test_a_freeze_does_not_expire_and_is_undone_only_by_clearing(self):
+        from datetime import datetime, timezone, timedelta
+        self.G.set_freeze("chairman freeze", by="test")
+        far = datetime.now(timezone.utc) + timedelta(days=3000)
+        self.assertIsNotNone(self.G.pause_state(now=far))
+        self.assertTrue(self.G.clear_pause(by="test"))
+        self.assertIsNone(self.G.pause_state())
+        ok, _, _ = self.G.check("NVDA", "buy", 1, price=100.0, snap=self._snap({}))
+        self.assertTrue(ok, "after the undo a buy is allowed again")
 
     def test_an_unreadable_pause_file_fails_closed_for_buys(self):
         self.G.PAUSE_PATH.write_text("{not json")
