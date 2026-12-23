@@ -103,3 +103,20 @@ check (latest: PR #109, opened 01:03Z today). One premise changed since then: th
 
 The drift recurs whenever main moves and the VM is not deployed for 3 days. PR #103 (dedup of
 re-filed PHM findings) is still unmerged, so a recurrence will again file one row per weekday.
+
+## specialist-fixer-run 2026-12-23 ~05:45Z (read-only checks on the VM; stamp bc2180f)
+
+No code fix and nothing claimed. No row was filed after `LT-180358-loss_no_attribution` (12-22 18:04).
+Every open row in the six areas was matched by id against the open fixer PRs and this file; besides the
+`loss_no_attribution` and `pregenerate_lessons` copies already covered as groups, two had no record:
+
+| Row | Premise | Check | Verdict |
+|---|---|---|---|
+| wiring `loop-sig-560f1c2f7a96` ("[PROD] STALE_CODE: Deploy drift pod health") | VM runs stale code | md5 of `main.py`, `alpaca_trader.py`, `board_dispatch.py`, `pod_health_monitor.py` on the VM = `origin/main` at bc5d3e2; `problem_lifecycle.json`: RESOLVED, present=false | false, supersede (twin of the PHM rows above; PR #103 stops the re-filing) |
+| wiring `loop-sig-679b56a79446` (`pregenerate_lessons.py` orphan) | orphan file runs on the VM | file absent on the VM, 0 crontab lines; `problem_lifecycle.json`: RESOLVED, present=false, last seen 2026-11-19 | false, supersede (twin of the 27 `LT-*-wiring_contract_violation` rows) |
+
+Disk (`loop-sig-52f253043d5e`, `-f62730f2afd9`, `-645a591b2892`): 76% of 9.7G, 2.3G free, up from 74% on
+12-14. Still not a code fix.
+
+Merge state on GitHub at 05:45Z: 10 open fixer PRs conflict with main (#64 #66 #67 #68 #74 #75 #76 #81 #92
+#96), and so does #109. They need a rebase before they can be merged.
