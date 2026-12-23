@@ -1365,7 +1365,7 @@ def run_daily(send_email: bool = True, include_backtest: bool = False):
                                 agents    = [_src] if _src else [],
                             )
                         except Exception as _ple:
-                            logger.debug("  [Ledger] record_outcome failed: %s", _ple)
+                            logger.warning("  [Ledger] record_outcome failed: %s", _ple)
                     elif d["manager_action"] in ("ADD", "BUY_NEW"):
                         state["entry_dates"][d["ticker"]] = datetime.now().strftime("%Y-%m-%d")
                         # Compute Kelly multiplier for attribution (CIT-2026-204)
