@@ -39929,6 +39929,91 @@ class TestKalshiWeatherEdgeIsSafeAndShared(unittest.TestCase):
         self.assertGreater(perf["all_time"]["total_usd"], 1.9)
 
 
+class TestNoUndefinedModuleGlobals(unittest.TestCase):
+    """A function that reads a module global nobody defines is a NameError
+    waiting for its branch — and the firm wraps nearly every agent call in
+    try/except, so it surfaces as one WARNING line and a stale output file.
+
+    Found 2026-12-22 (weekly investigator): capital_efficiency_agent defined
+    BEAR_DEPLOY_TARGET_PCT and read BEAR_DEPLOY_TARGET. The bear/high-VIX
+    branch had raised since May; it started firing on 2026-11-11 and the PDO
+    report stayed frozen for 41 days while the manager kept quoting it. Same
+    sweep found ml_improvement_loop.run_idea using `os` with no import (a
+    promoted idea never reached the model registry).
+
+    symtable resolves scopes exactly (closures, comprehensions, `global`), so
+    this is not a grep: a name is flagged only when a function references it as
+    an implicit global and the module never binds it. Modules with
+    `from x import *` are skipped and counted, not silently passed."""
+
+    ROOT = Path(__file__).parent
+    SKIP_PARTS = {"venv", ".venv", "__pycache__", "archive", "node_modules"}
+
+    @staticmethod
+    def _undefined(src, fname):
+        import builtins as _b
+        import symtable as _st
+        known = set(dir(_b)) | {"__file__", "__name__", "__doc__", "__spec__",
+                                "__builtins__", "__path__", "__loader__",
+                                "__package__", "__annotations__"}
+        top = _st.symtable(src, fname, "exec")
+        names = {s.get_name() for s in top.get_symbols()}
+        if "*" in names:
+            return None
+        bound = {s.get_name() for s in top.get_symbols()
+                 if s.is_assigned() or s.is_imported() or s.is_namespace()}
+        out = []
+
+        def walk(t):
+            for ch in t.get_children():
+                if ch.get_type() in ("function", "class"):
+                    for s in ch.get_symbols():
+                        n = s.get_name()
+                        if (s.is_referenced() and s.is_global()
+                                and not s.is_declared_global()
+                                and n not in bound and n not in known):
+                            out.append(f"{fname}:{ch.get_lineno()} {ch.get_name()}() -> {n}")
+                walk(ch)
+        walk(top)
+        return out
+
+    def test_the_detector_catches_a_planted_undefined_global(self):
+        pill = ("X_PCT = 1\n"
+                "def f(regime):\n"
+                "    if regime == 'bear':\n"
+                "        return X\n"
+                "    return X_PCT\n")
+        hits = self._undefined(pill, "pill.py")
+        self.assertEqual(len(hits), 1, hits)
+        self.assertIn("-> X", hits[0])
+        # and it does not flag closures, comprehensions or builtins
+        clean = ("import os\n"
+                 "def g(a):\n"
+                 "    b = [i for i in range(a)]\n"
+                 "    def h():\n"
+                 "        return b, os.sep, len\n"
+                 "    return h\n")
+        self.assertEqual(self._undefined(clean, "clean.py"), [])
+
+    def test_no_module_reads_a_global_it_never_defines(self):
+        examined, star, found = 0, [], []
+        for p in sorted(self.ROOT.rglob("*.py")):
+            if self.SKIP_PARTS & set(p.parts):
+                continue
+            rel = str(p.relative_to(self.ROOT))
+            r = self._undefined(p.read_text(encoding="utf-8", errors="replace"), rel)
+            if r is None:
+                star.append(rel)
+                continue
+            examined += 1
+            found.extend(r)
+        # A pass on zero files is not a pass.
+        self.assertGreater(examined, 200, f"only {examined} modules examined")
+        self.assertEqual(found, [], "undefined module globals (NameError when "
+                         "the branch runs):\n  " + "\n  ".join(found)
+                         + f"\n({examined} modules examined, {len(star)} skipped for star-imports)")
+
+
 if __name__ == "__main__":
     os.chdir(Path(__file__).parent)  # ensure relative paths resolve correctly
     # Load EVERY TestCase in this module.

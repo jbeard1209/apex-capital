@@ -14,7 +14,7 @@ LT threshold: mean walk-forward AUC > 0.53 (currently 0.5214)
 """
 
 from __future__ import annotations
-import argparse, json, logging, sys, traceback
+import argparse, json, logging, os, sys, traceback  # os: run_idea's registry write (os.fdopen/os.replace) had NameError'd since 2026-07-25, swallowed at debug
 from datetime import datetime, timezone
 from pathlib import Path
 

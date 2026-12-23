@@ -661,7 +661,7 @@ def evaluate_chief_of_staff(risk_assessment: dict) -> dict:
     # Check: is the CoS running the Agent Factory?
     factory = cos_report.get("factory_result", {})
     reg_size = factory.get("registry_size", 0)
-    if reg_size == 0 and len(AGENT_CATALOG if False else []) >= 0:
+    if reg_size == 0:  # was `and len(AGENT_CATALOG if False else []) >= 0`: always True, and AGENT_CATALOG is undefined here
         score -= 5
         gaps.append("Agent Factory has not spawned any R&D agents yet.")
     elif reg_size > 0:
