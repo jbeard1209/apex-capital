@@ -22061,13 +22061,15 @@ class TestSingleNameCapIsMeasuredAtTheGate(unittest.TestCase):
         import config
         self.assertLessEqual(self.G.position_cap_pct(), config.MAX_POSITION_SIZE_PCT)
 
-    def test_the_choke_point_logs_the_shadow_verdict_and_does_not_block(self):
-        """Wiring: order_ledger must call it, and must not raise on it."""
+    def test_the_choke_point_still_asks_the_gate(self):
+        """Wiring: order_ledger must call it. Since 2026-12-23 (Jack chose type
+        caps) the verdict BLOCKS; SHADOW_ remains only as the kill-switch path.
+        TestTheSingleNameCapBlocksByType pins the enforcement."""
         import ast
         src = (Path(__file__).parent / "order_ledger.py").read_text()
         names = {n.attr for n in ast.walk(ast.parse(src))
                  if isinstance(n, ast.Attribute)}
-        self.assertIn("position_pct_shadow", names,
+        self.assertIn("position_pct_check", names,
                       "order_ledger never asks the gate about the single-name cap")
         self.assertIn("SHADOW_BLOCK_POSITION_PCT", src)
 
@@ -22212,6 +22214,109 @@ class TestEveryOrderRecordsTheTeamThatChoseIt(unittest.TestCase):
                      for n in ast.walk(ast.parse(src))
                      if isinstance(n, (ast.Attribute, ast.Name))}
             self.assertIn("attributing", names, f"{mod} opens positions with no team")
+
+
+class TestTheSingleNameCapBlocksByType(unittest.TestCase):
+    """Jack's decision, 2026-12-23: enforce the single-name cap at the gate,
+    with a cap per type: stocks 7%, ETFs 10%, SH 8%.
+
+    Replay of every paper buy 2026-03-23..12-21 (547 buys,
+    docs/audit/2026-12-23-position-cap-replay.md): this rule blocks 135, the
+    blocked buys lost $4,037, worst drawdown -7.86% vs -8.57% actual. It stops
+    the Nov 20-23 SH burst (30 buys, 80% of equity) from buy #6, and the May 6
+    repeat-basket burst (single names to 34%). Flat 7% would also have blocked
+    57 ordinary ETF buys the ETF pod deliberately sizes near 10%.
+    """
+
+    @staticmethod
+    def _snap(pv, positions, open_buys=None):
+        return {"cash": pv / 2, "portfolio_value": pv,
+                "positions": {s: {"qty": q, "price": px}
+                              for s, (q, px) in positions.items()},
+                "open_buys": open_buys or {}}
+
+    def setUp(self):
+        import risk_gate
+        self.G = risk_gate
+
+    def test_each_type_gets_its_own_cap(self):
+        self.assertAlmostEqual(self.G.position_cap_for("NVDA"), 0.07)
+        self.assertAlmostEqual(self.G.position_cap_for("XLK"), 0.10)
+        self.assertAlmostEqual(self.G.position_cap_for("SH"), 0.08)
+        self.assertAlmostEqual(self.G.position_cap_for("xlk"), 0.10)
+
+    def test_an_etf_at_nine_percent_passes_a_stock_at_eight_does_not(self):
+        snap = self._snap(100000.0, {})
+        self.assertIsNone(self.G.position_pct_check("XLK", "buy", 90, 100.0, snap))
+        v = self.G.position_pct_check("NVDA", "buy", 40, 200.0, snap)
+        self.assertIsNotNone(v)
+        self.assertAlmostEqual(v["cap"], 0.07)
+
+    def test_the_nov_23_burst_stops_near_eight_percent(self):
+        """A pending SH buy counts: the burst was 29 queued orders."""
+        snap = self._snap(100000.0, {"SH": (200, 35.0)},             # 7%
+                          open_buys={"SH": {"qty": 20, "cost": 700.0}})  # +0.7%
+        v = self.G.position_pct_check("SH", "buy", 20, 35.0, snap)  # +0.7% -> 8.4%
+        self.assertIsNotNone(v, "SH past 8% with a queued buy and the gate allowed it")
+        self.assertAlmostEqual(v["cap"], 0.08)
+
+    def test_POISON_PILL_an_etf_inside_ten_percent_is_allowed(self):
+        snap = self._snap(100000.0, {"XLE": (80, 100.0)})            # 8%
+        self.assertIsNone(self.G.position_pct_check("XLE", "buy", 15, 100.0, snap))
+
+    def test_an_unknown_fund_gets_the_stricter_stock_cap(self):
+        """Fail safe: a symbol not on the ETF list is judged at 7%."""
+        self.assertAlmostEqual(self.G.position_cap_for("ZZZZ"), 0.07)
+
+    def test_every_etf_the_pods_trade_is_classed_as_an_etf(self):
+        """Contract: a new ETF in the ETF pod's universe must not silently
+        fall to the 7% stock cap and get every normal buy blocked."""
+        import config, etf_pod_board, position_aging_agent
+        pod = set(etf_pod_board.ETF_UNIVERSE)
+        aging = set(position_aging_agent.ETF_TICKERS) - set(config.HEDGE_SYMBOLS)
+        self.assertEqual(sorted((pod | aging) - set(config.ETF_SYMBOLS)), [])
+
+    def test_the_choke_point_raises_a_designed_block(self):
+        """order_ledger must refuse the order with a BLOCK_ verdict, which
+        manager_agent reports as blocked_by_design, not as a failure."""
+        import ast
+        src = (Path(__file__).parent / "order_ledger.py").read_text()
+        self.assertIn("BLOCK_POSITION_PCT", src)
+        calls = {getattr(n.func, "attr", None)
+                 for n in ast.walk(ast.parse(src)) if isinstance(n, ast.Call)}
+        self.assertIn("position_pct_check", calls)
+
+    def test_order_ledger_blocks_the_order(self):
+        import order_ledger as OL, risk_gate
+        from unittest import mock
+        snap = self._snap(100000.0, {"NVDA": (30, 200.0)})            # 6%
+        req = type("R", (), {"symbol": "NVDA", "side": "buy", "qty": 10,
+                             "limit_price": 200.0})()
+        with mock.patch.object(risk_gate, "log") as lg:
+            with self.assertRaises(OL.RiskLimitBlocked) as cm:
+                OL._position_cap_gate(req, snap)
+        self.assertTrue(str(cm.exception).startswith("BLOCK_POSITION_PCT"))
+        self.assertEqual(lg.call_args[0][3], "BLOCK_POSITION_PCT")
+        self.assertFalse(lg.call_args[0][5], "logged as a block, allowed=False")
+        # Inside the cap: no raise, no log.
+        ok = type("R", (), {"symbol": "NVDA", "side": "buy", "qty": 2,
+                            "limit_price": 200.0})()
+        with mock.patch.object(risk_gate, "log") as lg:
+            OL._position_cap_gate(ok, snap)
+        lg.assert_not_called()
+
+    def test_the_kill_switch_returns_it_to_shadow(self):
+        """config.POSITION_CAP_ENFORCE = False logs SHADOW_ and never raises:
+        a one-line rollback that needs no code change."""
+        import order_ledger as OL, risk_gate, config
+        from unittest import mock
+        snap = self._snap(100000.0, {"NVDA": (30, 200.0)})
+        req = type("R", (), {"symbol": "NVDA", "side": "buy", "qty": 10,
+                             "limit_price": 200.0})()
+        with mock.patch.object(config, "POSITION_CAP_ENFORCE", False), \
+             mock.patch.object(risk_gate, "log") as lg:
+            OL._position_cap_gate(req, snap)
+        self.assertEqual(lg.call_args[0][3], "SHADOW_BLOCK_POSITION_PCT")
 
 
 class TestPreTradeRiskGate(unittest.TestCase):
