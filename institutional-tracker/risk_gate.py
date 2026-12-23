@@ -275,12 +275,53 @@ def snapshot(client=None, force=False):
             if q is None:
                 continue
             positions[str(p.symbol).upper()] = {"qty": q, "price": px}
-        snap = {"cash": cash, "portfolio_value": pv, "positions": positions}
+        snap = {"cash": cash, "portfolio_value": pv, "positions": positions,
+                "open_buys": _open_buys(client, positions)}
         _snapshot_cache.update(at=now, snap=snap)
         return snap
     except Exception as e:
         logger.warning(f"  [risk_gate] broker snapshot failed: {e}")
         return None
+
+
+def _open_buys(client, positions) -> Optional[dict]:
+    """{SYM: {"qty", "cost"}} of BUY orders the broker holds but has not filled.
+
+    2026-11-20..23: canary RED over a weekend, and every Manager run (a new
+    process each time) bought SH again because the earlier orders sat queued
+    and unfilled: 26 orders, 70% of the book at the open. Process-memory
+    reservations (`_inflight`) cannot see another process's orders; the broker
+    can. None = the order book could not be read (never {} — that reads as
+    "nothing pending")."""
+    try:
+        try:
+            from alpaca.trading.requests import GetOrdersRequest
+            from alpaca.trading.enums import QueryOrderStatus
+            orders = client.get_orders(GetOrdersRequest(status=QueryOrderStatus.OPEN,
+                                                        limit=500))
+        except ImportError:                       # pragma: no cover
+            orders = client.get_orders()
+    except Exception as e:
+        logger.warning(f"  [risk_gate] open-order read failed: {e}")
+        return None
+    out = {}
+    for o in orders or []:
+        if not _is_buy(getattr(o, "side", "")):
+            continue
+        sym = str(getattr(o, "symbol", "")).upper()
+        q = _finite(getattr(o, "qty", None))
+        filled = _finite(getattr(o, "filled_qty", None)) or 0.0
+        notional = _finite(getattr(o, "notional", None))
+        if q is not None:
+            q = max(q - filled, 0.0)
+        px = (_finite(getattr(o, "limit_price", None))
+              or (positions.get(sym) or {}).get("price"))
+        cost = notional if notional is not None and q is None else (
+            q * px if (q is not None and px) else None)
+        row = out.setdefault(sym, {"qty": 0.0, "cost": 0.0})
+        row["qty"] += q or 0.0
+        row["cost"] = (row["cost"] + cost) if (cost is not None and row["cost"] is not None) else None
+    return out
 
 
 def qty_map(snap) -> Optional[dict]:
@@ -312,7 +353,18 @@ def _live_inflight(snap, now=None):
     kept = [r for r in _inflight
             if now - r["at"] < INFLIGHT_TTL_S and r["symbol"] not in held]
     _inflight[:] = kept
-    return {r["symbol"] for r in kept}, sum(r["cost"] for r in kept)
+    # Broker-side open buys (any process, any run). Where the broker reports a
+    # symbol, its figure replaces this process's reservation for it, so one
+    # order is never counted twice.
+    broker = (snap or {}).get("open_buys") or {}
+    syms = {r["symbol"] for r in kept} | set(broker)
+    cost = sum(r["cost"] for r in kept if r["symbol"] not in broker)
+    for sym, b in broker.items():
+        c = b.get("cost")
+        if c is None:
+            c = (_quote(sym) or 0.0) * (b.get("qty") or 0.0)
+        cost += c
+    return syms, cost
 
 
 def clear_reservations() -> None:
@@ -620,7 +672,8 @@ def position_pct_shadow(symbol, side, qty, price, snap) -> Optional[dict]:
         q, px = _finite(held.get("qty")) or 0.0, _finite(held.get("price")) or 0.0
         if q < 0:
             return None          # a buy against a short is a cover, not a build
-        post = (q * px + cost) / pv
+        pend = ((snap.get("open_buys") or {}).get(sym) or {}).get("cost") or 0.0
+        post = (q * px + pend + cost) / pv
         cap = position_cap_pct()
         if post <= cap + 1e-9:
             return None
@@ -685,6 +738,11 @@ def _hedge_verdict(symbol, side, qty, price, snap) -> dict:
 
         positions = {s: {"qty": v.get("qty"), "price": v.get("price")}
                      for s, v in (snap or {}).get("positions", {}).items()}
+        # Queued, unfilled buys are exposure the beta test must see, or 26
+        # weekend SH orders each look like the first (2026-11-23).
+        for s, b in ((snap or {}).get("open_buys") or {}).items():
+            row = positions.setdefault(s, {"qty": 0.0, "price": None})
+            row["qty"] = (_finite(row.get("qty")) or 0.0) + (b.get("qty") or 0.0)
         p = _finite(price)
         if p is None:
             p = _quote(sym)
