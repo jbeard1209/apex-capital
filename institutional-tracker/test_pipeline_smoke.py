@@ -39254,6 +39254,48 @@ class TestBoardPauseAndPodSlots(unittest.TestCase):
         self.assertTrue(self.G.PAUSE_PATH.exists(), "clearing must not delete the record")
         self.assertIsNone(self.G.pause_state())
 
+    # ── chairman freeze (Jack, 2026-12-23: freeze every team but First Eagle) ──
+
+    def test_a_freeze_blocks_even_a_genuine_hedge(self):
+        """The Nov 20-23 SH burst came through the hedge carve-out. A freeze
+        means no new positions at all, hedges included."""
+        self.G.set_freeze("chairman freeze", by="test")
+        yes = {"allowed": True, "consulted": True, "reason": "reduces beta"}
+        with patch.object(self.G, "_hedge_verdict", lambda *a, **k: dict(yes)):
+            ok, verdict, _ = self.G.check("SH", "buy", 1, price=10.0, snap=self._snap({}))
+        self.assertFalse(ok)
+        self.assertEqual("BLOCK_BOARD_PAUSE", verdict)
+
+    def test_a_freeze_blocks_a_short_open_and_allows_an_exit(self):
+        self.G.set_freeze("chairman freeze", by="test")
+        ok, _, _ = self.G.check("NVDA", "sell", 5, price=100.0, snap=self._snap({}))
+        self.assertFalse(ok, "a sell with nothing held opens a short: new exposure")
+        ok, verdict, _ = self.G.check("NVDA", "sell", 5, price=100.0,
+                                      snap=self._snap({"NVDA": (5.0, 100.0)}))
+        self.assertTrue(ok)
+        self.assertEqual("ALLOW_EXIT", verdict)
+
+    def test_a_board_vote_cannot_shorten_a_freeze(self):
+        """board_meeting writes a 24h pause on a PAUSE_NEW_BUYS vote. Writing
+        over the freeze would end it a day later without anyone deciding to."""
+        self.G.set_freeze("chairman freeze", by="test")
+        self.G.set_pause("emergency vote", source="emergency_board", hours=24)
+        st = self.G.pause_state()
+        self.assertTrue(st.get("freeze"), "the board's 24h pause replaced the freeze")
+        from datetime import datetime, timezone, timedelta
+        later = datetime.now(timezone.utc) + timedelta(days=30)
+        self.assertIsNotNone(self.G.pause_state(now=later))
+
+    def test_a_freeze_does_not_expire_and_is_undone_only_by_clearing(self):
+        from datetime import datetime, timezone, timedelta
+        self.G.set_freeze("chairman freeze", by="test")
+        far = datetime.now(timezone.utc) + timedelta(days=3000)
+        self.assertIsNotNone(self.G.pause_state(now=far))
+        self.assertTrue(self.G.clear_pause(by="test"))
+        self.assertIsNone(self.G.pause_state())
+        ok, _, _ = self.G.check("NVDA", "buy", 1, price=100.0, snap=self._snap({}))
+        self.assertTrue(ok, "after the undo a buy is allowed again")
+
     def test_an_unreadable_pause_file_fails_closed_for_buys(self):
         self.G.PAUSE_PATH.write_text("{not json")
         ok, verdict, _ = self.G.check("NVDA", "buy", 1, price=100.0, snap=self._snap({}))
