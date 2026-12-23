@@ -137,7 +137,7 @@ def _weekday_hours(rec, now):
 def check(registry=None, now=None, host=None):
     """Judge every registered feature. Returns {'n_examined', 'alarms', 'results'}.
 
-    status per feature: OK | MISSING | STALE | NO_OUTCOME | UNINSTRUMENTED | AWAITING_FIRST_BEAT | SKIPPED
+    status per feature: OK | MISSING | STALE | NO_OUTCOME | UNINSTRUMENTED | AWAITING_FIRST_BEAT | SKIPPED | FROZEN
     Only MISSING/STALE/NO_OUTCOME are alarms. UNINSTRUMENTED means "registered but
     nothing writes its heartbeat yet" -- reported loudly, counted, but not paged on
     (it would page forever on day one); it is the burn-down list.
@@ -149,6 +149,12 @@ def check(registry=None, now=None, host=None):
     feats = registry.get("features", {})
     results, alarms = {}, []
     for name, spec in feats.items():
+        if spec.get("frozen"):
+            # Switched off on purpose (Jack, 2026-12-23: only First Eagle runs).
+            # Reported by name, never judged: a cut job's silence is the plan,
+            # and paging on it would bury the alarms that still matter.
+            results[name] = {"status": "FROZEN", "why": str(spec["frozen"])}
+            continue
         hosts = spec.get("hosts")
         if hosts and host not in hosts:
             results[name] = {"status": "SKIPPED", "why": "not expected on " + host}

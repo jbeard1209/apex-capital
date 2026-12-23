@@ -40318,6 +40318,188 @@ class TestNoUndefinedModuleGlobals(unittest.TestCase):
                          + f"\n({examined} modules examined, {len(star)} skipped for star-imports)")
 
 
+
+class TestScoreboardReconcilesToTheBroker(unittest.TestCase):
+    """scoreboard.py (2026-12-23): First Eagle vs Legacy vs SPY, rebuilt from the
+    broker's fills. A year in, no team had a lifetime number and pod1's ledger
+    (-$4,009) disagreed with its own fills (-$689). The scoreboard must (1) put
+    every opening fill in exactly one book, (2) match closes FIFO to the book that
+    opened the lot, and (3) refuse to call itself reconciled when the lots do not
+    add up to broker equity."""
+
+    SPY = {"2026-03-23": 100.0, "2026-06-01": 110.0, "2026-07-01": 105.0,
+           "2026-12-22": 120.0}
+
+    def _f(self, i, sym, side, qty, px, d, coid=""):
+        return dict(id=str(i), client_order_id=coid, symbol=sym, side=side,
+                    qty=qty, price=px, date=d, ts=d + "T15:00:00")
+
+    def test_book_of_rules(self):
+        import scoreboard as sb
+        self.assertEqual(sb.book_of("1", "apex-vm-feexecutor-abc123abc123", "NNN"), sb.FE)
+        self.assertEqual(sb.book_of("1", "apex-vm-manageragent-abc123abc123", "CLOV"), sb.LEGACY)
+        # the deciding team recorded at submission wins over the placing module
+        self.assertEqual(sb.book_of("1", "apex-vm-manageragent-abc123abc123", "NNN",
+                                    ledger_team="FE"), sb.FE)
+        self.assertEqual(sb.book_of("1", "apex-vm-feexecutor-abc123abc123", "NNN",
+                                    ledger_team="R&D"), sb.LEGACY)
+        self.assertEqual(sb.book_of("1", "x", "LULU", buy_log_source=sb.FE_LANE_SOURCE), sb.FE)
+        self.assertEqual(sb.book_of("1", "chairman-lulu", "LULU",
+                                    fe_manual_symbols=frozenset({"LULU"})), sb.FE)
+        self.assertEqual(sb.book_of("1", "", "SH"), sb.LEGACY)
+
+    def test_fifo_close_belongs_to_the_opening_book(self):
+        import scoreboard as sb
+        fills = [self._f(1, "NNN", "buy", 10, 40.0, "2026-06-01", "apex-vm-feexecutor-aaaaaaaaaaaa"),
+                 self._f(2, "NNN", "buy", 10, 42.0, "2026-06-01", "apex-vm-manageragent-bbbbbbbbbbbb"),
+                 # sells 15: closes all of the FE lot (+20) and 5 of the legacy lot (-5)
+                 self._f(3, "NNN", "sell", 15, 42.0, "2026-07-01",
+                         "apex-vm-canaryagent-cccccccccccc")]
+        lots, open_qty = sb.build_lots(fills, lambda f: sb.book_of(f["id"], f["client_order_id"], f["symbol"]))
+        self.assertEqual(lots["1"]["book"], sb.FE)
+        self.assertTrue(lots["1"]["closed"])
+        self.assertAlmostEqual(lots["1"]["realized"], 20.0)
+        self.assertFalse(lots["2"]["closed"])
+        self.assertAlmostEqual(lots["2"]["realized"], 0.0)
+        self.assertAlmostEqual(open_qty["NNN"], 5.0)
+        self.assertNotIn("3", lots, "a closing fill must not open a lot")
+
+    def test_short_lot_pnl_sign(self):
+        import scoreboard as sb
+        fills = [self._f(1, "XYZ", "sell", 10, 50.0, "2026-06-01"),
+                 self._f(2, "XYZ", "buy", 10, 45.0, "2026-07-01")]
+        lots, _ = sb.build_lots(fills, lambda f: sb.LEGACY)
+        self.assertAlmostEqual(lots["1"]["realized"], 50.0)
+
+    def _board(self, equity, broker_qty=None, prices=None):
+        import scoreboard as sb
+        fills = [self._f(1, "NNN", "buy", 10, 40.0, "2026-06-01", "apex-vm-feexecutor-aaaaaaaaaaaa"),
+                 self._f(2, "NNN", "sell", 10, 44.0, "2026-07-01", "apex-vm-feexecutor-dddddddddddd"),
+                 self._f(3, "CLOV", "buy", 100, 3.0, "2026-06-01", "apex-vm-manageragent-bbbbbbbbbbbb")]
+        prices = {"CLOV": 2.0} if prices is None else prices
+        broker_qty = {"CLOV": 100.0} if broker_qty is None else broker_qty
+        return sb.compute(today="2026-12-22",
+                          broker=(fills, prices, broker_qty, equity, self.SPY),
+                          attribution=({}, {}, frozenset()))
+
+    def test_reconciled_when_lots_equal_equity(self):
+        b = self._board(100000.0 + 40.0 - 100.0)     # FE +40, legacy -100
+        self.assertEqual(b["status"], "RECONCILED", b["problems"])
+        self.assertEqual(b["books"]["First Eagle"]["total_usd"], 40.0)
+        self.assertEqual(b["books"]["Legacy"]["total_usd"], -100.0)
+        self.assertEqual(b["books"]["First Eagle"]["win_pct"], 100.0)
+        # SPY on the same money: $400 from 06-01 (110) to 07-01 (105)
+        self.assertAlmostEqual(b["books"]["First Eagle"]["spy_same_money_usd"], 400 * (105 / 110 - 1), 2)
+        # legacy still open: $300 from 06-01 (110) to today (120)
+        self.assertAlmostEqual(b["books"]["Legacy"]["spy_same_money_usd"], 300 * (120 / 110 - 1), 2)
+        self.assertAlmostEqual(b["account"]["spy_since_inception_pct"], 20.0)
+
+    def test_gap_over_tolerance_does_not_reconcile(self):
+        b = self._board(100000.0 + 40.0 - 100.0 + 500.0)
+        self.assertEqual(b["status"], "DOES_NOT_RECONCILE")
+        import scoreboard as sb
+        self.assertIn("DO NOT TRUST", sb.render(b))
+
+    def test_quantity_mismatch_and_unmarked_do_not_reconcile(self):
+        b = self._board(99940.0, broker_qty={"CLOV": 50.0})
+        self.assertEqual(b["status"], "DOES_NOT_RECONCILE")
+        self.assertIn("CLOV", b["qty_mismatch"])
+        b = self._board(99940.0, prices={})
+        self.assertEqual(b["status"], "DOES_NOT_RECONCILE")
+
+    def test_record_upserts_one_row_per_book_per_day_and_month_to_date(self):
+        import scoreboard as sb
+        with tempfile.TemporaryDirectory() as d:
+            j, h = Path(d) / "s.json", Path(d) / "h.csv"
+            b = self._board(99940.0)
+            b["date"] = "2026-11-30"
+            sb.record(dict(b), j, h)
+            b2 = self._board(99940.0)
+            sb.record(b2, j, h)
+            sb.record(self._board(99940.0), j, h)   # same day again: upsert, not append
+            rows = sb.read_history(h)
+            self.assertEqual(len(rows), 4)
+            self.assertEqual(sorted({r["book"] for r in rows}), ["First Eagle", "Legacy"])
+            saved = json.loads(j.read_text())
+            self.assertEqual(saved["month_to_date_usd"], {"First Eagle": 0.0, "Legacy": 0.0})
+
+    def test_scoreboard_is_published_with_the_reports(self):
+        import kalshi_report_publish as krp
+        class R:
+            def __init__(self, out): self.returncode, self.stdout = 0, out
+        def run(argv, **kw):
+            cmd = argv[-1]
+            return R("date,book\n" if "--history-csv" in cmd else "APEX SCOREBOARD x\n")
+        got = krp.fetch_scoreboard(run=run, local=True)
+        self.assertEqual(set(got), {krp.SCOREBOARD_TXT, krp.SCOREBOARD_CSV})
+        self.assertIn("extra.update(fetch_scoreboard(", Path("kalshi_report_publish.py").read_text())
+        # not recorded yet -> nothing published, the old copy stays up
+        self.assertEqual(krp.fetch_scoreboard(run=lambda a, **k: R("no scoreboard yet at x"),
+                                              local=True), {})
+
+
+
+class TestFirstEagleOnlyCrontabCut(unittest.TestCase):
+    """scripts/fe_only_crontab.py (2026-12-23). Jack: only First Eagle runs, the
+    rest is switched off, carefully. The cut must (1) review every script in the
+    live crontab, stopping on one it has never seen, (2) never comment out a job
+    that stops losses or keeps records, and (3) be undone exactly."""
+
+    def setUp(self):
+        sys.path.insert(0, str(Path(__file__).parent / "scripts"))
+        import fe_only_crontab
+        self.t = fe_only_crontab
+        self.snap = Path("data/vm_crontab_snapshot.txt").read_text()
+
+    def test_every_live_script_is_reviewed_and_lists_do_not_overlap(self):
+        self.assertEqual(self.t.KEEP & self.t.OFF, set())
+        _new, changes, unknown = self.t.plan(self.snap, "cut")
+        self.assertEqual(unknown, [])
+        self.assertGreater(len(changes), 50)
+
+    def test_the_cut_keeps_exits_risk_records_and_first_eagle(self):
+        new, _c, _u = self.t.plan(self.snap, "cut")
+        st = self.t.status(new)
+        for must in ("main.py", "canary_agent.py", "risk_manager_agent.py",
+                     "reconciliation_check.py", "email_buffer.py", "backup_data.py",
+                     "fe_pipeline.py", "fe_research_scheduler.py"):
+            self.assertIn(must, st["on"], must)
+        self.assertEqual(st["cut_but_on"], [])
+        self.assertEqual(st["kept_but_off"], [])
+
+    def test_unknown_script_stops_the_cut(self):
+        _n, _c, unknown = self.t.plan(self.snap + "0 1 * * * python3 brand_new_job.py\n", "cut")
+        self.assertIn("brand_new_job.py", unknown)
+
+    def test_undo_restores_the_crontab_exactly(self):
+        new, _c, _u = self.t.plan(self.snap, "cut")
+        undone = "\n".join(l[len(self.t.MARKER):] if l.startswith(self.t.MARKER) else l
+                           for l in new.splitlines()) + "\n"
+        self.assertEqual(undone, self.snap if self.snap.endswith("\n") else self.snap + "\n")
+
+    def test_scoreboard_line_is_added_once(self):
+        n1, c1, _ = self.t.plan(self.snap, "scoreboard")
+        self.assertEqual([k for k, _ in c1], ["add"])
+        _n2, c2, _ = self.t.plan(n1, "scoreboard")
+        self.assertEqual(c2, [])
+        self.assertIn("scoreboard.py", self.t.KEEP)
+
+    def test_switched_off_features_do_not_page_and_kept_ones_still_do(self):
+        import liveness
+        reg = json.loads(Path("config/liveness.json").read_text())
+        frozen = {k for k, v in reg["features"].items() if v.get("frozen")}
+        for keep in ("canary", "cro_buy_block", "short_covers", "backup",
+                     "job_failure_monitor", "order_gate"):
+            self.assertNotIn(keep, frozen, keep)
+        with patch.object(liveness, "_read_hb", return_value=None):
+            rep = liveness.check(registry=reg, now=datetime(2026, 12, 23, 15, tzinfo=timezone.utc),
+                                 host="vm")
+        alarmed = {n for n, _ in rep["alarms"]}
+        self.assertEqual(alarmed & frozen, set())
+        self.assertIn("canary", alarmed, "a kept feature with no heartbeat must still page")
+        self.assertTrue(all(rep["results"][f]["status"] == "FROZEN" for f in frozen))
+
+
 if __name__ == "__main__":
     os.chdir(Path(__file__).parent)  # ensure relative paths resolve correctly
     # Load EVERY TestCase in this module.
