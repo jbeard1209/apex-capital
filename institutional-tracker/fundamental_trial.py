@@ -911,7 +911,11 @@ def record(batch: list[tuple[dict, Model, Optional[Fact]]]) -> None:
             p.write_text(md)
         calls.append(c)
         if c["verdict"] == "BUY":
+            # team stamps the source so a later executor can tag the order:
+            # 81% of VM orders can't be tied to a team (ledger audit 2026-12-23).
             props.append({"ticker": c["ticker"], "date": c["date"], "price": c["price"],
+                          "team": "first_eagle" if c["sector"] == "fe_other" else "fundamental_trial",
+                          "sector": c["sector"],
                           "value_per_share": c["value_per_share"], "upside": c["upside"],
                           "peer_median_upside": c.get("peer_median_upside"),
                           "factset_value_per_share": (c.get("factset") or {}).get("value_per_share"),

@@ -271,6 +271,7 @@ class TestPipeline(unittest.TestCase):
         props = json.loads(ft.PROPOSALS_PATH.read_text())
         self.assertEqual([p["ticker"] for p in props], ["PG"])
         self.assertEqual(props[0]["status"], "awaiting_jack")
+        self.assertEqual(props[0]["team"], "fundamental_trial")
 
     def test_due_tickers_skips_recent_and_includes_fe_candidates(self):
         ft.FE_APPROVED_PATH.write_text(json.dumps({"approved": [{"ticker": "EOG"}, {"ticker": "KO"}]}))
