@@ -22072,6 +22072,82 @@ class TestSingleNameCapIsMeasuredAtTheGate(unittest.TestCase):
         self.assertIn("SHADOW_BLOCK_POSITION_PCT", src)
 
 
+class TestAFreezeHoldsWhenTheGateCrashes(unittest.TestCase):
+    """2026-12-23, found while verifying the Chairman freeze on both hosts:
+    order_ledger let an order through to the broker whenever risk_gate raised
+    or could not be imported ("risk gate unavailable"). With a freeze in
+    force that is the one failure that must not fail open: Jack asked for
+    every team but First Eagle to be frozen in place. The fallback reads the
+    pause file itself, with no risk_gate import, and refuses new exposure;
+    a sell of a position the broker confirms is held still goes through."""
+
+    def _req(self, side, sym="SPY", qty=1):
+        return type("R", (), {"symbol": sym, "side": side, "qty": qty})()
+
+    def _client(self, held=None, fail=False):
+        c = type("C", (), {})()
+        def _pos():
+            if fail:
+                raise RuntimeError("broker down")
+            return [type("P", (), {"symbol": s, "qty": str(q)})()
+                    for s, q in (held or {}).items()]
+        c.get_all_positions = _pos
+        return c
+
+    def setUp(self):
+        import tempfile, order_ledger as OL
+        self.OL = OL
+        self.tmp = Path(tempfile.mkdtemp()) / "buy_pause.json"
+        p = patch.object(OL, "PAUSE_FILE", self.tmp)
+        p.start(); self.addCleanup(p.stop)
+
+    def _freeze(self, active=True):
+        self.tmp.write_text(json.dumps({"active": active, "freeze": True,
+                                        "hedges_allowed": False,
+                                        "expires_at": "2036-12-23T00:00:00+00:00"}))
+
+    def test_a_buy_is_refused_when_frozen_and_the_gate_is_down(self):
+        self._freeze()
+        with self.assertRaises(self.OL.RiskLimitBlocked) as cm:
+            self.OL._frozen_fallback(self._client(), self._req("buy"))
+        self.assertIn("BLOCK_BOARD_PAUSE", str(cm.exception))
+
+    def test_a_sell_of_a_held_position_still_exits(self):
+        self._freeze()
+        self.OL._frozen_fallback(self._client({"SPY": 5}), self._req("sell", qty=5))
+
+    def test_a_sell_that_would_open_a_short_is_refused(self):
+        self._freeze()
+        with self.assertRaises(self.OL.RiskLimitBlocked):
+            self.OL._frozen_fallback(self._client({}), self._req("sell", "NVDA"))
+        with self.assertRaises(self.OL.RiskLimitBlocked):
+            self.OL._frozen_fallback(self._client({"NVDA": 2}),
+                                     self._req("sell", "NVDA", qty=5))
+
+    def test_an_unreadable_broker_lets_a_sell_through(self):
+        """Exits come first: if the broker can't say what is held, a sell is
+        more likely an exit than a short open."""
+        self._freeze()
+        self.OL._frozen_fallback(self._client(fail=True), self._req("sell"))
+
+    def test_POISON_PILL_no_freeze_changes_nothing(self):
+        self.OL._frozen_fallback(self._client(), self._req("buy"))      # no file
+        self._freeze(active=False)
+        self.OL._frozen_fallback(self._client(), self._req("buy"))
+
+    def test_an_unreadable_freeze_file_is_a_freeze(self):
+        self.tmp.write_text("{half written")
+        with self.assertRaises(self.OL.RiskLimitBlocked):
+            self.OL._frozen_fallback(self._client(), self._req("buy"))
+
+    def test_the_gate_error_path_calls_the_fallback(self):
+        import ast
+        src = (Path(__file__).parent / "order_ledger.py").read_text()
+        calls = {getattr(n.func, "id", None) for n in ast.walk(ast.parse(src))
+                 if isinstance(n, ast.Call)}
+        self.assertIn("_frozen_fallback", calls)
+
+
 class TestPreTradeRiskGate(unittest.TestCase):
     """The cash floor and the position cap, at the point every order shares.
 
