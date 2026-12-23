@@ -64,6 +64,7 @@ import inspect
 import json
 import logging
 import os
+import re
 from datetime import datetime
 from pathlib import Path
 
@@ -688,6 +689,42 @@ def release_stale_claims(now: datetime = None) -> list:
     return out
 
 
+_LT_ID = re.compile(r"^LT-(?:\d{6}-)?(?P<rule>.+)$")
+
+
+def collapse_logic_team_duplicates(queue: list, dry_run: bool = False) -> list:
+    """Supersede queued LT rows that repeat a finding already queued.
+
+    Until 2026-12-23 logic_team filed each HIGH finding as LT-{HHMMSS}-{rule},
+    a new id every run, so the board voted and queued the same finding again
+    on every run (135 of 203 queued rows on the VM). The id is now LT-{rule}.
+    This keeps the newest queued row per rule and marks the older ones
+    superseded, so they stop counting as un-executed approvals. It never
+    touches a row that is not "queued". Returns the superseded ids."""
+    by_rule = {}
+    for pid, row in _latest_rows(queue).items():
+        m = _LT_ID.match(str(pid))
+        if m and row.get("status") == "queued":
+            by_rule.setdefault(m.group("rule"), []).append((pid, row))
+    out = []
+    for rule, rows in by_rule.items():
+        if len(rows) < 2:
+            continue
+        rows.sort(key=lambda pr: str(pr[1].get("queued_at") or pr[1].get("created_at") or ""))
+        keep = rows[-1][0]
+        for pid, row in rows[:-1]:
+            out.append(pid)
+            if dry_run:
+                continue
+            row["status"] = "superseded"
+            row["supersede_check"] = f"newer queued row {keep} for the same rule {rule}"
+            row["supersede_reason"] = ("duplicate logic_team finding: pre-2026-12-23 ids "
+                                       "carried the run time, so each run re-filed it")
+            row["superseded_by"] = "board_dispatch:lt-dedup"
+            row["superseded_at"] = _now()
+    return out
+
+
 def run(dry_run: bool = False) -> dict:
     executed, standing, needs_human, no_handler, errors = [], [], [], [], []
     deferred = []
@@ -701,7 +738,15 @@ def run(dry_run: bool = False) -> dict:
     fixer_backfill = backfill_open_rows(dry_run, queue_copy=dry_queue)
     released = [] if dry_run else release_stale_claims()
 
+    lt_collapsed = []
+
     def _work(queue):
+        dupes = collapse_logic_team_duplicates(queue, dry_run=True)
+        if dupes and not dry_run:
+            # A queue backup before any status change, only when there is one.
+            _backup_queue(json.loads(json.dumps(queue)), "before-lt-dedup")
+            collapse_logic_team_duplicates(queue)
+        lt_collapsed.extend(dupes)
         latest = _latest_rows(queue)
         for pid, row in latest.items():
             if row.get("status") not in RECHECK_STATUSES:
@@ -756,6 +801,7 @@ def run(dry_run: bool = False) -> dict:
         "fixer_backfill": fixer_backfill,
         "claims_released": released,
         "owner_area_counts": _owner_area_counts(),
+        "lt_duplicates_superseded": len(lt_collapsed),
         "no_handler_count": len(no_handler),
         "no_handler_sample": sorted(no_handler)[:25],
         "chairman_rows_closed": closed,

@@ -6093,6 +6093,105 @@ class TestLiveSnapshotPathActuallyRecords(unittest.TestCase):
         self.assertEqual((n, rows), (0, []))
 
 
+class TestALogicTeamFindingKeepsOneBoardId(unittest.TestCase):
+    """Each logic_team run filed its HIGH findings to the board as
+    f"LT-{HHMMSS}-{rule}", so the same finding got a new id every run.
+    board_dispatch.filter_standing dedups by id, so it could never see a
+    re-sighting: each run was voted and queued afresh. 135 of the 203 queued
+    board rows on the VM (2026-12-23) were LT rows, 202 of them past SLA.
+    The id must be a function of the finding, not the clock.
+    """
+
+    def _ids(self, runs=2):
+        import logic_team as LT
+        import cit_director
+        seen = []
+        orig = cit_director.submit_to_pod_queue
+        cit_director.submit_to_pod_queue = lambda prop: seen.append(prop["id"]) or "main"
+        import datetime as _real
+        ticks = iter(range(10 ** 6))
+        class _Clock(_real.datetime):
+            @classmethod
+            def now(cls, tz=None):      # every call is one second later
+                return _real.datetime(2026, 12, 23, 1, 0, 0) + \
+                    _real.timedelta(seconds=next(ticks))
+        orig_dt = LT.datetime
+        LT.datetime = _Clock
+        try:
+            f = {"severity": "HIGH", "rule": "cro_paralysis", "title": "CRO at HIGH for 32+ days",
+                 "observation": "o", "suggestion": "s", "why_wrong": "w", "agent": "a"}
+            for _ in range(runs):
+                LT._submit_board_proposals([f])
+        finally:
+            cit_director.submit_to_pod_queue = orig
+            LT.datetime = orig_dt
+        return seen
+
+    def test_the_same_finding_keeps_its_id_across_runs(self):
+        a, b = self._ids()
+        self.assertEqual(a, b, "a re-run gave the same finding a new board id")
+
+    def test_the_id_still_names_the_rule(self):
+        self.assertIn("cro_paralysis", self._ids(1)[0])
+
+    def test_no_clock_in_the_id(self):
+        import ast
+        src = (Path(__file__).parent / "logic_team.py").read_text()
+        fn = next(n for n in ast.walk(ast.parse(src))
+                  if isinstance(n, ast.FunctionDef) and n.name == "_submit_board_proposals")
+        seg = ast.get_source_segment(src, fn)
+        self.assertNotRegex(seg, r'"id":\s*f"LT-\{datetime', "id built from the clock")
+
+
+class TestDuplicateLogicTeamRowsCollapse(unittest.TestCase):
+    """The 135 LT rows already queued: same finding, one row per run."""
+
+    def _q(self):
+        return [
+            {"proposal_id": "LT-010101-cro_paralysis", "status": "queued", "queued_at": "2026-12-01T01:01:01"},
+            {"proposal_id": "LT-020202-cro_paralysis", "status": "queued", "queued_at": "2026-12-02T02:02:02"},
+            {"proposal_id": "LT-cro_paralysis",        "status": "queued", "queued_at": "2026-12-23T00:00:00"},
+            {"proposal_id": "LT-030303-idle_pod",      "status": "queued", "queued_at": "2026-12-03T00:00:00"},
+            {"proposal_id": "LT-040404-idle_pod",      "status": "executed", "queued_at": "2026-12-04T00:00:00"},
+            {"proposal_id": "loop-sig-abc",            "status": "queued", "queued_at": "2026-12-01T00:00:00"},
+        ]
+
+    def test_older_duplicates_are_superseded_and_the_newest_kept(self):
+        import board_dispatch as bd
+        q = self._q()
+        out = bd.collapse_logic_team_duplicates(q)
+        self.assertEqual(sorted(out), ["LT-010101-cro_paralysis", "LT-020202-cro_paralysis"])
+        st = {r["proposal_id"]: r["status"] for r in q}
+        self.assertEqual(st["LT-cro_paralysis"], "queued")
+        self.assertEqual(st["LT-010101-cro_paralysis"], "superseded")
+        self.assertIn("LT-cro_paralysis", q[0]["supersede_check"])
+
+    def test_POISON_PILL_a_single_or_finished_row_is_never_touched(self):
+        import board_dispatch as bd
+        q = self._q()
+        bd.collapse_logic_team_duplicates(q)
+        st = {r["proposal_id"]: r["status"] for r in q}
+        self.assertEqual(st["LT-030303-idle_pod"], "queued", "only one queued row: not a duplicate")
+        self.assertEqual(st["LT-040404-idle_pod"], "executed")
+        self.assertEqual(st["loop-sig-abc"], "queued", "a non-LT row was collapsed")
+
+    def test_a_dry_run_changes_nothing(self):
+        import board_dispatch as bd
+        q = self._q()
+        before = json.dumps(q)
+        self.assertEqual(len(bd.collapse_logic_team_duplicates(q, dry_run=True)), 2)
+        self.assertEqual(json.dumps(q), before)
+
+    def test_the_executor_runs_it_and_reports_it(self):
+        import ast
+        src = (Path(__file__).parent / "board_dispatch.py").read_text()
+        fn = next(n for n in ast.walk(ast.parse(src))
+                  if isinstance(n, ast.FunctionDef) and n.name == "run")
+        seg = ast.get_source_segment(src, fn)
+        self.assertIn("collapse_logic_team_duplicates", seg)
+        self.assertIn("lt_duplicates_superseded", seg)
+
+
 class TestLiveSnapshotsCarryPriceFeatures(unittest.TestCase):
     """The four price features were 100% NULL in every live snapshot row.
 

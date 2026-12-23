@@ -1335,7 +1335,11 @@ def _submit_board_proposals(findings: list) -> int:
     added = 0
     for f in serious:
         proposal = {
-            "id":           f"LT-{datetime.now().strftime('%H%M%S')}-{f['rule']}",
+            # One id per finding, not per run (2026-12-19 queue): the old
+            # f"LT-{HHMMSS}-{rule}" gave every run a new id, so
+            # board_dispatch.filter_standing never saw a re-sighting and the
+            # board queued the same finding again each run (135 LT rows).
+            "id":           f"LT-{f['rule']}",
             "source":       f"Logic Team / {f.get('agent','?')}",
             "category":     "IMPROVEMENT",
             "severity":     f["severity"],
