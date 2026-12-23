@@ -2,6 +2,7 @@
 """fe_board hard checks: the past approvals it must now refuse, and that it
 never approves a buy.  Run: python3 test_fe_board.py"""
 import json
+import os
 import tempfile
 import unittest
 from datetime import date
@@ -173,6 +174,52 @@ class TestNothingIsApprovedToBuy(unittest.TestCase):
                   for a in n.names}
         self.assertFalse({m for m in names if "alpaca" in m or "executor" in m})
         self.assertNotIn("submit_order", src)
+
+
+class TestARefusedValuationDoesNotHogTheResearchQueue(unittest.TestCase):
+    """MSCI, FICO and CHMG took all 3 nightly research slots Nov 22 - Dec 23:
+    their valuation refused (DATA_ERROR), so they stayed 'incomplete' at +100
+    priority forever and nothing else was researched."""
+
+    def setUp(self):
+        import fe_research_orchestrator as O
+        self.O = O
+        self.tmp = Path(tempfile.mkdtemp())
+        p = mock.patch.object(O, "RESEARCH_DIR", self.tmp)
+        p.start(); self.addCleanup(p.stop)
+
+    def _research(self, t, valuation):
+        d = self.tmp / t
+        d.mkdir()
+        (d / "risk_assessment.json").write_text(json.dumps({"risk_score": 50}))
+        (d / "valuation_models.json").write_text(json.dumps(valuation))
+        return d
+
+    def test_a_fresh_refusal_is_held_out_and_an_old_one_retried(self):
+        self._research("MSCI", {"verdict": "DATA_ERROR", "error": "negative equity"})
+        self._research("KO", {"verdict": "BUY", "margin_of_safety": 0.3})
+        st = self.O.get_research_status("MSCI")
+        self.assertIn("negative equity", st["valuation_gated"])
+        self.assertIsNone(self.O.get_research_status("KO")["valuation_gated"])
+        old = 40 * 86400
+        f = self.tmp / "MSCI" / "valuation_models.json"
+        os.utime(f, (f.stat().st_atime - old, f.stat().st_mtime - old))
+        self.assertIsNone(self.O.get_research_status("MSCI")["valuation_gated"])
+
+    def test_queue_skips_held_out_names(self):
+        self._research("MSCI", {"verdict": "DATA_ERROR", "error": "negative equity"})
+        self._research("FICO", {"verdict": "DATA_ERROR", "error": "negative equity"})
+        self._research("KO", {"verdict": "BUY", "margin_of_safety": 0.3})
+        with mock.patch.object(self.O, "BASE_DIR", self.tmp), \
+             mock.patch.object(self.O, "ADR_UNIVERSE_FILE", self.tmp / "none.json"), \
+             mock.patch.object(self.O, "RESEARCH_QUEUE_FILE", self.tmp / "q.json"), \
+             mock.patch.object(self.O, "FE_WATCHLIST_FILE", self.tmp / "wl.json"):
+            (self.tmp / "wl.json").write_text(json.dumps(["MSCI", "FICO", "KO", "XOM"]))
+            q = [r["ticker"] for r in self.O.build_research_queue()]
+        self.assertNotIn("MSCI", q)
+        self.assertNotIn("FICO", q)
+        self.assertEqual(q[0], "KO")
+        self.assertIn("XOM", q)
 
 
 if __name__ == "__main__":
