@@ -51,7 +51,15 @@ OUTPUT_PATH = "data/capital_efficiency_report.json"
 # Deployment thresholds
 OPTIMAL_DEPLOY_MIN_PCT  = 0.55   # below this is under-deployed
 OPTIMAL_DEPLOY_MAX_PCT  = 0.90   # above this risks over-exposure
-BEAR_DEPLOY_TARGET_PCT  = 0.35   # target deployment in bear regime
+BEAR_DEPLOY_TARGET      = 0.35   # target deployment in bear regime
+# Defined as BEAR_DEPLOY_TARGET_PCT and used as BEAR_DEPLOY_TARGET from May to
+# 2026-12-22: run_analysis raised NameError whenever the regime was bear, VIX
+# proxy > 18 or CRO = CRITICAL — i.e. exactly when a deployment ceiling matters.
+# main.py swallowed it as "PDO error", so capital_efficiency_report.json froze on
+# 2026-11-11 and the manager stamped 41 days of buys "[PDO: NEAR_OPTIMAL]" from
+# it, while IRM's staleness flag on the same file fed the emergency buy pause.
+# Guarded by test_pipeline_smoke.py::TestNoUndefinedModuleGlobals.
+BEAR_DEPLOY_TARGET_PCT  = BEAR_DEPLOY_TARGET   # old name, kept for importers
 NEUTRAL_DEPLOY_TARGET   = 0.55   # target in neutral regime
 BULL_DEPLOY_TARGET      = 0.75   # target in bull regime
 
