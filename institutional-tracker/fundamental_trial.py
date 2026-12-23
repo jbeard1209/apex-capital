@@ -984,7 +984,16 @@ def finalize(batch: list[tuple[dict, Model, Optional[Fact]]], ledger: list[dict]
         if c["screen_verdict"] == "BUY":
             fs = factset_confirm(c, factset_entries, today)
             c["factset"] = fs
-            if fs["status"] != "CONFIRMED":
+            if fs["status"] == "CONTRARIAN":
+                th, why_not = thesis_for(c["ticker"], today)
+                if th:
+                    c["thesis"] = th
+                    m.notes.append("FactSet stage: CONTRARIAN, with a written thesis by "
+                                   f"{th['written_by']} ({th['date']}): Jack must read it")
+                    continue
+                m.notes.append(f"FactSet stage: CONTRARIAN; {why_not}")
+                c["verdict"] = "PASS"
+            elif fs["status"] != "CONFIRMED":
                 # Not confident enough: the call is a PASS until FactSet agrees.
                 c["verdict"] = "PASS"
                 m.notes.append("Screen said BUY; FactSet stage: " + fs["status"] + (
@@ -994,6 +1003,25 @@ def finalize(batch: list[tuple[dict, Model, Optional[Fact]]], ledger: list[dict]
         if price is not None:
             c["writeup"] = str((WRITEUP_DIR / f"{c['date']}_{c['ticker']}.md").relative_to(BASE_DIR))
             c["_markdown"] = render_writeup(c, m, price)
+
+
+def board_checks(c: dict, enrich: Optional[Callable] = None) -> list[str]:
+    """The First Eagle board's hard checks (fraud, management, moat, Piotroski,
+    Altman, value trap, number sanity) on a trial BUY, run when its proposal is
+    written. fe_executor refuses any proposal without an empty list here.
+    Fails closed: if the checks cannot run, that is the reason."""
+    try:
+        import fe_board
+        if enrich is None:
+            from fe_pipeline import _run_multi_factor_analysis as enrich
+        pick = {"ticker": c["ticker"], "current_price": c["price"],
+                "intrinsic_value": c["value_per_share"],
+                "margin_of_safety": 1 - c["price"] / c["value_per_share"],
+                "data_source": "fundamental_trial"}
+        out = enrich([pick])
+        return fe_board.data_checks(out[0] if out else pick)
+    except Exception as e:  # noqa: BLE001 — any failure is a reason, never a pass
+        return [f"board checks could not run: {type(e).__name__}: {str(e)[:200]}"]
 
 
 def record(batch: list[tuple[dict, Model, Optional[Fact]]]) -> None:
@@ -1007,8 +1035,16 @@ def record(batch: list[tuple[dict, Model, Optional[Fact]]]) -> None:
             p = BASE_DIR / c["writeup"]
             p.parent.mkdir(parents=True, exist_ok=True)
             p.write_text(md)
+        # One call per name per day: a same-day rerun (e.g. after FactSet is
+        # read) replaces the earlier call, or the scoreboard counts it twice.
+        calls = [x for x in calls if not (x.get("ticker") == c["ticker"]
+                                          and x.get("date") == c["date"])]
         calls.append(c)
+        props = [x for x in props if not (x.get("ticker") == c["ticker"]
+                                          and x.get("date") == c["date"]
+                                          and x.get("status") == "awaiting_jack")]
         if c["verdict"] == "BUY":
+            checks = board_checks(c)
             # team stamps the source so a later executor can tag the order:
             # 81% of VM orders can't be tied to a team (ledger audit 2026-12-23).
             props.append({"ticker": c["ticker"], "date": c["date"], "price": c["price"],
@@ -1018,7 +1054,10 @@ def record(batch: list[tuple[dict, Model, Optional[Fact]]]) -> None:
                           "peer_median_upside": c.get("peer_median_upside"),
                           "factset_value_per_share": (c.get("factset") or {}).get("value_per_share"),
                           "factset_status": (c.get("factset") or {}).get("status"),
-                          "writeup": c.get("writeup"), "status": "awaiting_jack"})
+                          "writeup": c.get("writeup"),
+                          "thesis": c.get("thesis"),
+                          "board_checks": checks,
+                          "status": "awaiting_jack" if not checks else "blocked_by_checks"})
     _save(CALLS_PATH, calls)
     _save(PROPOSALS_PATH, props)
 
@@ -1088,6 +1127,38 @@ def due_tickers(calls: list[dict], today: date, sector: Optional[str] = None) ->
 # A BUY reaches Jack only if the screen (SEC) AND this consensus model agree.
 FACTSET_PATH = DATA_DIR / "fundamental_trial_factset.json"
 FACTSET_MAX_AGE_DAYS = 14
+
+# A CONTRARIAN name (FactSet says cheap, but the price implies shrinking cash
+# flow) is a BUY only with a written thesis on why the market is wrong. Until
+# 2026-12-23 nothing could record one, so every deep-value name the funnel
+# finds (its cheapest-third step picks exactly these) ended as PASS forever.
+# A reviewer writes it here; Jack reads it on the proposal before any yes:
+#   {"CRUS": {"date": "2027-01-05", "written_by": "...",
+#             "why_market_wrong": "...", "evidence": "... (filing/page cited)",
+#             "what_proves_it_wrong": "..."}}
+THESES_PATH = DATA_DIR / "fundamental_trial_theses.json"
+THESIS_MAX_AGE_DAYS = 30
+THESIS_MIN_CHARS = 200
+THESIS_FIELDS = ("written_by", "why_market_wrong", "evidence", "what_proves_it_wrong")
+
+
+def thesis_for(ticker: str, today: date, theses: Optional[dict] = None) -> tuple[Optional[dict], str]:
+    """(thesis, "") when a usable written thesis exists, else (None, why not)."""
+    t = (theses if theses is not None else _load(THESES_PATH, {})).get(ticker.upper())
+    if not t:
+        return None, "no written thesis"
+    missing = [f for f in THESIS_FIELDS if not str(t.get(f) or "").strip()]
+    if missing:
+        return None, f"thesis missing {', '.join(missing)}"
+    try:
+        age = (today - date.fromisoformat(str(t.get("date")))).days
+    except ValueError:
+        return None, "thesis has no valid date"
+    if age > THESIS_MAX_AGE_DAYS or age < 0:
+        return None, f"thesis is {age} days old"
+    if len(str(t["why_market_wrong"]).strip()) < THESIS_MIN_CHARS:
+        return None, f"thesis under {THESIS_MIN_CHARS} characters"
+    return t, ""
 # Stage-2 growth, years 2-5: the company's own 3-yr revenue CAGR from its 10-Ks,
 # held between -3% and +5%. A fixed 5% made shrinking Kraft Heinz look 112%
 # cheap on 2.40 of consensus FCF/share. REITs: contractual rent escalators.

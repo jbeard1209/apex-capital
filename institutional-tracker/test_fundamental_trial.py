@@ -257,7 +257,8 @@ class TestPipeline(unittest.TestCase):
                         mock.patch.object(ft, "PROPOSALS_PATH", d / "props.json"),
                         mock.patch.object(ft, "WRITEUP_DIR", d / "w"),
                         mock.patch.object(ft, "FE_APPROVED_PATH", d / "fe.json"),
-                        mock.patch.object(ft, "FUNNEL_PATH", d / "funnel.json")]
+                        mock.patch.object(ft, "FUNNEL_PATH", d / "funnel.json"),
+                        mock.patch.object(ft, "board_checks", lambda c: [])]
         for p in self.patches:
             p.start()
         self.today = date(2026, 12, 23)
@@ -282,6 +283,21 @@ class TestPipeline(unittest.TestCase):
         self.assertNotIn("_markdown", calls[0])
         self.assertEqual(json.loads(ft.PROPOSALS_PATH.read_text()), [])
         self.assertTrue((ft.BASE_DIR / calls[0]["writeup"]).exists())
+
+    def test_same_day_rerun_replaces_the_call(self):
+        c = {"ticker": "KO", "date": "2026-12-23", "verdict": "PASS"}
+        ft.record([(dict(c), None, None)])
+        ft.record([(dict(c, verdict="AVOID"), None, None)])
+        calls = json.loads(ft.CALLS_PATH.read_text())
+        self.assertEqual([x["verdict"] for x in calls], ["AVOID"])
+
+    def test_failed_checks_block_the_proposal(self):
+        with mock.patch.object(ft, "board_checks", lambda c: ["Piotroski 2 is weak"]):
+            ft.record([({"ticker": "KO", "date": "2026-12-23", "verdict": "BUY", "price": 60.0,
+                         "sector": "staples", "value_per_share": 80.0, "upside": 0.33}, None, None)])
+        p = json.loads(ft.PROPOSALS_PATH.read_text())[0]
+        self.assertEqual(p["status"], "blocked_by_checks")
+        self.assertEqual(p["board_checks"], ["Piotroski 2 is weak"])
 
     def test_confirmed_buy_goes_to_jack_not_to_a_broker(self):
         cheap = dict(self.prices)
@@ -338,6 +354,48 @@ class TestPipeline(unittest.TestCase):
         self.assertIn("EOG", due)                 # FE approval outside the 4 sectors
         self.assertEqual(due.count("KO"), 1)      # in staples already, not twice
         self.assertEqual(ft.sector_of("EOG"), "fe_other")
+
+
+class TestBoardChecksOnProposals(unittest.TestCase):
+    CALL = {"ticker": "KO", "price": 60.0, "value_per_share": 80.0}
+
+    def test_checks_run_on_the_enriched_pick(self):
+        seen = []
+        def enrich(picks):
+            seen.extend(picks)
+            return [{**picks[0], "fraud_result": {"risk_level": "HIGH"}}]
+        why = ft.board_checks(self.CALL, enrich=enrich)
+        self.assertEqual(seen[0]["ticker"], "KO")
+        self.assertIn("fraud watchdog HIGH", why)
+
+    def test_checks_that_crash_are_a_reason_not_a_pass(self):
+        def enrich(picks):
+            raise RuntimeError("EDGAR down")
+        why = ft.board_checks(self.CALL, enrich=enrich)
+        self.assertEqual(len(why), 1)
+        self.assertIn("could not run", why[0])
+
+
+class TestContrarianThesis(unittest.TestCase):
+    """A CONTRARIAN name had no way to receive its required thesis, so every
+    deep-value name ended PASS (2026-12-23 dry run)."""
+    T = {"date": "2026-12-20", "written_by": "reviewer",
+         "why_market_wrong": "x" * 250, "evidence": "10-K p.40",
+         "what_proves_it_wrong": "FCF below $5/share"}
+
+    def test_usable_thesis(self):
+        th, why = ft.thesis_for("CRUS", date(2026, 12, 23), {"CRUS": self.T})
+        self.assertIsNotNone(th, why)
+
+    def test_unusable_theses(self):
+        d = date(2026, 12, 23)
+        for bad, expect in [({}, "no written thesis"),
+                            ({**self.T, "evidence": ""}, "missing evidence"),
+                            ({**self.T, "date": "2026-10-01"}, "days old"),
+                            ({**self.T, "why_market_wrong": "short"}, "under")]:
+            th, why = ft.thesis_for("CRUS", d, {"CRUS": bad} if bad else {})
+            self.assertIsNone(th)
+            self.assertIn(expect, why)
 
 
 class TestMonthly(unittest.TestCase):

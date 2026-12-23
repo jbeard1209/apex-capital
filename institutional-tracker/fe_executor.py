@@ -206,6 +206,16 @@ def _fe_book(orders: list, positions: dict) -> tuple:
 # ── buy ──────────────────────────────────────────────────────────────────────
 def buy_one(p: dict, client, host: str, *, live: bool, price=None) -> dict:
     t = str(p["ticker"]).upper()
+    # The board's hard checks (fraud, management, moat, Piotroski, Altman,
+    # value trap) are run on every trial BUY when the proposal is written
+    # (fundamental_trial.record). A proposal without that record, or with any
+    # reason against it, is not buyable: before 2026-12-23 this step read
+    # only Jack's approval, so a trial name skipped every board check.
+    checks = p.get("board_checks")
+    if not isinstance(checks, list):
+        raise Refused(f"{t}: the board's hard checks never ran on this proposal")
+    if checks:
+        raise Refused(f"{t}: board checks failed: {'; '.join(map(str, checks))[:300]}")
     cid = client_order_id(t, str(p["date"]), host)
     if _order_by_cid(client, cid) is not None:
         raise Refused(f"{t}: an order with {cid} already exists at the broker")
@@ -285,6 +295,38 @@ def _record(rec: dict) -> None:
     _save(PROPOSALS, props)
 
 
+def held_qty(o: dict) -> float:
+    """Shares FE holds from this order. A DAY limit order can fill after the
+    60 s poll, or part-fill and then expire: status alone ("new", "expired")
+    would hide shares FE owns from the exits, hard stop included."""
+    return _f(o.get("filled_qty")) or 0.0
+
+
+def refresh_orders(client) -> int:
+    """Re-read every FE order the broker may still be changing. Returns how
+    many changed. Run before buying and before exits."""
+    orders = _load(ORDERS, [])
+    changed = 0
+    for o in orders:
+        if o.get("status") in LIVE_STATUSES and o.get("order_id"):
+            try:
+                b = client.get_order_by_id(o["order_id"])
+            except Exception as e:
+                logger.warning("[FEExec] refresh %s failed: %s", o.get("ticker"), e)
+                continue
+            st = str(getattr(b, "status", "")).split(".")[-1].lower()
+            new = dict(status=st, filled_qty=_f(getattr(b, "filled_qty", 0)),
+                       filled_avg_price=_f(getattr(b, "filled_avg_price", None)))
+            if any(o.get(k) != v for k, v in new.items()):
+                o.update(new)
+                changed += 1
+    if changed:
+        for o in orders:
+            if o.get("status") not in LIVE_STATUSES:
+                _record(o)
+    return changed
+
+
 def run(client=None, *, live: bool | None = None, prices: dict | None = None) -> list:
     """Buy every proposal Jack approved. Dry run unless armed."""
     live = armed() if live is None else live
@@ -297,6 +339,7 @@ def run(client=None, *, live: bool | None = None, prices: dict | None = None) ->
     except Refused as e:
         return [{"ticker": p.get("ticker"), "status": "refused", "reason": str(e)} for p in todo]
     client = client or _client()
+    refresh_orders(client)
     for p in todo:
         try:
             out.append(buy_one(p, client, host, live=live,
@@ -328,12 +371,15 @@ def exits(client=None, *, live: bool | None = None, prices: dict | None = None) 
     """Sell FE holdings whose thesis broke. Exits are allowed from any host
     (single_writer lets risk-reducing orders through), but still only when armed."""
     live = armed() if live is None else live
-    orders = [o for o in _load(ORDERS, []) if o.get("status") == "filled" and not o.get("exited")]
+    if not _load(ORDERS, []):
+        return []
+    client = client or _client()
+    refresh_orders(client)
+    orders = [o for o in _load(ORDERS, []) if held_qty(o) > 0 and not o.get("exited")]
     if not orders:
         return []
     calls = _load(CALLS, [])
     props = _load(PROPOSALS, [])
-    client = client or _client()
     positions = _positions(client)
     out = []
     for o in orders:
@@ -351,7 +397,7 @@ def exits(client=None, *, live: bool | None = None, prices: dict | None = None) 
         if not why:
             continue
         # Sell only what FE bought, never more than the account holds.
-        qty = int(min(_f(o.get("filled_qty")) or 0, _f(getattr(pos, "qty", 0)) or 0))
+        qty = int(min(held_qty(o), _f(getattr(pos, "qty", 0)) or 0))
         rec = {"ticker": t, "qty": qty, "reasons": why, "status": "dry_run"}
         if live and qty > 0:
             from alpaca.trading.requests import MarketOrderRequest

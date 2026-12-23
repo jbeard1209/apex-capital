@@ -72,6 +72,7 @@ class FakeClient:
 
 
 def proposal(t="KO", status="approved_by_jack", price=60.0, date="2026-12-20", **kw):
+    kw.setdefault("board_checks", [])
     return dict(ticker=t, date=date, price=price, status=status, team="first_eagle",
                 factset_status="CONFIRMED", factset_value_per_share=80.0,
                 writeup=f"data/fundamental_trial/writeups/{date}_{t}.md", **kw)
@@ -296,6 +297,51 @@ class TestThroughTheRealChokePoint(Base):
         out = X.run(self.client, live=True, prices={"KO": 60.0})
         self.assertEqual(out[0]["status"], "filled")
         self.assertEqual(len(self.broker.submits), 1)
+
+
+class TestBoardChecksGateTheBuy(Base):
+    """Found in the 2026-12-23 dry run: the executor read only Jack's approval,
+    so a trial name never met the board's fraud / management / scores checks."""
+
+    def test_no_board_record_no_buy(self):
+        self.props(proposal(board_checks=None))
+        out = self.run_live()
+        self.assertEqual(out[0]["status"], "refused")
+        self.assertIn("never ran", out[0]["reason"])
+        self.assertEqual(self.broker.submits, [])
+
+    def test_failed_board_check_no_buy(self):
+        self.props(proposal(board_checks=["Altman Z in distress zone"]))
+        out = self.run_live()
+        self.assertIn("distress", out[0]["reason"])
+        self.assertEqual(self.broker.submits, [])
+
+
+class TestLateFills(Base):
+    """A DAY limit order can fill after the 60 s poll, or part-fill and expire.
+    Before the refresh, such shares never reached the exits: no hard stop."""
+
+    def _pending(self, status, filled):
+        o = NS(id="oid-1", client_order_id="apex-vm-feexecutor-x", symbol="KO",
+               status=status, filled_qty=str(filled), filled_avg_price="60.0")
+        self.broker.orders["apex-vm-feexecutor-x"] = o
+        X._save(X.ORDERS, [{"ticker": "KO", "proposal_date": "2026-12-20", "order_id": "oid-1",
+                            "client_order_id": "apex-vm-feexecutor-x", "status": "new",
+                            "filled_qty": 0, "entry_ref_price": 60.0}])
+        self.props(proposal(status="ordered"))
+        self.broker.positions["KO"] = (filled, 40.0)
+
+    def test_fill_after_the_poll_still_gets_the_hard_stop(self):
+        self._pending("filled", 80)
+        out = X.exits(self.broker.handle("vm"), live=False)
+        self.assertEqual(out[0]["qty"], 80)
+        self.assertIn("hard stop", out[0]["reasons"][0])
+        self.assertEqual(X._load(X.PROPOSALS, [])[0]["status"], "filled")
+
+    def test_partial_fill_then_expired_sells_only_what_filled(self):
+        self._pending("expired", 30)
+        out = X.exits(self.broker.handle("vm"), live=False)
+        self.assertEqual(out[0]["qty"], 30)
 
 
 class TestExits(Base):

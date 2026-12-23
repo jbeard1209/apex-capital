@@ -121,8 +121,15 @@ def data_checks(pick: dict) -> list[str]:
     gm = _num(mo.get("gross_margin_avg"))
     if not mo or mo.get("placeholder") or "gross_margin_avg" not in mo:
         why.append("moat analysis did not run")
-    elif gm is None or gm <= 0:
-        why.append("gross margin missing or zero")
+    elif gm is None:
+        # Service firms (schools like STRA, staffing) file no cost-of-revenue
+        # line, so there is no gross margin to read. The analyzer still ran on
+        # filings; accept it only if its free-cash margin is real and positive.
+        fm = _num(mo.get("fcf_margin_avg"))
+        if fm is None or fm <= 0:
+            why.append("gross margin not reported and FCF margin missing or negative")
+    elif gm <= 0:
+        why.append("gross margin zero or negative")
 
     # Scoring suite: real scores, not error rows or zero-fills.
     ss = pick.get("scoring_suite")
@@ -170,8 +177,12 @@ def trial_check(ticker: str, proposals: dict, today=None) -> list[str]:
     if not p:
         return ["no full model yet (fundamental_trial)"]
     why = []
-    if p.get("factset_status") != "CONFIRMED":
-        why.append(f"FactSet check is {p.get('factset_status') or 'missing'}, not CONFIRMED")
+    fs = p.get("factset_status")
+    if fs == "CONTRARIAN" and isinstance(p.get("thesis"), dict) and p["thesis"].get("why_market_wrong"):
+        pass    # cheap only if the market is wrong, and a written thesis says why
+    elif fs != "CONFIRMED":
+        why.append(f"FactSet check is {fs or 'missing'}, not CONFIRMED"
+                   + (" (CONTRARIAN needs a written thesis)" if fs == "CONTRARIAN" else ""))
     try:
         age = (today - datetime.fromisoformat(str(p.get("date"))[:10]).date()).days
         if age > PROPOSAL_MAX_AGE_DAYS:

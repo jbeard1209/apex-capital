@@ -222,6 +222,38 @@ class TestARefusedValuationDoesNotHogTheResearchQueue(unittest.TestCase):
         self.assertIn("XOM", q)
 
 
+class TestContrarianWithThesisReachesJack(unittest.TestCase):
+    def test_contrarian_needs_the_thesis(self):
+        from fe_board import trial_check
+        import fe_board
+        base = {"ticker": "CRUS", "date": "2026-12-20", "factset_status": "CONTRARIAN",
+                "writeup": "w.md"}
+        with tempfile.TemporaryDirectory() as d, mock.patch.object(fe_board, "BASE_DIR", Path(d)):
+            (Path(d) / "w.md").write_text("x")
+            props = {"CRUS": base}
+            why = trial_check("CRUS", props, today=date(2026, 12, 23))
+            self.assertTrue(any("written thesis" in w for w in why), why)
+            props = {"CRUS": {**base, "thesis": {"why_market_wrong": "because..."}}}
+            self.assertFalse([w for w in trial_check("CRUS", props, today=date(2026, 12, 23))
+                              if "FactSet" in w])
+
+
+class TestServiceFirmsWithoutGrossMargin(unittest.TestCase):
+    """STRA files no cost-of-revenue line, so its gross margin is None and the
+    board blocked it as 'gross margin missing' (2026-12-23 dry run)."""
+
+    def _why(self, **moat):
+        from fe_board import data_checks
+        return data_checks({"moat_result": {"gross_margin_avg": None, **moat}})
+
+    def test_positive_fcf_margin_is_enough(self):
+        self.assertFalse([w for w in self._why(fcf_margin_avg=0.10) if "gross margin" in w])
+
+    def test_no_gross_margin_and_no_cash_margin_blocks(self):
+        self.assertTrue([w for w in self._why(fcf_margin_avg=-0.02) if "gross margin" in w])
+        self.assertTrue([w for w in self._why() if "gross margin" in w])
+
+
 class TestTheScoringSuiteSeesYears(unittest.TestCase):
     """No producer ever wrote `years`, so Piotroski scored 0 and Altman said
     ERROR for every company (RNR, 2026-12-22, and all others). These pin the
