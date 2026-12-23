@@ -1969,7 +1969,21 @@ def run_manager(dry_run: bool = False, skip_review: bool = False,
                 not positions.empty and "SH" in positions["ticker"].values
                 if hasattr(positions, "empty") else False
             )
-            if not sh_held:
+            # A queued, unfilled SH buy is a hedge already on its way. Checking
+            # only filled positions bought SH on 26 runs over the 2026-11-21
+            # weekend (70% of the book at the open). If the order book cannot
+            # be read, do not buy: the hedge can wait one run, a duplicate cannot
+            # be undone.
+            try:
+                import risk_gate as _rg
+                _ob = (_rg.snapshot(force=True) or {}).get("open_buys")
+            except Exception:
+                _ob = None
+            sh_pending = _ob is None or "SH" in _ob
+            if sh_pending and not sh_held:
+                logger.info("  [CANARY RED] SH hedge not bought: an SH buy is already "
+                            "queued, or the order book could not be read")
+            elif not sh_held:
                 order = hedge_trader.submit_buy("SH", conviction_score=0.5)
                 if order:
                     logger.warning("  [CANARY RED] ✅ Opened SH hedge position (inverse S&P ETF)")
