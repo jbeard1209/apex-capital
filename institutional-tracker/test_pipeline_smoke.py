@@ -898,8 +898,13 @@ class TestSectorAssignmentsScoreCheck(unittest.TestCase):
             cd._load_json_safe = orig
 
     def _bad_sector_titles(self, findings):
+        # The analyst also ages the REAL file by mtime ("Stale data file: ...
+        # (84h old)"). That is a property of the checkout, not of the score
+        # check under test: these failed purely because the clone was 84h old
+        # (2026-12-23). Only the content findings are this test's business.
         return [f["title"] for f in findings
-                if "sector_assignments.json" in f.get("title", "")]
+                if "sector_assignments.json" in f.get("title", "")
+                and not f.get("title", "").startswith("Stale data file")]
 
     def test_valid_momentum_score_and_price_do_not_fire(self):
         asgn = {"assignments": [
@@ -25152,6 +25157,11 @@ class TestStalenessIsPricedInFires(unittest.TestCase):
         peer = sched.peer_crontab()
         if not peer:
             self.skipTest("no peer crontab snapshot to test against")
+        if sched.entries_for("main.py") is None:
+            # This host's own schedule cannot be read (a cloud container has no
+            # crontab): the verdict is SCHEDULE_UNREADABLE by design, and
+            # "peer-owned" cannot be told apart from "unscheduled here".
+            self.skipTest("this host's schedule is unreadable (no crontab)")
         checked = 0
         for f, prod in D._PRODUCER_SCRIPT.items():
             if sched.entries_for(prod) or not sched.entries_for(prod, peer):
