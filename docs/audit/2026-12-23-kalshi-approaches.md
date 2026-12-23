@@ -37,3 +37,16 @@ From the tape study: taking liquidity loses after fees in every category; restin
 
 ## Scale
 At $1/market and $3/day, a real +5% edge earns about $0.15/day. Any approach here is a proof-of-edge experiment first; only a proven edge justifies raising caps.
+
+## 7. Re-test of the maker lead (Jack asked for a thorough check, 2026-12-23 06:13Z)
+1. **Multiple comparisons and a time split** (tape, 494k trades, 49 maker cells with 30+ events). Benjamini-Hochberg at 10% keeps three cells: econ 95-100c (+2.1%, only 31 events), mentions 85-95c (+6.2%), sports 30-50c (+5.2%). Choosing cells on Dec 2025-May 2026 (t >= 2, 30+ events) picks 4; **none** holds on May-Oct 2026 at t >= 1.65 (sports 30-50c +2.4% t 1.0; mentions 85-95c below 30 events; sports 1-15c flips to -25%; weather 30-50c flips to -10%).
+2. **Back of the queue** (tape): keeping only fills followed by a price move against the maker, as a last-in-line order would get: sports 30-50c turns to -4.9% (t -1.7). Mentions 85-95c stays +6.9% (55 events, t 2.4, +6.0% without its best 5 events); weather 15-30c +39% (t 2.0) but +16% without its best 5.
+3. **Fresh data, our own $1 order** (hourly Kalshi books, Oct/Nov-Dec 2026, after the tape period). One resting order per market and side at the best bid, placed 24h or 6h before close, three fill rules (touch, offer crosses our price, price goes 1c through us). Fill rates 20-95%.
+   - Weather highs (3,060 markets): cheap and middle bands lose 6-24% under every rule; 70-85c about 0.
+   - Rain (600 markets): every band negative or zero.
+   - Sports games (1,414 markets, 24h out, before games start): 30-50c -6% to -14%; no band positive at t >= 1.
+   - Mentions (939 markets, only about 21 events, 24h out): 85-95c -5% to -8%; every band negative or zero except 15-30c on the generous rule (+16%, t 0.7). Orders placed close to or during the speech lose 15-75%.
+   **No maker cell repeats on fresh data with a realistic fill.**
+4. **Sportsbook follower: what a bot would really have had.** Historical lines exist only as DraftKings open and close (ESPN). The open line is known in advance and loses (-2.9c). The close is not known until the game starts, so the +15c result uses information a bot could not have had. A fair test needs the live line recorded every few minutes going forward (an odds feed such as The Odds API, free tier 500 requests/month, or a paid one). Not testable from history.
+
+**Verdict:** after correcting for the number of cells, checking on a later period, modelling a back-of-queue $1 order and replicating on Oct-Dec 2026 books, no Kalshi approach tested here shows a profit we could capture.
