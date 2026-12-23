@@ -22061,15 +22061,262 @@ class TestSingleNameCapIsMeasuredAtTheGate(unittest.TestCase):
         import config
         self.assertLessEqual(self.G.position_cap_pct(), config.MAX_POSITION_SIZE_PCT)
 
-    def test_the_choke_point_logs_the_shadow_verdict_and_does_not_block(self):
-        """Wiring: order_ledger must call it, and must not raise on it."""
+    def test_the_choke_point_still_asks_the_gate(self):
+        """Wiring: order_ledger must call it. Since 2026-12-23 (Jack chose type
+        caps) the verdict BLOCKS; SHADOW_ remains only as the kill-switch path.
+        TestTheSingleNameCapBlocksByType pins the enforcement."""
         import ast
         src = (Path(__file__).parent / "order_ledger.py").read_text()
         names = {n.attr for n in ast.walk(ast.parse(src))
                  if isinstance(n, ast.Attribute)}
-        self.assertIn("position_pct_shadow", names,
+        self.assertIn("position_pct_check", names,
                       "order_ledger never asks the gate about the single-name cap")
         self.assertIn("SHADOW_BLOCK_POSITION_PCT", src)
+
+
+class TestAFreezeHoldsWhenTheGateCrashes(unittest.TestCase):
+    """2026-12-23, found while verifying the Chairman freeze on both hosts:
+    order_ledger let an order through to the broker whenever risk_gate raised
+    or could not be imported ("risk gate unavailable"). With a freeze in
+    force that is the one failure that must not fail open: Jack asked for
+    every team but First Eagle to be frozen in place. The fallback reads the
+    pause file itself, with no risk_gate import, and refuses new exposure;
+    a sell of a position the broker confirms is held still goes through."""
+
+    def _req(self, side, sym="SPY", qty=1):
+        return type("R", (), {"symbol": sym, "side": side, "qty": qty})()
+
+    def _client(self, held=None, fail=False):
+        c = type("C", (), {})()
+        def _pos():
+            if fail:
+                raise RuntimeError("broker down")
+            return [type("P", (), {"symbol": s, "qty": str(q)})()
+                    for s, q in (held or {}).items()]
+        c.get_all_positions = _pos
+        return c
+
+    def setUp(self):
+        import tempfile, order_ledger as OL
+        self.OL = OL
+        self.tmp = Path(tempfile.mkdtemp()) / "buy_pause.json"
+        p = patch.object(OL, "PAUSE_FILE", self.tmp)
+        p.start(); self.addCleanup(p.stop)
+
+    def _freeze(self, active=True):
+        self.tmp.write_text(json.dumps({"active": active, "freeze": True,
+                                        "hedges_allowed": False,
+                                        "expires_at": "2036-12-23T00:00:00+00:00"}))
+
+    def test_a_buy_is_refused_when_frozen_and_the_gate_is_down(self):
+        self._freeze()
+        with self.assertRaises(self.OL.RiskLimitBlocked) as cm:
+            self.OL._frozen_fallback(self._client(), self._req("buy"))
+        self.assertIn("BLOCK_BOARD_PAUSE", str(cm.exception))
+
+    def test_a_sell_of_a_held_position_still_exits(self):
+        self._freeze()
+        self.OL._frozen_fallback(self._client({"SPY": 5}), self._req("sell", qty=5))
+
+    def test_a_sell_that_would_open_a_short_is_refused(self):
+        self._freeze()
+        with self.assertRaises(self.OL.RiskLimitBlocked):
+            self.OL._frozen_fallback(self._client({}), self._req("sell", "NVDA"))
+        with self.assertRaises(self.OL.RiskLimitBlocked):
+            self.OL._frozen_fallback(self._client({"NVDA": 2}),
+                                     self._req("sell", "NVDA", qty=5))
+
+    def test_an_unreadable_broker_lets_a_sell_through(self):
+        """Exits come first: if the broker can't say what is held, a sell is
+        more likely an exit than a short open."""
+        self._freeze()
+        self.OL._frozen_fallback(self._client(fail=True), self._req("sell"))
+
+    def test_POISON_PILL_no_freeze_changes_nothing(self):
+        self.OL._frozen_fallback(self._client(), self._req("buy"))      # no file
+        self._freeze(active=False)
+        self.OL._frozen_fallback(self._client(), self._req("buy"))
+
+    def test_an_unreadable_freeze_file_is_a_freeze(self):
+        self.tmp.write_text("{half written")
+        with self.assertRaises(self.OL.RiskLimitBlocked):
+            self.OL._frozen_fallback(self._client(), self._req("buy"))
+
+    def test_the_gate_error_path_calls_the_fallback(self):
+        import ast
+        src = (Path(__file__).parent / "order_ledger.py").read_text()
+        calls = {getattr(n.func, "id", None) for n in ast.walk(ast.parse(src))
+                 if isinstance(n, ast.Call)}
+        self.assertIn("_frozen_fallback", calls)
+
+
+class TestEveryOrderRecordsTheTeamThatChoseIt(unittest.TestCase):
+    """2026-12-23 team ranking: 476 of 587 trades (81%) could not be tied to a
+    team. Orders stamped the PROGRAM that placed them (manager_agent, main),
+    not the team that chose them, and pod_ledger.attributing() — built for
+    exactly this — had no caller. manager_agent's own buys alone were -$6,949
+    with no owner. Now order_ledger writes `team` on every row from the
+    declared attribution, and the order paths declare it."""
+
+    def setUp(self):
+        import tempfile, order_ledger as OL
+        self.OL = OL
+        self.tmp = Path(tempfile.mkdtemp()) / "order_ledger.json"
+        for t, v in (("LEDGER", self.tmp),):
+            p = patch.object(OL, t, v); p.start(); self.addCleanup(p.stop)
+
+    def test_a_declared_team_is_written_on_the_order_row(self):
+        import pod_ledger
+        with pod_ledger.attributing("pod3_macro"):
+            self.OL.record("o1", "apex-h-main-abc", "XLK", "buy", 5, source="main")
+        row = json.loads(self.tmp.read_text())[-1]
+        self.assertEqual(row["team"], "pod3_macro")
+
+    def test_an_undeclared_order_says_so(self):
+        self.OL.record("o2", "apex-h-x-abc", "NVDA", "buy", 1, source="x")
+        row = json.loads(self.tmp.read_text())[-1]
+        self.assertEqual(row["team"], "unattributed")
+
+    def _decision(self, **kw):
+        d = {"manager_action": "BUY_NEW", "ticker": "NVDA", "conviction": 3,
+             "current_price": 100.0}
+        d.update(kw)
+        return d
+
+    def _run(self, decision):
+        import manager_agent as M, pod_ledger
+        seen = {}
+        class T:
+            def submit_buy(self, *a, **k):
+                seen["team"] = pod_ledger.current_attribution()
+                return None
+            last_buy_skip = "test"
+        with patch.object(M, "_POD_LEDGER_AVAILABLE", False):
+            M.execute_decision(decision, T())
+        return seen.get("team")
+
+    def test_the_manager_declares_the_pod_its_decision_names(self):
+        self.assertEqual(self._run(self._decision(source_agent="rd_team_leader")),
+                         "pod1_rd")
+
+    def test_a_decision_with_no_source_is_not_guessed_into_rd(self):
+        """_resolve_pod_id defaults to pod1_rd for budget purposes; the order
+        record must not repeat that guess as a fact."""
+        self.assertIsNone(self._run(self._decision()))
+
+    def test_every_entry_path_declares_a_team(self):
+        """Contract: each module that opens positions declares attributing()."""
+        import ast
+        for mod in ("manager_agent.py", "main.py", "fi_executor.py",
+                    "board_meeting.py"):
+            src = (Path(__file__).parent / mod).read_text()
+            names = {getattr(n, "attr", None) or getattr(n, "id", None)
+                     for n in ast.walk(ast.parse(src))
+                     if isinstance(n, (ast.Attribute, ast.Name))}
+            self.assertIn("attributing", names, f"{mod} opens positions with no team")
+
+
+class TestTheSingleNameCapBlocksByType(unittest.TestCase):
+    """Jack's decision, 2026-12-23: enforce the single-name cap at the gate,
+    with a cap per type: stocks 7%, ETFs 10%, SH 8%.
+
+    Replay of every paper buy 2026-03-23..12-21 (547 buys,
+    docs/audit/2026-12-23-position-cap-replay.md): this rule blocks 135, the
+    blocked buys lost $4,037, worst drawdown -7.86% vs -8.57% actual. It stops
+    the Nov 20-23 SH burst (30 buys, 80% of equity) from buy #6, and the May 6
+    repeat-basket burst (single names to 34%). Flat 7% would also have blocked
+    57 ordinary ETF buys the ETF pod deliberately sizes near 10%.
+    """
+
+    @staticmethod
+    def _snap(pv, positions, open_buys=None):
+        return {"cash": pv / 2, "portfolio_value": pv,
+                "positions": {s: {"qty": q, "price": px}
+                              for s, (q, px) in positions.items()},
+                "open_buys": open_buys or {}}
+
+    def setUp(self):
+        import risk_gate
+        self.G = risk_gate
+
+    def test_each_type_gets_its_own_cap(self):
+        self.assertAlmostEqual(self.G.position_cap_for("NVDA"), 0.07)
+        self.assertAlmostEqual(self.G.position_cap_for("XLK"), 0.10)
+        self.assertAlmostEqual(self.G.position_cap_for("SH"), 0.08)
+        self.assertAlmostEqual(self.G.position_cap_for("xlk"), 0.10)
+
+    def test_an_etf_at_nine_percent_passes_a_stock_at_eight_does_not(self):
+        snap = self._snap(100000.0, {})
+        self.assertIsNone(self.G.position_pct_check("XLK", "buy", 90, 100.0, snap))
+        v = self.G.position_pct_check("NVDA", "buy", 40, 200.0, snap)
+        self.assertIsNotNone(v)
+        self.assertAlmostEqual(v["cap"], 0.07)
+
+    def test_the_nov_23_burst_stops_near_eight_percent(self):
+        """A pending SH buy counts: the burst was 29 queued orders."""
+        snap = self._snap(100000.0, {"SH": (200, 35.0)},             # 7%
+                          open_buys={"SH": {"qty": 20, "cost": 700.0}})  # +0.7%
+        v = self.G.position_pct_check("SH", "buy", 20, 35.0, snap)  # +0.7% -> 8.4%
+        self.assertIsNotNone(v, "SH past 8% with a queued buy and the gate allowed it")
+        self.assertAlmostEqual(v["cap"], 0.08)
+
+    def test_POISON_PILL_an_etf_inside_ten_percent_is_allowed(self):
+        snap = self._snap(100000.0, {"XLE": (80, 100.0)})            # 8%
+        self.assertIsNone(self.G.position_pct_check("XLE", "buy", 15, 100.0, snap))
+
+    def test_an_unknown_fund_gets_the_stricter_stock_cap(self):
+        """Fail safe: a symbol not on the ETF list is judged at 7%."""
+        self.assertAlmostEqual(self.G.position_cap_for("ZZZZ"), 0.07)
+
+    def test_every_etf_the_pods_trade_is_classed_as_an_etf(self):
+        """Contract: a new ETF in the ETF pod's universe must not silently
+        fall to the 7% stock cap and get every normal buy blocked."""
+        import config, etf_pod_board, position_aging_agent
+        pod = set(etf_pod_board.ETF_UNIVERSE)
+        aging = set(position_aging_agent.ETF_TICKERS) - set(config.HEDGE_SYMBOLS)
+        self.assertEqual(sorted((pod | aging) - set(config.ETF_SYMBOLS)), [])
+
+    def test_the_choke_point_raises_a_designed_block(self):
+        """order_ledger must refuse the order with a BLOCK_ verdict, which
+        manager_agent reports as blocked_by_design, not as a failure."""
+        import ast
+        src = (Path(__file__).parent / "order_ledger.py").read_text()
+        self.assertIn("BLOCK_POSITION_PCT", src)
+        calls = {getattr(n.func, "attr", None)
+                 for n in ast.walk(ast.parse(src)) if isinstance(n, ast.Call)}
+        self.assertIn("position_pct_check", calls)
+
+    def test_order_ledger_blocks_the_order(self):
+        import order_ledger as OL, risk_gate
+        from unittest import mock
+        snap = self._snap(100000.0, {"NVDA": (30, 200.0)})            # 6%
+        req = type("R", (), {"symbol": "NVDA", "side": "buy", "qty": 10,
+                             "limit_price": 200.0})()
+        with mock.patch.object(risk_gate, "log") as lg:
+            with self.assertRaises(OL.RiskLimitBlocked) as cm:
+                OL._position_cap_gate(req, snap)
+        self.assertTrue(str(cm.exception).startswith("BLOCK_POSITION_PCT"))
+        self.assertEqual(lg.call_args[0][3], "BLOCK_POSITION_PCT")
+        self.assertFalse(lg.call_args[0][5], "logged as a block, allowed=False")
+        # Inside the cap: no raise, no log.
+        ok = type("R", (), {"symbol": "NVDA", "side": "buy", "qty": 2,
+                            "limit_price": 200.0})()
+        with mock.patch.object(risk_gate, "log") as lg:
+            OL._position_cap_gate(ok, snap)
+        lg.assert_not_called()
+
+    def test_the_kill_switch_returns_it_to_shadow(self):
+        """config.POSITION_CAP_ENFORCE = False logs SHADOW_ and never raises:
+        a one-line rollback that needs no code change."""
+        import order_ledger as OL, risk_gate, config
+        from unittest import mock
+        snap = self._snap(100000.0, {"NVDA": (30, 200.0)})
+        req = type("R", (), {"symbol": "NVDA", "side": "buy", "qty": 10,
+                             "limit_price": 200.0})()
+        with mock.patch.object(config, "POSITION_CAP_ENFORCE", False), \
+             mock.patch.object(risk_gate, "log") as lg:
+            OL._position_cap_gate(req, snap)
+        self.assertEqual(lg.call_args[0][3], "SHADOW_BLOCK_POSITION_PCT")
 
 
 class TestPreTradeRiskGate(unittest.TestCase):
@@ -40430,6 +40677,220 @@ class TestNoUndefinedModuleGlobals(unittest.TestCase):
         self.assertEqual(found, [], "undefined module globals (NameError when "
                          "the branch runs):\n  " + "\n  ".join(found)
                          + f"\n({examined} modules examined, {len(star)} skipped for star-imports)")
+
+
+
+class TestScoreboardReconcilesToTheBroker(unittest.TestCase):
+    """scoreboard.py (2026-12-23): First Eagle vs Legacy vs SPY, rebuilt from the
+    broker's fills. A year in, no team had a lifetime number and pod1's ledger
+    (-$4,009) disagreed with its own fills (-$689). The scoreboard must (1) put
+    every opening fill in exactly one book, (2) match closes FIFO to the book that
+    opened the lot, and (3) refuse to call itself reconciled when the lots do not
+    add up to broker equity."""
+
+    SPY = {"2026-03-23": 100.0, "2026-06-01": 110.0, "2026-07-01": 105.0,
+           "2026-12-22": 120.0}
+
+    def _f(self, i, sym, side, qty, px, d, coid=""):
+        return dict(id=str(i), client_order_id=coid, symbol=sym, side=side,
+                    qty=qty, price=px, date=d, ts=d + "T15:00:00")
+
+    def test_book_of_rules(self):
+        import scoreboard as sb
+        self.assertEqual(sb.book_of("1", "apex-vm-feexecutor-abc123abc123", "NNN"), sb.FE)
+        self.assertEqual(sb.book_of("1", "apex-vm-manageragent-abc123abc123", "CLOV"), sb.LEGACY)
+        # the deciding team recorded at submission wins over the placing module
+        self.assertEqual(sb.book_of("1", "apex-vm-manageragent-abc123abc123", "NNN",
+                                    ledger_team="FE"), sb.FE)
+        self.assertEqual(sb.book_of("1", "apex-vm-feexecutor-abc123abc123", "NNN",
+                                    ledger_team="R&D"), sb.LEGACY)
+        # PR 127's ledger values: the FE order step records "pod_fe"
+        self.assertEqual(sb.book_of("1", "apex-vm-manageragent-abc123abc123", "NNN",
+                                    ledger_team="pod_fe"), sb.FE)
+        self.assertEqual(sb.book_of("1", "apex-vm-feexecutor-abc123abc123", "NNN",
+                                    ledger_team="pod1_rd"), sb.LEGACY)
+        # "unattributed" is not a team: the other rules still decide
+        self.assertEqual(sb.book_of("1", "apex-vm-feexecutor-abc123abc123", "NNN",
+                                    ledger_team="unattributed"), sb.FE)
+        self.assertEqual(sb.book_of("1", "x", "LULU", buy_log_source=sb.FE_LANE_SOURCE), sb.FE)
+        self.assertEqual(sb.book_of("1", "chairman-lulu", "LULU",
+                                    fe_manual_symbols=frozenset({"LULU"})), sb.FE)
+        self.assertEqual(sb.book_of("1", "", "SH"), sb.LEGACY)
+
+    def test_reads_team_from_the_order_ledger_list(self):
+        import scoreboard as sb
+        with tempfile.TemporaryDirectory() as d:
+            Path(d, "order_ledger.json").write_text(json.dumps([
+                {"order_id": "o1", "client_order_id": "apex-vm-feexecutor-aaaaaaaaaaaa",
+                 "team": "pod_fe"},
+                {"order_id": "o2", "client_order_id": "apex-vm-manageragent-bbbbbbbbbbbb"}]))
+            with patch.object(sb, "DATA", Path(d)):
+                team_by_id, _src, _fe = sb.attribution_inputs()
+        self.assertEqual(team_by_id.get("o1"), "pod_fe")
+        self.assertNotIn("o2", team_by_id)
+
+    def test_fifo_close_belongs_to_the_opening_book(self):
+        import scoreboard as sb
+        fills = [self._f(1, "NNN", "buy", 10, 40.0, "2026-06-01", "apex-vm-feexecutor-aaaaaaaaaaaa"),
+                 self._f(2, "NNN", "buy", 10, 42.0, "2026-06-01", "apex-vm-manageragent-bbbbbbbbbbbb"),
+                 # sells 15: closes all of the FE lot (+20) and 5 of the legacy lot (-5)
+                 self._f(3, "NNN", "sell", 15, 42.0, "2026-07-01",
+                         "apex-vm-canaryagent-cccccccccccc")]
+        lots, open_qty = sb.build_lots(fills, lambda f: sb.book_of(f["id"], f["client_order_id"], f["symbol"]))
+        self.assertEqual(lots["1"]["book"], sb.FE)
+        self.assertTrue(lots["1"]["closed"])
+        self.assertAlmostEqual(lots["1"]["realized"], 20.0)
+        self.assertFalse(lots["2"]["closed"])
+        self.assertAlmostEqual(lots["2"]["realized"], 0.0)
+        self.assertAlmostEqual(open_qty["NNN"], 5.0)
+        self.assertNotIn("3", lots, "a closing fill must not open a lot")
+
+    def test_short_lot_pnl_sign(self):
+        import scoreboard as sb
+        fills = [self._f(1, "XYZ", "sell", 10, 50.0, "2026-06-01"),
+                 self._f(2, "XYZ", "buy", 10, 45.0, "2026-07-01")]
+        lots, _ = sb.build_lots(fills, lambda f: sb.LEGACY)
+        self.assertAlmostEqual(lots["1"]["realized"], 50.0)
+
+    def _board(self, equity, broker_qty=None, prices=None):
+        import scoreboard as sb
+        fills = [self._f(1, "NNN", "buy", 10, 40.0, "2026-06-01", "apex-vm-feexecutor-aaaaaaaaaaaa"),
+                 self._f(2, "NNN", "sell", 10, 44.0, "2026-07-01", "apex-vm-feexecutor-dddddddddddd"),
+                 self._f(3, "CLOV", "buy", 100, 3.0, "2026-06-01", "apex-vm-manageragent-bbbbbbbbbbbb")]
+        prices = {"CLOV": 2.0} if prices is None else prices
+        broker_qty = {"CLOV": 100.0} if broker_qty is None else broker_qty
+        return sb.compute(today="2026-12-22",
+                          broker=(fills, prices, broker_qty, equity, self.SPY),
+                          attribution=({}, {}, frozenset()))
+
+    def test_reconciled_when_lots_equal_equity(self):
+        b = self._board(100000.0 + 40.0 - 100.0)     # FE +40, legacy -100
+        self.assertEqual(b["status"], "RECONCILED", b["problems"])
+        self.assertEqual(b["books"]["First Eagle"]["total_usd"], 40.0)
+        self.assertEqual(b["books"]["Legacy"]["total_usd"], -100.0)
+        self.assertEqual(b["books"]["First Eagle"]["win_pct"], 100.0)
+        # SPY on the same money: $400 from 06-01 (110) to 07-01 (105)
+        self.assertAlmostEqual(b["books"]["First Eagle"]["spy_same_money_usd"], 400 * (105 / 110 - 1), 2)
+        # legacy still open: $300 from 06-01 (110) to today (120)
+        self.assertAlmostEqual(b["books"]["Legacy"]["spy_same_money_usd"], 300 * (120 / 110 - 1), 2)
+        self.assertAlmostEqual(b["account"]["spy_since_inception_pct"], 20.0)
+
+    def test_gap_over_tolerance_does_not_reconcile(self):
+        b = self._board(100000.0 + 40.0 - 100.0 + 500.0)
+        self.assertEqual(b["status"], "DOES_NOT_RECONCILE")
+        import scoreboard as sb
+        self.assertIn("DO NOT TRUST", sb.render(b))
+
+    def test_quantity_mismatch_and_unmarked_do_not_reconcile(self):
+        b = self._board(99940.0, broker_qty={"CLOV": 50.0})
+        self.assertEqual(b["status"], "DOES_NOT_RECONCILE")
+        self.assertIn("CLOV", b["qty_mismatch"])
+        b = self._board(99940.0, prices={})
+        self.assertEqual(b["status"], "DOES_NOT_RECONCILE")
+
+    def test_record_upserts_one_row_per_book_per_day_and_month_to_date(self):
+        import scoreboard as sb
+        with tempfile.TemporaryDirectory() as d:
+            j, h = Path(d) / "s.json", Path(d) / "h.csv"
+            b = self._board(99940.0)
+            b["date"] = "2026-11-30"
+            sb.record(dict(b), j, h)
+            b2 = self._board(99940.0)
+            sb.record(b2, j, h)
+            sb.record(self._board(99940.0), j, h)   # same day again: upsert, not append
+            rows = sb.read_history(h)
+            self.assertEqual(len(rows), 4)
+            self.assertEqual(sorted({r["book"] for r in rows}), ["First Eagle", "Legacy"])
+            saved = json.loads(j.read_text())
+            self.assertEqual(saved["month_to_date_usd"], {"First Eagle": 0.0, "Legacy": 0.0})
+
+    def test_scoreboard_is_published_with_the_reports(self):
+        import kalshi_report_publish as krp
+        class R:
+            def __init__(self, out): self.returncode, self.stdout = 0, out
+        def run(argv, **kw):
+            cmd = argv[-1]
+            return R("date,book\n" if "--history-csv" in cmd else "APEX SCOREBOARD x\n")
+        got = krp.fetch_scoreboard(run=run, local=True)
+        self.assertEqual(set(got), {krp.SCOREBOARD_TXT, krp.SCOREBOARD_CSV})
+        self.assertIn("extra.update(fetch_scoreboard(", Path("kalshi_report_publish.py").read_text())
+        # not recorded yet -> nothing published, the old copy stays up
+        self.assertEqual(krp.fetch_scoreboard(run=lambda a, **k: R("no scoreboard yet at x"),
+                                              local=True), {})
+
+
+
+class TestFirstEagleOnlyCrontabCut(unittest.TestCase):
+    """scripts/fe_only_crontab.py (2026-12-23). Jack: only First Eagle runs, the
+    rest is switched off, carefully. The cut must (1) review every script in the
+    live crontab, stopping on one it has never seen, (2) never comment out a job
+    that stops losses or keeps records, and (3) be undone exactly."""
+
+    def setUp(self):
+        sys.path.insert(0, str(Path(__file__).parent / "scripts"))
+        import fe_only_crontab
+        self.t = fe_only_crontab
+        self.snap = Path("data/vm_crontab_snapshot.txt").read_text()
+
+    def test_every_live_script_is_reviewed_and_lists_do_not_overlap(self):
+        self.assertEqual(self.t.KEEP & self.t.OFF, set())
+        _new, changes, unknown = self.t.plan(self.snap, "cut")
+        self.assertEqual(unknown, [])
+        self.assertGreater(len(changes), 50)
+
+    def test_the_cut_keeps_exits_risk_records_and_first_eagle(self):
+        new, _c, _u = self.t.plan(self.snap, "cut")
+        st = self.t.status(new)
+        for must in ("main.py", "canary_agent.py", "risk_manager_agent.py",
+                     "reconciliation_check.py", "email_buffer.py", "backup_data.py",
+                     "fe_pipeline.py", "fe_research_scheduler.py"):
+            self.assertIn(must, st["on"], must)
+        self.assertEqual(st["cut_but_on"], [])
+        self.assertEqual(st["kept_but_off"], [])
+
+    def test_unknown_script_stops_the_cut(self):
+        _n, _c, unknown = self.t.plan(self.snap + "0 1 * * * python3 brand_new_job.py\n", "cut")
+        self.assertIn("brand_new_job.py", unknown)
+
+    def test_undo_restores_the_crontab_exactly(self):
+        new, _c, _u = self.t.plan(self.snap, "cut")
+        undone = "\n".join(l[len(self.t.MARKER):] if l.startswith(self.t.MARKER) else l
+                           for l in new.splitlines()) + "\n"
+        self.assertEqual(undone, self.snap if self.snap.endswith("\n") else self.snap + "\n")
+
+    def test_scoreboard_line_is_added_once(self):
+        n1, c1, _ = self.t.plan(self.snap, "scoreboard")
+        self.assertEqual([k for k, _ in c1], ["add"])
+        _n2, c2, _ = self.t.plan(n1, "scoreboard")
+        self.assertEqual(c2, [])
+        self.assertIn("scoreboard.py", self.t.KEEP)
+
+    def test_a_feature_is_frozen_only_once_its_cron_line_is_cut(self):
+        import liveness
+        self.assertEqual(liveness.FROZEN_MARKER, self.t.MARKER)
+        reg = json.loads(Path("config/liveness.json").read_text())
+        gated = {k: v["frozen_when_off"] for k, v in reg["features"].items()
+                 if v.get("frozen_when_off")}
+        self.assertEqual(set(gated), {"kalshi_copy_trader", "kalshi_weather_edge", "chairman_sla"})
+        for script in gated.values():
+            self.assertIn(script, self.t.OFF, script)
+        now = datetime(2026, 12, 23, 15, tzinfo=timezone.utc)
+        with patch.object(liveness, "_read_hb", return_value=None):
+            before = liveness.check(registry=reg, now=now, host="vm", cut=set())
+            new, _c, _u = self.t.plan(self.snap, "cut")
+            cut = {m for ln in new.splitlines() if ln.startswith(self.t.MARKER)
+                   for m in self.t.scripts_on(ln)}
+            after = liveness.check(registry=reg, now=now, host="vm", cut=cut)
+        # before the cut every job keeps its alarm (the Kalshi copier was live)
+        self.assertNotIn("FROZEN", {r["status"] for r in before["results"].values()})
+        self.assertIn("kalshi_copy_trader", {n for n, _ in before["alarms"]})
+        # after it, only the gated features go quiet; kept ones still page
+        alarmed = {n for n, _ in after["alarms"]}
+        self.assertEqual(alarmed & set(gated), set())
+        self.assertTrue(all(after["results"][f]["status"] == "FROZEN" for f in gated))
+        for keep in ("canary", "cro_buy_block", "short_covers", "backup", "job_failure_monitor"):
+            self.assertIn(keep, alarmed, keep)
+
 
 
 if __name__ == "__main__":

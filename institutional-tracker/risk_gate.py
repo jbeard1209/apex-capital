@@ -739,13 +739,13 @@ def check(symbol="", side="", qty=0, price=None, snap=None, now=None) -> tuple:
         return (True, "ALLOW_UNVERIFIED", f"gate error: {e}")
 
 
-# ── single-name cap, SHADOW (2026-12-19, audit M01 / mass-fix queue #10) ────
+# ── single-name cap (2026-12-19 shadow, ENFORCED by type from 2026-12-23) ──
 # config.MAX_POSITION_SIZE_PCT (7%) was enforced only inside
-# AlpacaTrader._size_position, i.e. on one of the paths to the broker. It is
-# measured here for every order, but NOT enforced: the order_ledger choke point
-# logs SHADOW_BLOCK_POSITION_PCT and lets the order through. Enforcing it is a
-# Chairman decision, to be taken once the log shows what it would have stopped
-# (a hedge or an ETF-pod buy may legitimately need more than 7%).
+# AlpacaTrader._size_position, i.e. on one of the paths to the broker. It was
+# measured here in shadow from 2026-12-19; on 2026-12-23 Jack chose to enforce
+# it with a cap per type (stocks 7%, ETFs 10%, SH 8%) after a replay of every
+# paper buy since March. order_ledger._position_cap_gate raises
+# BLOCK_POSITION_PCT; config.POSITION_CAP_ENFORCE=False returns it to shadow.
 
 def position_cap_pct() -> float:
     """The single-name cap, the stricter of config and the reconciler mirror."""
@@ -757,12 +757,29 @@ def position_cap_pct() -> float:
         return 0.07
 
 
-def position_pct_shadow(symbol, side, qty, price, snap) -> Optional[dict]:
-    """{"post_pct", "cap", "reason"} if this BUY would leave the name above the
-    cap, else None. Pure; never raises. Sells are never judged (an exit must
-    not be held up, and a short open is capped elsewhere), and an order the
-    gate cannot price or an account it cannot read returns None rather than a
-    guess."""
+def position_cap_for(symbol) -> float:
+    """The single-name cap for this symbol's type (Jack, 2026-12-23):
+    SH 8%, listed ETFs 10%, everything else the stock cap (7%). An unknown
+    symbol gets the stock cap: the stricter reading is the safe one."""
+    try:
+        import config
+        sym = str(symbol).upper().strip()
+        if sym in getattr(config, "HEDGE_SYMBOLS", ()):
+            return float(config.HEDGE_POSITION_CAP_PCT)
+        if sym in getattr(config, "ETF_SYMBOLS", ()):
+            return float(config.ETF_POSITION_CAP_PCT)
+    except Exception:                            # pragma: no cover — import guard
+        pass
+    return position_cap_pct()
+
+
+def position_pct_check(symbol, side, qty, price, snap) -> Optional[dict]:
+    """{"post_pct", "cap", "reason"} if this BUY would leave the name above its
+    type's cap, else None. Pure; never raises. Sells are never judged (an exit
+    must not be held up, and a short open is capped elsewhere), and an order
+    the gate cannot price or an account it cannot read returns None rather
+    than a guess. Pending open buys count (the Nov 23 burst was 29 queued
+    orders, each judged against a position that had not filled yet)."""
     try:
         if not _is_buy(side) or not snap:
             return None
@@ -779,15 +796,18 @@ def position_pct_shadow(symbol, side, qty, price, snap) -> Optional[dict]:
             return None          # a buy against a short is a cover, not a build
         pend = ((snap.get("open_buys") or {}).get(sym) or {}).get("cost") or 0.0
         post = (q * px + pend + cost) / pv
-        cap = position_cap_pct()
+        cap = position_cap_for(sym)
         if post <= cap + 1e-9:
             return None
         return {"post_pct": post, "cap": cap,
                 "reason": f"{sym} would be {post * 100:.1f}% of the portfolio after "
-                          f"this buy, above the {cap * 100:.0f}% single-name cap "
-                          f"(shadow: logged, not blocked)"}
+                          f"this buy, above its {cap * 100:.0f}% single-name cap"}
     except Exception:
         return None
+
+
+# Kept for callers and tests written while the cap was shadow-only.
+position_pct_shadow = position_pct_check
 
 
 def _hedge_verdict(symbol, side, qty, price, snap) -> dict:
