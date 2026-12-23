@@ -318,6 +318,16 @@ def install():
                 # verdict names the rule that fired (BLOCK_CASH_FLOOR, …), so
                 # one prefix classifies the whole family.
                 raise RiskLimitBlocked(f"{verdict}: {reason}")
+            if allowed and verdict not in ("ALLOW_EXIT", "ALLOW_UNVERIFIED"):
+                # Single-name cap, SHADOW only (risk_gate.position_pct_shadow):
+                # measured on every path to the broker, logged, never raised.
+                _pct = risk_gate.position_pct_shadow(
+                    getattr(req, "symbol", ""), getattr(req, "side", ""),
+                    getattr(req, "qty", 0), getattr(req, "limit_price", None), _snap)
+                if _pct:
+                    risk_gate.log(getattr(req, "symbol", ""), getattr(req, "side", ""),
+                                  getattr(req, "qty", 0), "SHADOW_BLOCK_POSITION_PCT",
+                                  _pct["reason"], True)
             if verdict not in ("ALLOW_EXIT", "ALLOW_UNVERIFIED"):
                 # An entry: it takes a slot. Only a BUY also takes cash — a
                 # short open raises it, so reserving its notional would tighten

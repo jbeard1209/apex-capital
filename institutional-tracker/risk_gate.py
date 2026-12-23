@@ -582,6 +582,56 @@ def check(symbol="", side="", qty=0, price=None, snap=None, now=None) -> tuple:
         return (True, "ALLOW_UNVERIFIED", f"gate error: {e}")
 
 
+# ── single-name cap, SHADOW (2026-12-19, audit M01 / mass-fix queue #10) ────
+# config.MAX_POSITION_SIZE_PCT (7%) was enforced only inside
+# AlpacaTrader._size_position, i.e. on one of the paths to the broker. It is
+# measured here for every order, but NOT enforced: the order_ledger choke point
+# logs SHADOW_BLOCK_POSITION_PCT and lets the order through. Enforcing it is a
+# Chairman decision, to be taken once the log shows what it would have stopped
+# (a hedge or an ETF-pod buy may legitimately need more than 7%).
+
+def position_cap_pct() -> float:
+    """The single-name cap, the stricter of config and the reconciler mirror."""
+    try:
+        from reconciliation_check import _mirror_check
+        bounds, _ = _mirror_check()
+        return float(bounds["MAX_POSITION_SIZE_PCT"])
+    except Exception:                            # pragma: no cover — import guard
+        return 0.07
+
+
+def position_pct_shadow(symbol, side, qty, price, snap) -> Optional[dict]:
+    """{"post_pct", "cap", "reason"} if this BUY would leave the name above the
+    cap, else None. Pure; never raises. Sells are never judged (an exit must
+    not be held up, and a short open is capped elsewhere), and an order the
+    gate cannot price or an account it cannot read returns None rather than a
+    guess."""
+    try:
+        if not _is_buy(side) or not snap:
+            return None
+        pv = _finite(snap.get("portfolio_value"))
+        if pv is None or pv <= 0:
+            return None
+        sym = str(symbol).upper()
+        cost = _order_cost(sym, qty, price, snap)
+        if cost is None:
+            return None
+        held = (snap.get("positions") or {}).get(sym) or {}
+        q, px = _finite(held.get("qty")) or 0.0, _finite(held.get("price")) or 0.0
+        if q < 0:
+            return None          # a buy against a short is a cover, not a build
+        post = (q * px + cost) / pv
+        cap = position_cap_pct()
+        if post <= cap + 1e-9:
+            return None
+        return {"post_pct": post, "cap": cap,
+                "reason": f"{sym} would be {post * 100:.1f}% of the portfolio after "
+                          f"this buy, above the {cap * 100:.0f}% single-name cap "
+                          f"(shadow: logged, not blocked)"}
+    except Exception:
+        return None
+
+
 def _hedge_verdict(symbol, side, qty, price, snap) -> dict:
     """Is this order a genuine, bounded reduction in net beta?
 
