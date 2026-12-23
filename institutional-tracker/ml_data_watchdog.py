@@ -76,6 +76,18 @@ VIX_MAX = 90.0
 
 DATE_GAP_WARNING_DAYS = 45   # largest consecutive gap in snapshot_dates
 
+# Quarterly broad-universe check (2026-12-23). 13F deadlines fall ~45 days after
+# quarter end; the broad snapshot is dated on the filing dates around them.
+QUARTER_DEADLINES   = ((2, 14), (5, 15), (8, 14), (11, 14))
+BROAD_MIN_TICKERS   = 1000   # the broad snapshot is ~4,000; the daily one is 34
+QUARTER_WINDOW_DAYS = (-10, 45)
+QUARTER_GRACE_DAYS  = 21     # builder lag before a quarter is judged missing
+QUARTER_LOOKBACK_DAYS = 400
+
+# label_count_trend: outcome_20d needs 20 trading days (~28 calendar) to exist.
+LABEL_MATURE_MIN_DAYS = 35
+LABEL_MATURE_MAX_DAYS = 60
+
 RD_ML_HISTORY_WARNING_HOURS = 48
 
 # ---------------------------------------------------------------------------
@@ -401,6 +413,62 @@ def check_date_continuity(conn: sqlite3.Connection) -> CheckResult:
         return CheckResult(check_name=name, status="CRITICAL", detail=f"Check failed with exception: {exc}")
 
 
+def check_quarterly_universe(conn: sqlite3.Connection, today=None) -> CheckResult:
+    """
+    Check 5b — every recent 13F quarter got a BROAD snapshot.
+
+    2026-12-23 postmortem: the Aug-2026 and Nov-2026 broad snapshots (~4,000
+    tickers) were never written — historical_label_builder_fast.py is
+    scheduled nowhere — and nothing alarmed. date_continuity looks 180 days
+    back at distinct dates only, and the 34-ticker daily rows made every gap
+    look like 3 days. This counts tickers per quarter instead.
+    """
+    from datetime import date as _date, timedelta as _td
+    name = "quarterly_universe"
+    today = today or _date.today()
+    try:
+        deadlines = []
+        for yr in (today.year - 1, today.year):
+            for m, d in QUARTER_DEADLINES:
+                dl = _date(yr, m, d)
+                if (today - dl).days >= QUARTER_GRACE_DAYS and \
+                        (today - dl).days <= QUARTER_LOOKBACK_DAYS:
+                    deadlines.append(dl)
+        if not deadlines:
+            return CheckResult(check_name=name, status="WARNING",
+                               detail="0 quarters examined — nothing to judge.")
+        missing, seen = [], []
+        lo_off, hi_off = QUARTER_WINDOW_DAYS
+        for dl in deadlines:
+            row = conn.execute(
+                "SELECT MAX(n) FROM (SELECT COUNT(DISTINCT ticker) AS n "
+                "FROM pipeline_snapshots WHERE snapshot_date BETWEEN ? AND ? "
+                "GROUP BY snapshot_date)",
+                ((dl + _td(days=lo_off)).isoformat(),
+                 (dl + _td(days=hi_off)).isoformat())).fetchone()
+            n = int(row[0] or 0)
+            (seen if n >= BROAD_MIN_TICKERS else missing).append(
+                f"{dl.strftime('%Y-%m')} ({n} tickers)")
+        log.info("[%s] %d quarter(s) examined, %d missing", name,
+                 len(deadlines), len(missing))
+        if missing:
+            return CheckResult(
+                check_name=name, status="CRITICAL",
+                detail=(f"{len(missing)} of {len(deadlines)} quarter(s) have no broad "
+                        f"snapshot (>= {BROAD_MIN_TICKERS} tickers): "
+                        f"{', '.join(missing)}. historical_label_builder_fast.py "
+                        "writes these and is not scheduled; the model trains on "
+                        "ever-older data."))
+        return CheckResult(
+            check_name=name, status="OK",
+            detail=(f"{len(deadlines)} quarter(s) examined, all with a broad "
+                    f"snapshot: {', '.join(seen)}."))
+    except Exception as exc:
+        log.exception("[%s] unexpected error: %s", name, exc)
+        return CheckResult(check_name=name, status="CRITICAL",
+                           detail=f"Check failed with exception: {exc}")
+
+
 def check_rd_ml_history_freshness() -> CheckResult:
     """
     Check 6 — rd_ml_history.json mtime (R&D ML snapshot freshness).
@@ -440,45 +508,36 @@ def check_rd_ml_history_freshness() -> CheckResult:
 
 def check_label_count_trend(conn: sqlite3.Connection) -> CheckResult:
     """
-    Check 7 — Compare labeled count last 7 days vs. prior 7 days (8–14 days ago).
-    If last 7 days added 0 new labels → WARNING.
+    Check 7 — rows old enough to carry outcome_20d actually carry one.
+
+    2026-12-23: this asked for 20-day labels on rows under 7 days old, which
+    cannot exist yet, so it was a WARNING on every run and nobody read it.
+    It now looks at rows LABEL_MATURE_MIN..MAX days old: if there are some and
+    none is labelled, the labeller has stopped, and that is CRITICAL.
     """
     name = "label_count_trend"
     try:
-        df_recent = pd.read_sql_query(
-            "SELECT COUNT(*) AS cnt FROM pipeline_snapshots "
-            "WHERE outcome_20d IS NOT NULL "
-            "  AND snapshot_date >= date('now', '-7 days')",
-            conn,
-        )
-        df_prior = pd.read_sql_query(
-            "SELECT COUNT(*) AS cnt FROM pipeline_snapshots "
-            "WHERE outcome_20d IS NOT NULL "
-            "  AND snapshot_date >= date('now', '-14 days') "
-            "  AND snapshot_date <  date('now', '-7 days')",
-            conn,
-        )
-        recent_count = int(df_recent["cnt"].iloc[0])
-        prior_count  = int(df_prior["cnt"].iloc[0])
-        log.info("[%s] last_7d=%d  prior_7d=%d", name, recent_count, prior_count)
-
-        if recent_count == 0:
+        row = conn.execute(
+            "SELECT COUNT(*), SUM(CASE WHEN outcome_20d IS NOT NULL THEN 1 ELSE 0 END) "
+            "FROM pipeline_snapshots "
+            "WHERE snapshot_date <= date('now', ?) AND snapshot_date >= date('now', ?)",
+            (f"-{LABEL_MATURE_MIN_DAYS} days", f"-{LABEL_MATURE_MAX_DAYS} days"),
+        ).fetchone()
+        mature, labelled = int(row[0] or 0), int(row[1] or 0)
+        log.info("[%s] mature rows=%d labelled=%d", name, mature, labelled)
+        window = f"{LABEL_MATURE_MIN_DAYS}-{LABEL_MATURE_MAX_DAYS} days old"
+        if mature == 0:
+            return CheckResult(check_name=name, status="WARNING",
+                               detail=f"0 rows {window} — no snapshots to judge.")
+        if labelled == 0:
             return CheckResult(
-                check_name=name,
-                status="WARNING",
-                detail=(
-                    f"0 new labeled rows in the last 7 days "
-                    f"(prior 7d: {prior_count:,}). "
-                    "Label builder pipeline may have stopped."
-                ),
-            )
+                check_name=name, status="CRITICAL",
+                detail=(f"0 of {mature:,} rows {window} have outcome_20d. "
+                        "They are old enough to be labelled; the label builder "
+                        "is not running."))
         return CheckResult(
-            check_name=name,
-            status="OK",
-            detail=(
-                f"Label count trend OK: last 7d={recent_count:,}, prior 7d={prior_count:,}."
-            ),
-        )
+            check_name=name, status="OK",
+            detail=f"{labelled:,} of {mature:,} rows {window} are labelled.")
     except Exception as exc:
         log.exception("[%s] unexpected error: %s", name, exc)
         return CheckResult(check_name=name, status="CRITICAL", detail=f"Check failed with exception: {exc}")
@@ -536,6 +595,7 @@ def _run() -> int:
         checks.append(check_macro_cache_freshness())
         checks.append(check_vix_sanity())
         checks.append(check_date_continuity(conn))
+        checks.append(check_quarterly_universe(conn))
         checks.append(check_rd_ml_history_freshness())
         checks.append(check_label_count_trend(conn))
     finally:

@@ -6323,6 +6323,181 @@ class TestAnUnfilledOrderIsNotAnAbsentPosition(unittest.TestCase):
                       "the SH hedge still checks only filled positions")
 
 
+class TestAStalePriceCacheIsNotACachedPrice(unittest.TestCase):
+    """2026-12-23: after the real price backfill, PEP and CB still had no
+    December features. data/price_cache.pkl held PEP only to 2026-06-09 and CB
+    to 2026-06-11, and both price_feature_backfill.py and
+    historical_label_builder_fast.py downloaded only tickers ABSENT from the
+    cache, so a present-but-old series was trusted and every later row was
+    skipped without a log line. 405 of 4,050 cached tickers ended before
+    December. "In the cache" has to mean "in the cache through the date we
+    need", not "in the cache at all"."""
+
+    def _series(self, last):
+        import pandas as pd
+        idx = pd.bdate_range(end=last, periods=300)
+        return pd.Series(range(300), index=idx, dtype=float)
+
+    def test_an_old_series_needs_a_refresh(self):
+        from predictive_model.price_features import needs_refresh
+        import pandas as pd
+        need = pd.Timestamp("2026-12-22")
+        self.assertTrue(needs_refresh(self._series("2026-06-09"), need),
+                        "a series ending in June cannot price a December row")
+        self.assertFalse(needs_refresh(self._series("2026-12-21"), need),
+                         "one day behind is within slop (yesterday's close)")
+        self.assertTrue(needs_refresh(None, need))
+        self.assertTrue(needs_refresh(self._series("2026-12-21").iloc[:0], need))
+
+    def test_a_tz_aware_series_compares_cleanly(self):
+        """yfinance returns America/New_York-stamped indexes."""
+        from predictive_model.price_features import needs_refresh
+        import pandas as pd
+        s = self._series("2026-12-21")
+        s.index = s.index.tz_localize("America/New_York")
+        self.assertFalse(needs_refresh(s, pd.Timestamp("2026-12-22")))
+
+    def test_the_backfill_redownloads_a_stale_ticker(self):
+        import price_feature_backfill as B
+        cache = {"PEP": self._series("2026-06-09"),
+                 "AAPL": self._series("2026-12-21")}
+        rows = {"PEP": [(1, "2026-12-22")], "AAPL": [(2, "2026-12-22")],
+                "NEW": [(3, "2026-12-22")]}
+        self.assertEqual(sorted(B.tickers_to_download(["PEP", "AAPL", "NEW"],
+                                                      cache, rows)),
+                         ["NEW", "PEP"])
+
+    def test_the_label_builder_uses_the_same_rule(self):
+        """Same cache file, same trap (historical_label_builder_fast.py:266).
+        AST, not grep: the call must exist in the function that decides what
+        to download."""
+        import ast
+        src = (Path(__file__).parent / "predictive_model" /
+               "historical_label_builder_fast.py").read_text()
+        calls = {getattr(n.func, "id", getattr(n.func, "attr", None))
+                 for n in ast.walk(ast.parse(src)) if isinstance(n, ast.Call)}
+        self.assertIn("needs_refresh", calls,
+                      "the label builder still trusts any cached series")
+
+
+class TestAMissingQuarterOfSnapshotsAlarms(unittest.TestCase):
+    """2026-12-23: the broad ~4,000-ticker snapshots for the Aug-2026 and
+    Nov-2026 13F quarters were never written (historical_label_builder_fast is
+    scheduled nowhere; last hand run May 13-17), and nothing alarmed.
+    date_continuity looked only 180 days back and the new 34-ticker daily rows
+    made every gap look like 3 days; it never counted tickers per date.
+    label_count_trend asked for 20-day labels on rows under 7 days old, which
+    cannot exist, so it was a WARNING every day that everyone learned to skip."""
+
+    def _db(self, rows):
+        conn = sqlite3.connect(":memory:")
+        conn.execute("CREATE TABLE pipeline_snapshots (snapshot_date TEXT, "
+                     "ticker TEXT, outcome_20d REAL)")
+        conn.executemany("INSERT INTO pipeline_snapshots VALUES (?,?,?)", rows)
+        return conn
+
+    def _broad(self, d, n=1500, label=None):
+        return [(d, f"T{i}", label) for i in range(n)]
+
+    def test_a_missing_broad_quarter_is_critical(self):
+        import ml_data_watchdog as W
+        from datetime import date as _d
+        rows = (self._broad("2026-02-14") + self._broad("2026-05-15")
+                + [(f"2026-12-{x:02d}", f"S{i}", None)
+                   for x in range(1, 23) for i in range(34)])
+        r = W.check_quarterly_universe(self._db(rows), today=_d(2026, 12, 23))
+        self.assertEqual(r["status"], "CRITICAL", r["detail"])
+        self.assertIn("2026-08", r["detail"])
+        self.assertIn("2026-11", r["detail"])
+
+    def test_every_quarter_present_is_ok_and_says_how_many(self):
+        import ml_data_watchdog as W
+        from datetime import date as _d
+        rows = sum((self._broad(d) for d in
+                    ("2026-02-14", "2026-05-15", "2026-08-14", "2026-11-16")), [])
+        r = W.check_quarterly_universe(self._db(rows), today=_d(2026, 12, 23))
+        self.assertEqual(r["status"], "OK", r["detail"])
+        self.assertRegex(r["detail"], r"\b[1-9]\d* quarter", "a pass must carry n_examined")
+
+    def test_a_thin_daily_universe_does_not_count_as_a_quarter(self):
+        import ml_data_watchdog as W
+        from datetime import date as _d
+        rows = (self._broad("2026-08-14", n=34) + self._broad("2026-02-14")
+                + self._broad("2026-05-15") + self._broad("2026-11-16"))
+        r = W.check_quarterly_universe(self._db(rows), today=_d(2026, 12, 23))
+        self.assertEqual(r["status"], "CRITICAL")
+        self.assertIn("2026-08", r["detail"])
+
+    def test_label_trend_judges_rows_old_enough_to_have_a_label(self):
+        import ml_data_watchdog as W
+        from datetime import date as _d, timedelta as _td
+        today = _d.today()
+        fresh  = (today - _td(days=3)).isoformat()
+        mature = (today - _td(days=40)).isoformat()
+        # Fresh rows unlabelled is normal: must not warn on that alone.
+        ok = W.check_label_count_trend(self._db(
+            [(fresh, "A", None), (mature, "A", 0.01)]))
+        self.assertEqual(ok["status"], "OK", ok["detail"])
+        # Matured rows with no label at all: the labeller has stopped.
+        bad = W.check_label_count_trend(self._db(
+            [(fresh, "A", None), (mature, "A", None), (mature, "B", None)]))
+        self.assertEqual(bad["status"], "CRITICAL", bad["detail"])
+
+
+class TestMissingPriceHistoryIsNotABuyReason(unittest.TestCase):
+    """2026-12-23 (found by the Skeena-process test): the Dec 22 research
+    report gave picks such as AMGN "RSI 50 — momentum sweet spot" with empty
+    50/200-day figures; 58 of 586 December picks. When the price download
+    failed, _momentum returned a placeholder RSI of 50.0 and trend "unknown",
+    _conviction scored that 50 as a sweet-spot point, the thesis printed it as
+    a reason, and the tie-break sort put a missing RSI FIRST (it ranked 99
+    under reverse=True). PR 107 did not touch this path."""
+
+    def _agent(self):
+        import research_team as R
+        a = R.SectorResearchAgent({"agent_id": "t", "sector_name": "Health",
+                                   "description": "", "watchlist": ["AMGN"]})
+        a._fundamentals = lambda t: {"short_name": t, "current_price": 300.0}
+        a._fetch = lambda t: None            # the price download failed
+        return a
+
+    def test_no_history_earns_no_momentum_point_and_no_sweet_spot(self):
+        a = self._agent()
+        mom = a._momentum(None)
+        self.assertIsNone(mom["rsi_14"], "a missing RSI is not a neutral 50")
+        self.assertEqual(a._conviction(mom, {}), 1, "nothing measured, minimum score")
+        pick = a._analyse_ticker("AMGN")
+        if pick:
+            text = " ".join(pick.get("reasons", [])) + pick.get("thesis", "")
+            self.assertNotIn("sweet spot", text)
+            self.assertIn("no price history", text.lower())
+
+    def test_a_missing_rsi_sorts_last_not_first(self):
+        import research_team as R
+        a = self._agent()
+        known = {"ticker": "X", "conviction": 1,
+                 "momentum": {"rsi_14": 80.0}}
+        unknown = {"ticker": "Y", "conviction": 1, "momentum": {"rsi_14": None}}
+        ranked = sorted([unknown, known], key=R._pick_sort_key, reverse=True)
+        self.assertEqual(ranked[0]["ticker"], "X")
+
+    def test_reports_print_a_missing_rsi(self):
+        import research_team as R
+        self.assertEqual(R.fmt_rsi(None).strip(), "n/a")
+        self.assertEqual(R.fmt_rsi(55.04).strip(), "55.0")
+
+
+class TestMarshMcLennanIsMRSH(unittest.TestCase):
+    """Marsh & McLennan now trades as MRSH; Yahoo returns nothing for MMC
+    ("possibly delisted"), so every daily MMC row lost its price features."""
+
+    def test_no_universe_names_the_dead_ticker(self):
+        import config, signal_engine
+        self.assertNotIn("MMC", config.STOCK_UNIVERSE)
+        self.assertIn("MRSH", config.STOCK_UNIVERSE)
+        self.assertEqual(signal_engine.CUSIP_TO_TICKER.get("571748102"), "MRSH")
+
+
 class TestLiveSnapshotsCarryPriceFeatures(unittest.TestCase):
     """The four price features were 100% NULL in every live snapshot row.
 

@@ -118,6 +118,18 @@ def _drop_untradeable(picks: list) -> list:
     return kept
 
 
+def _pick_sort_key(x: dict):
+    """Conviction first, then RSI closeness to 55. A missing RSI sorts LAST:
+    the old key gave it 99, which under reverse=True ranked it first."""
+    rsi = (x.get("momentum") or {}).get("rsi_14")
+    return (x.get("conviction", 0), -abs(rsi - 55) if rsi is not None else -999)
+
+
+def fmt_rsi(rsi) -> str:
+    """Width-5 RSI for report tables; 'n/a' when it was never measured."""
+    return f"{rsi:>5.1f}" if isinstance(rsi, (int, float)) else f"{'n/a':>5}"
+
+
 class SectorResearchAgent:
     """
     A single research agent assigned to one sector by the R&D Team Leader.
@@ -182,7 +194,11 @@ class SectorResearchAgent:
 
     def _momentum(self, df: pd.DataFrame) -> dict:
         if df is None or len(df) < 20:
-            return {"trend": "unknown", "rsi_14": 50.0,
+            # No history: say so. Until 2026-12-23 this returned rsi_14=50.0,
+            # which _conviction scored as a sweet-spot point and the thesis
+            # printed as "RSI 50 — momentum sweet spot" (58 of 586 December
+            # picks). None is not neutral; it is unmeasured.
+            return {"trend": "unknown", "rsi_14": None, "no_price_history": True,
                     "pct_from_50ma": 0.0, "pct_from_200ma": 0.0,
                     "above_50ma": False, "above_200ma": False}
         close = df["Close"]
@@ -219,9 +235,9 @@ class SectorResearchAgent:
         elif mom["trend"] == "neutral":
             score += 1
 
-        # RSI sweet spot 45–65 (max 1)
-        rsi = mom.get("rsi_14", 50)
-        if 45 <= rsi <= 65:
+        # RSI sweet spot 45–65 (max 1). A missing RSI earns nothing.
+        rsi = mom.get("rsi_14")
+        if rsi is not None and 45 <= rsi <= 65:
             score += 1
 
         # Fundamentals — long-term bonus (max 2)
@@ -255,9 +271,11 @@ class SectorResearchAgent:
         # Investment thesis: combine sector context + momentum + valuation
         thesis_parts = []
         trend_str = mom["trend"]
-        rsi_val   = mom.get("rsi_14", 50)
+        rsi_val   = mom.get("rsi_14")
 
-        if trend_str == "bullish":
+        if mom.get("no_price_history") or rsi_val is None:
+            thesis_parts.append("No price history — momentum unknown")
+        elif trend_str == "bullish":
             thesis_parts.append(
                 f"Bullish trend ({mom['pct_from_50ma']:+.1f}% vs 50MA, "
                 f"{mom['pct_from_200ma']:+.1f}% vs 200MA)"
@@ -267,7 +285,9 @@ class SectorResearchAgent:
         else:
             thesis_parts.append("Under pressure — contrarian or recovery thesis required")
 
-        if 45 <= rsi_val <= 65:
+        if rsi_val is None:
+            pass
+        elif 45 <= rsi_val <= 65:
             thesis_parts.append(f"RSI {rsi_val:.0f} — momentum sweet spot")
         elif rsi_val > 70:
             thesis_parts.append(f"RSI {rsi_val:.0f} — overbought; wait for pullback entry")
@@ -369,13 +389,7 @@ class SectorResearchAgent:
                 scored.append(result)
 
         # Sort: conviction desc, then RSI proximity to sweet spot
-        scored.sort(
-            key=lambda x: (
-                x["conviction"],
-                -(abs(x["momentum"]["rsi_14"] - 55) if x["momentum"]["rsi_14"] else 99),
-            ),
-            reverse=True,
-        )
+        scored.sort(key=_pick_sort_key, reverse=True)
 
         top_picks = scored[:3]
 
@@ -677,7 +691,7 @@ def _print_report(report: dict) -> None:
         conv = "★" * rec["conviction"]
         print(
             f"  {rec['ticker']:<7} {rec.get('specialty','?'):<25} "
-            f"{conv:<6} {mom.get('trend','?'):<10} {mom.get('rsi_14', 0):>5.1f}"
+            f"{conv:<6} {mom.get('trend','?'):<10} {fmt_rsi(mom.get('rsi_14'))}"
         )
         if rec.get("reasons"):
             print(f"    → {rec['reasons'][0][:70]}")
