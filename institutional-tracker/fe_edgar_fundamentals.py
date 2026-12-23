@@ -31,7 +31,7 @@ CACHE_TTL  = timedelta(hours=24)   # fundamentals change slowly
 # are refetched: before v2 (2026-11-19) shares_outstanding could be a stale,
 # other-class count (BRK-B: 943,242 Class A shares from 2011), and every FE
 # consumer would keep reading it for up to CACHE_TTL after a deploy.
-CACHE_SCHEMA = 2
+CACHE_SCHEMA = 3   # v3 (2026-12-23): gross_profit, current_assets, current_liabilities
 # A field whose latest fiscal year lags the filing's latest year by more than
 # this is a concept the issuer stopped using, not a current number.
 MAX_FIELD_LAG_YEARS = 1
@@ -338,6 +338,11 @@ def _fetch_edgar_fundamentals(ticker: str, cik: str) -> Optional[dict]:
         "long_term_debt":     (("LongTermDebt", "LongTermDebtNoncurrent"), False),
         "total_assets":       (("Assets",), False),
         "total_liabilities":  (("Liabilities",), False),
+        # Piotroski's current-ratio and gross-margin signals and Altman's
+        # working capital read these; no producer wrote them before v3.
+        "gross_profit":       (("GrossProfit",), True),
+        "current_assets":     (("AssetsCurrent",), False),
+        "current_liabilities": (("LiabilitiesCurrent",), False),
     }
     out = {"source": "EDGAR", "cik": cik, "by_year": {}}
     for field, (names, flow) in specs.items():
@@ -396,6 +401,50 @@ def _fetch_yfinance_fundamentals(ticker: str) -> Optional[dict]:
     except Exception as e:
         logger.debug(f"  [EDGAR] yfinance fallback failed for {ticker}: {e}")
         return None
+
+
+_ALIGN_CORE = ("revenue", "net_income", "total_assets", "operating_cf")
+ALIGN_MAX_YEARS = 12
+
+
+def aligned(data: Optional[dict]) -> Optional[dict]:
+    """The same fundamentals with a `years` list and every field re-indexed to
+    it (None where that year is missing), which is the shape nine FE consumers
+    were written against: they zip(years, field) and read [-1]/[-2] as the
+    latest two years.
+
+    No producer ever wrote `years` (found 2026-12-23). Every one of those
+    consumers read [] and stopped: Piotroski scored 0 "only 0 year(s)" and
+    Altman returned zone ERROR "No years in data" for EVERY company, which is
+    the RNR case the First Eagle board approved at conviction 5. The legacy
+    lists here are per-field and unaligned (INCY: 16 asset-years, 8 debt-years),
+    so `years` can only be built from `by_year`. Without it (the yfinance path)
+    nothing is invented and `years` stays absent."""
+    if not isinstance(data, dict) or data.get("years"):
+        return data
+    by = data.get("by_year") or {}
+    if not by:
+        return data
+    norm = {f: {int(y): v for y, v in (series or {}).items()} for f, series in by.items()}
+    years = sorted({y for f in _ALIGN_CORE for y in norm.get(f, {})})[-ALIGN_MAX_YEARS:]
+    if not years:
+        return data
+    out = _Aligned(data)
+    for f, series in norm.items():
+        out[f] = [series.get(y) for y in years]
+    out["years"] = years
+    return out
+
+
+class _Aligned(dict):
+    """A field no source reports (D&A, receivables) reads as all-None of the
+    right length, because those consumers index every series by year
+    position: `.get("da", [])` returning [] crashed financial_forensics."""
+
+    def get(self, key, default=None):
+        if key not in self and isinstance(default, list) and not default:
+            return [None] * len(dict.get(self, "years") or [])
+        return dict.get(self, key, default)
 
 
 def get_edgar_fundamentals(ticker: str) -> Optional[dict]:

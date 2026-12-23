@@ -222,5 +222,53 @@ class TestARefusedValuationDoesNotHogTheResearchQueue(unittest.TestCase):
         self.assertIn("XOM", q)
 
 
+class TestTheScoringSuiteSeesYears(unittest.TestCase):
+    """No producer ever wrote `years`, so Piotroski scored 0 and Altman said
+    ERROR for every company (RNR, 2026-12-22, and all others). These pin the
+    producer -> consumer contract that fe_edgar_fundamentals.aligned() closes."""
+
+    EDGAR = {"source": "EDGAR", "cik": "1", "by_year": {
+        "revenue": {"2023": 90.0, "2024": 100.0, "2025": 110.0},
+        "net_income": {"2023": 9.0, "2024": 10.0, "2025": 12.0},
+        "operating_cf": {"2023": 12.0, "2024": 14.0, "2025": 16.0},
+        "total_assets": {"2023": 200.0, "2024": 205.0, "2025": 210.0},
+        "total_liabilities": {"2024": 100.0, "2025": 98.0},
+        "long_term_debt": {"2024": 50.0, "2025": 45.0},
+        "shares_outstanding": {"2024": 10.0, "2025": 9.8},
+        "gross_profit": {"2024": 40.0, "2025": 45.0},
+        "current_assets": {"2024": 60.0, "2025": 66.0},
+        "current_liabilities": {"2024": 40.0, "2025": 40.0},
+        "ebit": {"2024": 15.0, "2025": 17.0}}}
+
+    def test_aligned_builds_years_and_pads_missing(self):
+        from fe_edgar_fundamentals import aligned
+        a = aligned(dict(self.EDGAR))
+        self.assertEqual(a["years"], [2023, 2024, 2025])
+        self.assertEqual(a["total_liabilities"], [None, 100.0, 98.0])
+        self.assertEqual(a.get("da", []), [None, None, None])
+        self.assertIsNone(aligned({"source": "YFINANCE", "revenue": [1.0]}).get("years"))
+
+    def test_piotroski_and_altman_score_edgar_data(self):
+        import fe_piotroski, fe_altman
+        with mock.patch("fe_edgar_fundamentals.get_edgar_fundamentals",
+                        return_value=dict(self.EDGAR)), \
+             mock.patch("fe_edgar_fundamentals.get_current_price", return_value=20.0):
+            p = fe_piotroski.piotroski_score("XYZ")
+            z = fe_altman.altman_zscore("XYZ")
+        self.assertGreaterEqual(p["score"], 6, p)
+        self.assertNotEqual(z["zone"], "ERROR", z)
+
+    def test_every_years_reader_aligns_first(self):
+        root = Path(fe_board.__file__).resolve().parent
+        offenders = []
+        for f in list(root.glob("*.py")) + list((root / "fe_research_agents").glob("*.py")):
+            if f.name.startswith("test_") or f.name == "fe_edgar_fundamentals.py":
+                continue
+            src = f.read_text(errors="replace")
+            if "get_edgar_fundamentals" in src and '.get("years"' in src and "aligned" not in src:
+                offenders.append(f.name)
+        self.assertEqual(offenders, [], "these read `years` from data no producer writes")
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=1)
