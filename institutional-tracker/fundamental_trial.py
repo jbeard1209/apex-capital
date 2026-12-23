@@ -170,14 +170,48 @@ SECTORS: dict[str, dict] = {
 FE_APPROVED_PATH = DATA_DIR / "fe_approved_picks.json"
 
 
+FUNNEL_PATH = DATA_DIR / "fe_funnel_latest.json"
+# Each funnel sector is scored against its own SPDR sector fund, not SPY.
+SECTOR_ETF = {"Energy": "XLE", "Materials": "XLB", "Industrials": "XLI",
+              "Consumer Discretionary": "XLY", "Consumer Staples": "XLP",
+              "Health Care": "XLV", "Technology": "XLK", "Communication": "XLC",
+              "Utilities": "XLU", "Real Estate": "XLRE", "Financials": "XLF"}
+
+
+def funnel_rows() -> dict[str, dict]:
+    """{TICKER: row} for this month's fe_funnel survivors (empty if not built).
+
+    Since 2026-12-23 (Jack picked the multi-source funnel) these, not the four
+    fixed sector lists, are the trial's universe: the four sectors lagged the
+    rest of the market by 2.8%/yr in the 2012-2023 test."""
+    d = _load(FUNNEL_PATH, {})
+    rows = d.get("survivors", []) if isinstance(d, dict) else []
+    return {str(r.get("ticker", "")).upper(): r for r in rows if r.get("ticker")}
+
+
 def sector_of(ticker: str, fe_ok: bool = True) -> Optional[str]:
+    """The model TEMPLATE that values it (a SECTORS key)."""
     t = ticker.upper()
     for k, s in SECTORS.items():
         if t in s["tickers"]:
             return k
+    fr = funnel_rows().get(t)
+    if fe_ok and fr and fr.get("template") in SECTORS:
+        return fr["template"]
     if fe_ok and t in fe_candidates():
         return "fe_other"
     return None
+
+
+def peer_group_of(ticker: str, template: str) -> str:
+    """Who its verdict is relative to: the funnel's sector when known."""
+    fr = funnel_rows().get(ticker.upper())
+    return fr["sector"] if fr and fr.get("sector") else template
+
+
+def benchmark_of(ticker: str, template: str) -> str:
+    fr = funnel_rows().get(ticker.upper())
+    return SECTOR_ETF.get((fr or {}).get("sector"), SECTORS[template]["benchmark"])
 
 
 def fe_candidates() -> list[str]:
@@ -873,8 +907,10 @@ def evaluate(ticker: str, *, facts_fn: Callable = _fetch_facts,
         m.status = "CHECK_DATA"
     upside = (m.value_per_share / price.value - 1
               if m.status == "OK" and m.value_per_share is not None and price.value > 0 else None)
+    fr = funnel_rows().get(ticker.upper()) or {}
     c = {
-        "ticker": ticker, "sector": sector, "benchmark": SECTORS[sector]["benchmark"],
+        "ticker": ticker, "sector": sector, "benchmark": benchmark_of(ticker, sector),
+        "peer_group": peer_group_of(ticker, sector), "lists": fr.get("lists") or {},
         "date": today.isoformat(), "price_date": price.source.split(":")[-1] if price else None,
         "price": price.value if price else None, "value_per_share": m.value_per_share,
         "upside": upside, "verdict": "NONE", "status": m.status,
@@ -889,7 +925,8 @@ def peer_upsides(calls: list[dict], sector: str, today: date, exclude: set[str])
     """Latest valued upside per ticker in the sector, from recent ledger calls."""
     out: dict[str, tuple[str, float]] = {}
     for c in calls:
-        if c.get("sector") != sector or c.get("upside") is None or c["ticker"] in exclude:
+        if c.get("peer_group", c.get("sector")) != sector or c.get("upside") is None \
+                or c["ticker"] in exclude:
             continue
         if (today - date.fromisoformat(c["date"])).days > PEER_WINDOW_DAYS:
             continue
@@ -904,9 +941,11 @@ def finalize(batch: list[tuple[dict, Model, Optional[Fact]]], ledger: list[dict]
     for c, m, price in batch:
         if c["upside"] is None:
             continue
+        grp = c.get("peer_group", c["sector"])
         peers = {x["ticker"]: x["upside"] for x, _, _ in batch
-                 if x["sector"] == c["sector"] and x["upside"] is not None and x["ticker"] != c["ticker"]}
-        older = peer_upsides(ledger, c["sector"], today, exclude=set(peers) | {c["ticker"]})
+                 if x.get("peer_group", x["sector"]) == grp and x["upside"] is not None
+                 and x["ticker"] != c["ticker"]}
+        older = peer_upsides(ledger, grp, today, exclude=set(peers) | {c["ticker"]})
         peers.update(older)
         if len(peers) >= MIN_PEERS_FOR_RELATIVE:
             c["peer_median_upside"] = statistics.median(peers.values())
@@ -944,7 +983,7 @@ def record(batch: list[tuple[dict, Model, Optional[Fact]]]) -> None:
             # team stamps the source so a later executor can tag the order:
             # 81% of VM orders can't be tied to a team (ledger audit 2026-12-23).
             props.append({"ticker": c["ticker"], "date": c["date"], "price": c["price"],
-                          "team": "first_eagle" if c["sector"] == "fe_other" else "fundamental_trial",
+                          "team": "first_eagle",   # every trial name is First Eagle's since 2026-12-23
                           "sector": c["sector"],
                           "value_per_share": c["value_per_share"], "upside": c["upside"],
                           "peer_median_upside": c.get("peer_median_upside"),
@@ -964,7 +1003,8 @@ def run_batch(tickers: list[str], *, save: bool = True, today: Optional[date] = 
             batch.append(evaluate(t, today=today, **kw))
         except Exception as e:      # one bad filing must not stop the batch
             logger.warning("%s: %s", t, e)
-            c = {"ticker": t, "sector": sector_of(t), "benchmark": SECTORS[sector_of(t)]["benchmark"],
+            c = {"ticker": t, "sector": sector_of(t), "benchmark": benchmark_of(t, sector_of(t)),
+                 "peer_group": peer_group_of(t, sector_of(t)),
                  "date": today.isoformat(), "upside": None, "verdict": "NONE", "status": "ERROR",
                  "notes": [repr(e)], "scores": {}}
             batch.append((c, Model(status="ERROR"), None))
@@ -984,6 +1024,16 @@ def due_tickers(calls: list[dict], today: date, sector: Optional[str] = None) ->
     for c in calls:
         last[c["ticker"]] = max(last.get(c["ticker"], ""), c["date"])
     out = []
+    funnel = funnel_rows()
+    if funnel:
+        # The funnel replaces the four fixed sector lists as the universe.
+        for t in sorted(set(funnel) | set(fe_candidates())):
+            if sector and sector_of(t) != sector:
+                continue
+            d = last.get(t)
+            if not d or (today - date.fromisoformat(d)).days >= REWRITE_AFTER_DAYS:
+                out.append(t)
+        return sorted(out, key=lambda t: last.get(t, ""))
     for k, s in SECTORS.items():
         if sector and k != sector:
             continue
@@ -1104,9 +1154,10 @@ def select_monthly(calls: list[dict], today: date, modeled: Optional[dict] = Non
         last = modeled.get(c["ticker"])
         if last and (today - date.fromisoformat(last)).days < MONTHLY_RECOVER_DAYS:
             continue
-        if c.get("screen_verdict") == "AVOID" or per.get(c["sector"], 0) >= MONTHLY_PER_SECTOR:
+        grp = c.get("peer_group", c["sector"])
+        if c.get("screen_verdict") == "AVOID" or per.get(grp, 0) >= MONTHLY_PER_SECTOR:
             continue
-        per[c["sector"]] = per.get(c["sector"], 0) + 1
+        per[grp] = per.get(grp, 0) + 1
         out.append(c)
         if len(out) == n:
             break

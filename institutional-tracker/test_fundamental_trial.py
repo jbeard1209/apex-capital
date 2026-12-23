@@ -227,7 +227,8 @@ class TestPipeline(unittest.TestCase):
                         mock.patch.object(ft, "CALLS_PATH", d / "calls.json"),
                         mock.patch.object(ft, "PROPOSALS_PATH", d / "props.json"),
                         mock.patch.object(ft, "WRITEUP_DIR", d / "w"),
-                        mock.patch.object(ft, "FE_APPROVED_PATH", d / "fe.json")]
+                        mock.patch.object(ft, "FE_APPROVED_PATH", d / "fe.json"),
+                        mock.patch.object(ft, "FUNNEL_PATH", d / "funnel.json")]
         for p in self.patches:
             p.start()
         self.today = date(2026, 12, 23)
@@ -271,7 +272,34 @@ class TestPipeline(unittest.TestCase):
         props = json.loads(ft.PROPOSALS_PATH.read_text())
         self.assertEqual([p["ticker"] for p in props], ["PG"])
         self.assertEqual(props[0]["status"], "awaiting_jack")
-        self.assertEqual(props[0]["team"], "fundamental_trial")
+        self.assertEqual(props[0]["team"], "first_eagle")
+
+    def _funnel(self):
+        ft.FUNNEL_PATH.write_text(json.dumps({"survivors": [
+            {"ticker": t, "sector": sec, "template": tpl, "lists": {"cloud": "35% below"}}
+            for t, sec, tpl in (("AAA", "Industrials", "fe_other"), ("BBB", "Industrials", "fe_other"),
+                                ("RRR", "Real Estate", "reits"), ("KO", "Consumer Staples", "fe_other"))]}))
+
+    def test_funnel_replaces_the_four_sector_lists(self):
+        self._funnel()
+        due = ft.due_tickers([], self.today)
+        self.assertEqual(sorted(due), ["AAA", "BBB", "KO", "RRR"])
+        self.assertNotIn("PG", due, "the old fixed staples list is still the universe")
+        self.assertEqual(ft.sector_of("AAA"), "fe_other")
+        self.assertEqual(ft.sector_of("RRR"), "reits")
+        self.assertEqual(ft.sector_of("KO"), "staples")       # template list still applies
+        self.assertEqual(ft.benchmark_of("AAA", "fe_other"), "XLI")
+        self.assertEqual(ft.peer_group_of("AAA", "fe_other"), "Industrials")
+
+    def test_funnel_names_are_compared_within_their_sector_and_keep_tags(self):
+        self._funnel()
+        days = [(self.today - timedelta(days=i)).isoformat() for i in range(1, 8)]
+        prices = {t: {d: 10.0 for d in days} for t in ("AAA", "BBB")}
+        out = ft.run_batch(["AAA", "BBB"], today=self.today, facts_fn=lambda t: make_facts(),
+                           closes_fn=closes_stub(prices), factset_entries={}, save=False)
+        self.assertEqual({c["peer_group"] for c in out}, {"Industrials"})
+        self.assertEqual({c["benchmark"] for c in out}, {"XLI"})
+        self.assertEqual(out[0]["lists"], {"cloud": "35% below"})
 
     def test_due_tickers_skips_recent_and_includes_fe_candidates(self):
         ft.FE_APPROVED_PATH.write_text(json.dumps({"approved": [{"ticker": "EOG"}, {"ticker": "KO"}]}))
