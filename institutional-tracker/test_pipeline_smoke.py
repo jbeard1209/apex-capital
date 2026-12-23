@@ -22148,6 +22148,72 @@ class TestAFreezeHoldsWhenTheGateCrashes(unittest.TestCase):
         self.assertIn("_frozen_fallback", calls)
 
 
+class TestEveryOrderRecordsTheTeamThatChoseIt(unittest.TestCase):
+    """2026-12-23 team ranking: 476 of 587 trades (81%) could not be tied to a
+    team. Orders stamped the PROGRAM that placed them (manager_agent, main),
+    not the team that chose them, and pod_ledger.attributing() — built for
+    exactly this — had no caller. manager_agent's own buys alone were -$6,949
+    with no owner. Now order_ledger writes `team` on every row from the
+    declared attribution, and the order paths declare it."""
+
+    def setUp(self):
+        import tempfile, order_ledger as OL
+        self.OL = OL
+        self.tmp = Path(tempfile.mkdtemp()) / "order_ledger.json"
+        for t, v in (("LEDGER", self.tmp),):
+            p = patch.object(OL, t, v); p.start(); self.addCleanup(p.stop)
+
+    def test_a_declared_team_is_written_on_the_order_row(self):
+        import pod_ledger
+        with pod_ledger.attributing("pod3_macro"):
+            self.OL.record("o1", "apex-h-main-abc", "XLK", "buy", 5, source="main")
+        row = json.loads(self.tmp.read_text())[-1]
+        self.assertEqual(row["team"], "pod3_macro")
+
+    def test_an_undeclared_order_says_so(self):
+        self.OL.record("o2", "apex-h-x-abc", "NVDA", "buy", 1, source="x")
+        row = json.loads(self.tmp.read_text())[-1]
+        self.assertEqual(row["team"], "unattributed")
+
+    def _decision(self, **kw):
+        d = {"manager_action": "BUY_NEW", "ticker": "NVDA", "conviction": 3,
+             "current_price": 100.0}
+        d.update(kw)
+        return d
+
+    def _run(self, decision):
+        import manager_agent as M, pod_ledger
+        seen = {}
+        class T:
+            def submit_buy(self, *a, **k):
+                seen["team"] = pod_ledger.current_attribution()
+                return None
+            last_buy_skip = "test"
+        with patch.object(M, "_POD_LEDGER_AVAILABLE", False):
+            M.execute_decision(decision, T())
+        return seen.get("team")
+
+    def test_the_manager_declares_the_pod_its_decision_names(self):
+        self.assertEqual(self._run(self._decision(source_agent="rd_team_leader")),
+                         "pod1_rd")
+
+    def test_a_decision_with_no_source_is_not_guessed_into_rd(self):
+        """_resolve_pod_id defaults to pod1_rd for budget purposes; the order
+        record must not repeat that guess as a fact."""
+        self.assertIsNone(self._run(self._decision()))
+
+    def test_every_entry_path_declares_a_team(self):
+        """Contract: each module that opens positions declares attributing()."""
+        import ast
+        for mod in ("manager_agent.py", "main.py", "fi_executor.py",
+                    "board_meeting.py"):
+            src = (Path(__file__).parent / mod).read_text()
+            names = {getattr(n, "attr", None) or getattr(n, "id", None)
+                     for n in ast.walk(ast.parse(src))
+                     if isinstance(n, (ast.Attribute, ast.Name))}
+            self.assertIn("attributing", names, f"{mod} opens positions with no team")
+
+
 class TestPreTradeRiskGate(unittest.TestCase):
     """The cash floor and the position cap, at the point every order shares.
 
