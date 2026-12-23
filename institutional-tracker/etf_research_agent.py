@@ -222,6 +222,38 @@ def _compute_rsi(prices, period: int = 14) -> float:
     return round(100.0 - (100.0 / (1.0 + rs)), 2)
 
 
+#: How many of the newest sessions may lack a close before the last real one is
+#: too old to stand in for today's price.
+MAX_MISSING_TAIL = 3
+
+
+def _missing(x) -> bool:
+    """True for None and for NaN/inf, which pass `is None` and `<= 0` checks."""
+    try:
+        return not math.isfinite(x)
+    except TypeError:
+        return True
+
+
+def _real_closes(raw: list, label: str) -> List[float]:
+    """`raw` without its missing closes; [] when the newest real one is stale.
+
+    Yahoo served a NaN Close for the 2026-12-22 bar (volume present) of every
+    ETF; every figure computed from it was NaN, counted as a yfinance success.
+    """
+    closes = [float(c) for c in raw if not _missing(c)]
+    if len(closes) == len(raw):
+        return closes
+    tail = 0
+    for c in reversed(raw):
+        if not _missing(c):
+            break
+        tail += 1
+    log.warning("yfinance: %s has %d missing close(s) of %d, %d of them newest",
+                label, len(raw) - len(closes), len(raw), tail)
+    return [] if tail > MAX_MISSING_TAIL else closes
+
+
 def _fetch_etf_data_yfinance(etf: str) -> Optional[dict]:
     """
     Fetch 3 months of daily price history from yfinance and compute:
@@ -239,8 +271,11 @@ def _fetch_etf_data_yfinance(etf: str) -> Optional[dict]:
             log.warning("yfinance: insufficient data for %s (%d rows)", etf, len(hist) if hist is not None else 0)
             return None
 
-        closes = list(hist["Close"])
+        closes = _real_closes(list(hist["Close"]), etf)
         n = len(closes)
+        if n < 21:
+            log.warning("yfinance: only %d usable close(s) for %s", n, etf)
+            return None
         current_price = closes[-1]
 
         # 1-month return (~21 trading days)
@@ -307,6 +342,12 @@ def _fetch_spy_1d_return() -> Optional[float]:
         closes = list(hist["Close"])
         prev_close = closes[-2]
         last_close = closes[-1]
+        # Not _real_closes: an older pair is a different day's return, and the
+        # board reads this as "did the market just crash?".
+        if _missing(prev_close) or _missing(last_close):
+            log.warning("SPY 1d return: a close is missing (prev=%s, last=%s) — "
+                        "the board's SPY-drop check cannot run", prev_close, last_close)
+            return None
         if prev_close <= 0:
             return None
         return_1d = (last_close - prev_close) / prev_close * 100.0

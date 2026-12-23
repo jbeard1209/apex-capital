@@ -40360,6 +40360,129 @@ class TestNoUndefinedModuleGlobals(unittest.TestCase):
                          + f"\n({examined} modules examined, {len(star)} skipped for star-imports)")
 
 
+class TestAnEtfWithNoPriceIsNotTraded(unittest.TestCase):
+    """2026-12-23: Yahoo served a NaN Close for the 12-22 bar of every ETF. The
+    research agent did arithmetic on it, logged `yf_success=12 fallback=0`, and
+    wrote NaN into etf_research_brief.json. The pod board then voted APPROVED on
+    XLK/XLE/XLF and died twice: `cannot convert float NaN to integer` at 05:45Z
+    (NaN passes `price <= 0`) and `NoneType * float` at 08:45Z.
+
+    Dropping the bad entries alone would be worse than the crash: with nothing
+    scored the Director targets [], and every holding is then "not in the target
+    list" and SOLD. A missing price is not a reason to sell."""
+
+    CLOSES = [100.0 + 0.1 * i for i in range(120)]
+
+    # -- producer ----------------------------------------------------------
+    def _yf(self, closes):
+        import pandas as pd
+        yf = MagicMock()
+        yf.Ticker.return_value.history.return_value = pd.DataFrame({"Close": closes})
+        return patch.dict(sys.modules, {"yfinance": yf})
+
+    def test_research_uses_the_last_real_close_not_a_nan_bar(self):
+        import math
+        import etf_research_agent as r
+        with self._yf(self.CLOSES + [float("nan")]):
+            d = r._fetch_etf_data_yfinance("XLK")
+        self.assertIsNotNone(d)
+        self.assertEqual(d["current_price"], round(self.CLOSES[-1], 2))
+        for k, v in d.items():
+            if k != "data_source":
+                self.assertTrue(math.isfinite(v), f"{k}={v}")
+
+    def test_research_refuses_a_stale_tail_and_an_empty_series(self):
+        import etf_research_agent as r
+        nan = float("nan")
+        for closes in (self.CLOSES + [nan] * 4, [nan] * 120):
+            with self._yf(closes):
+                self.assertIsNone(r._fetch_etf_data_yfinance("XLK"))
+
+    def test_spy_1d_return_is_none_when_either_close_is_missing(self):
+        """An older pair of closes is a different day's return: say unknown."""
+        import etf_research_agent as r
+        nan = float("nan")
+        for closes in ([600.0, 610.0, nan], [600.0, nan, 610.0]):
+            with self._yf(closes):
+                self.assertIsNone(r._fetch_spy_1d_return())
+        with self._yf([600.0, 570.0]):
+            self.assertEqual(r._fetch_spy_1d_return(), -5.0)
+
+    # -- consumer ----------------------------------------------------------
+    @staticmethod
+    def _entry(price=100.0, r1m=2.0):
+        return {"current_price": price, "price_return_1m": r1m, "price_return_3m": 3.0,
+                "pct_from_50ma": 1.0, "pct_from_200ma": 1.0, "volatility_20d": 12.0,
+                "rsi_14": 55.0, "trend": "neutral"}
+
+    def _run(self, etfs, held=(), regime=None):
+        import etf_pod_board as b
+        reg = {"bull": True, "vix": 18.0, "spy_rsi": 55.0, "regime_label": "bull"}
+        reg.update(regime or {})
+        pod = {"budget": 30000.0, "budget_remaining": 15000.0,
+               "positions": {t: {"qty": 10, "current_price": 50.0} for t in held}}
+        with tempfile.TemporaryDirectory() as d:
+            op = Path(d) / "orders.json"
+            with patch.object(b, "ORDERS_PATH", op), \
+                 patch.object(b, "MINUTES_PATH", Path(d) / "minutes.json"), \
+                 patch.object(b, "_load_brief", return_value={"regime": reg, "etfs": etfs}), \
+                 patch.object(b, "_load_pod_state", return_value=pod), \
+                 patch.object(b, "_load_macro_scores", return_value={}), \
+                 patch.object(b, "_load_canary_signals", return_value={}), \
+                 patch.object(b, "_etf_llm_vote", return_value=(None, None)), \
+                 patch.object(b, "_send_board_summary"):
+                b.run()
+            return json.loads(op.read_text())
+
+    @staticmethod
+    def _live(doc, action):
+        return {o["ticker"] for o in doc["orders"]
+                if o["action"] == action and not o.get("skipped")}
+
+    def test_a_day_with_no_data_trades_nothing_and_says_so(self):
+        import etf_pod_board as b
+        for bad in (float("nan"), None):
+            etfs = {e: dict(self._entry(bad, bad)) for e in b.ETF_UNIVERSE}
+            doc = self._run(etfs, held=("XLU", "XLK"))
+            self.assertEqual(doc["orders"], [], f"bad={bad}")
+            self.assertTrue(any("NO MARKET DATA" in f for f in doc["risk_flags"]))
+
+    def test_one_bad_etf_is_neither_bought_nor_sold_and_the_rest_rotate(self):
+        import etf_pod_board as b
+        etfs = {e: self._entry(100.0, float(i)) for i, e in enumerate(b.ETF_UNIVERSE)}
+        etfs["XLB"] = self._entry(float("nan"), 99.0)      # would rank first
+        etfs["XLU"] = self._entry(None, None)              # held
+        doc = self._run(etfs, held=("XLU", "XLK"))
+        self.assertNotIn("XLB", doc["target_holdings"])
+        self.assertEqual(self._live(doc, "SELL"), {"XLK"}, "XLK has data and lost its place")
+        self.assertEqual(self._live(doc, "BUY"), {"XLY", "QQQ", "TLT"})
+
+    def test_a_bear_regime_still_sells_a_nondefensive_holding_with_no_data(self):
+        """That sale follows from the regime, not the ranking, so a missing
+        price must not block the de-risking."""
+        import etf_pod_board as b
+        etfs = {e: self._entry() for e in b.ETF_UNIVERSE}
+        etfs["XLK"] = self._entry(None, None)
+        etfs["XLU"] = self._entry(None, None)
+        doc = self._run(etfs, held=("XLU", "XLK"),
+                        regime={"bull": False, "vix": 27.0, "regime_label": "cautious"})
+        self.assertEqual(self._live(doc, "SELL"), {"XLK"})
+
+    def test_an_emergency_exit_does_not_need_etf_prices(self):
+        import etf_pod_board as b
+        etfs = {e: self._entry(None, None) for e in b.ETF_UNIVERSE}
+        doc = self._run(etfs, held=("XLU", "XLK"), regime={"vix": 35.0})
+        self.assertEqual(self._live(doc, "EMERGENCY_EXIT"), {"XLU", "XLK"})
+
+    def test_generate_orders_itself_refuses_a_nan_price(self):
+        import etf_pod_board as b
+        for bad in (float("nan"), None, float("inf")):
+            out = b._generate_orders(["XLK"], {"budget": 30000.0, "budget_remaining": 9000.0,
+                                               "positions": {}},
+                                     {"etfs": {"XLK": self._entry(bad)}})
+            self.assertEqual([(o["qty"], o.get("skipped")) for o in out], [(0, True)])
+
+
 if __name__ == "__main__":
     os.chdir(Path(__file__).parent)  # ensure relative paths resolve correctly
     # Load EVERY TestCase in this module.

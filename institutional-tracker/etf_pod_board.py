@@ -295,6 +295,35 @@ def _pod_unspent(pod_state: dict) -> float:
 
 
 # ---------------------------------------------------------------------------
+# Is there anything to score?
+# ---------------------------------------------------------------------------
+
+_SCORING_FIELDS = ("current_price", "price_return_1m", "price_return_3m",
+                   "pct_from_50ma", "volatility_20d")
+
+
+def _is_number(x) -> bool:
+    """False for None and for NaN/inf, which pass `is not None` and `<= 0`."""
+    try:
+        return math.isfinite(x)
+    except TypeError:
+        return False
+
+
+def _has_market_data(entry: Optional[dict]) -> bool:
+    """Can this brief entry be ranked and priced? The research agent's zero
+    placeholder (data_source "unavailable") cannot: its price is 0."""
+    if not entry:
+        return False
+    return (all(_is_number(entry.get(k)) for k in _SCORING_FIELDS)
+            and entry["current_price"] > 0)
+
+
+def _is_bear_mode(regime: dict) -> bool:
+    return (not regime.get("bull", True)) and (regime.get("vix", 20.0) > 25)
+
+
+# ---------------------------------------------------------------------------
 # Scoring helper (shared across board members)
 # ---------------------------------------------------------------------------
 
@@ -361,14 +390,14 @@ def _etf_investment_director(brief: dict) -> dict:
     bull        = regime.get("bull", True)
     vix         = regime.get("vix", 20.0)
     spy_rsi     = regime.get("spy_rsi", 50.0)
-    bear_mode   = (not bull) and (vix > 25)
+    bear_mode   = _is_bear_mode(regime)
     overbought  = spy_rsi > 75
 
     # Score all ETFs in universe that appear in brief
     scored: List[Tuple[str, float, dict]] = []
     for etf in ETF_UNIVERSE:
         entry = etfs.get(etf)
-        if entry is None:
+        if not _has_market_data(entry):
             continue
         score = _momentum_score(entry)
         scored.append((etf, score, entry))
@@ -1013,6 +1042,19 @@ def _generate_orders(
     target_tickers  = set(final_etfs)
 
     to_sell = current_tickers - target_tickers
+
+    # A holding the board could not rank is missing from the target list because
+    # its data is missing, not because it lost its place: keep it. Otherwise a
+    # day with no prices targets [] and sells the whole book. The exception is a
+    # non-defensive holding in bear mode, which the regime rules out either way.
+    bear_mode = _is_bear_mode(brief.get("regime", {}))
+    unranked = {t for t in to_sell
+                if t in ETF_UNIVERSE and not _has_market_data(etfs_data.get(t))
+                and not (bear_mode and t not in DEFENSIVE_ETFS)}
+    if unranked:
+        log.warning("Not selling %s — no market data, so not ranked", sorted(unranked))
+        to_sell -= unranked
+
     to_buy  = target_tickers - current_tickers
 
     orders: List[dict] = []
@@ -1045,8 +1087,8 @@ def _generate_orders(
     for ticker in sorted(to_buy):
         entry = etfs_data.get(ticker, {})
         price = entry.get("current_price", 0.0)
-        if price <= 0:
-            log.warning("BUY skipped for %s — no valid price (%.2f)", ticker, price)
+        if not _has_market_data(entry):
+            log.warning("BUY skipped for %s — no valid price/momentum (price=%s)", ticker, price)
             orders.append({
                 "action": "BUY",
                 "ticker": ticker,
@@ -1410,6 +1452,12 @@ def run() -> dict:
 
     # Combine all risk flags across board
     combined_flags = list(all_risk_flags) + list(strategist_pos.get("risk_flags", []))
+    no_data = [e for e in ETF_UNIVERSE if not _has_market_data(brief.get("etfs", {}).get(e))]
+    if no_data:
+        flag = (f"NO MARKET DATA for {len(no_data)} of {len(ETF_UNIVERSE)} ETFs, "
+                f"so they were not ranked: {no_data}")
+        combined_flags.append(flag)
+        log.warning("Risk flag: %s", flag)
 
     # -----------------------------------------------------------------------
     # 4. Generate trade orders

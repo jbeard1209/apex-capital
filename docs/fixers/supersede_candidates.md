@@ -91,3 +91,10 @@ Backup before claim: VM `data/cit_implementation_queue.before-fixer-claim.<UTC s
 The PT-collision row's second half ("PROCESS_IMPROVEMENT unrouted") is not fixed: PT proposals go to
 `rd_pod_pending.json` → `rd_pod_board` → `rd_pod_approved.json`, and no executor reads
 `rd_pod_approved.json`. Whether R&D pod approvals should reach `board_dispatch` is a design call.
+
+## specialist-fixer-run 2026-12-23 (read-only checks on the VM, ~08:50-09:30Z; VM at 7f1b0d4)
+
+| Row(s) | Premise | Check | Verdict |
+|---|---|---|---|
+| `loop-sig-f51982771719` ([ETF] ZERO_PICKS), `COUNCIL-HR-etf_picks-20261123120002` | ETF pod produces no picks | TRUE, two causes. Today: `etf_pod_board` crashed at 05:45Z and 08:45Z on NaN/null prices (Yahoo has no Close for the 12-22 bar); 0 tracebacks 12-18..12-22. Before that: the 12-22 orders (XLU, XLV, XLY) were `submit_failed` on `BLOCK_BOARD_PAUSE` | Leave open. The crash is fixed on `claude/fixer-research-20261223`; the block is a risk rule, and the Chairman freeze on new non-FE positions is also live. Do not loosen either to quiet this row |
+| every other open, non-Chairman row | see earlier sections | each row id appears in a fixer PR or in a recorded verdict (matched against PR text and branch diffs, not re-measured) | nothing new to claim |
