@@ -1429,6 +1429,27 @@ VERDICT_HEARTBEAT_DAYS = 7
 
 QUEUE_SOURCE = "kalshi_calibration"
 
+# THE CHAIRMAN ANSWERED. On 2026-12-23 Jack chose "drop it, scan-only" for the
+# build-or-drop question, after a test on 31,481 settled current-regime markets
+# found no way to trade the 90-99c band at a profit: buying YES at the ask
+# -2.5c/contract, the "sell-side path" (buying NO) -4.3c, resting maker orders
+# -2.4c to -4.1c on 257k quote snapshots (they filled only when the price moved
+# against us), tightest spreads (<1.5c) -0.2c. Write-up:
+# docs/audit/2026-12-23-kalshi-approaches.md.
+#
+# Without this, `--report` re-raised the same row the morning after it was
+# closed, because chairman_queue.submit() dedups only against OPEN rows — a
+# decision that cannot be recorded is a question asked forever
+# ([[verdict-with-no-consequence]] from the other side). It lives in code, not
+# in data/, because the two hosts' data/ are independent and a decision is not
+# per-host. It stops binding the moment the cost verdict reads HARVESTABLE:
+# that is new evidence, and new evidence goes back to the Chairman.
+CHAIRMAN_DECISION = {
+    "decided": "2026-12-23",
+    "decision": "retire the sector to scan-only (no estimator, no sell-side build)",
+    "reopen_when_cost": "HARVESTABLE",
+}
+
 
 def queue_build_decision(rows=None, path=None, premise=None, proven=None,
                          cost=None):
@@ -1484,6 +1505,25 @@ def queue_build_decision(rows=None, path=None, premise=None, proven=None,
         return 0, ("no settled current-regime rows on this host — not "
                    "qualified to raise the decision (the peer host's ledger "
                    "is a different file and is not visible from here)")
+
+    decided = CHAIRMAN_DECISION
+    if decided and cost_v != decided.get("reopen_when_cost"):
+        import chairman_queue as cq
+        kwargs = {"path": path} if path else {}
+        still_open = [e for e in cq._load(path or cq.DEFAULT_PATH)
+                      if e.get("source") == QUEUE_SOURCE
+                      and e.get("status") in cq.OPEN_STATUSES
+                      and str(e.get("dedup_key", "")).startswith(
+                          "kalshi-build-or-drop|")]
+        if still_open:
+            cq.resolve([e["dedup_key"] for e in still_open], QUEUE_SOURCE,
+                       note=(f"Chairman decided {decided['decided']}: "
+                             f"{decided['decision']}"), **kwargs)
+        return 0, (f"Chairman decided {decided['decided']}: "
+                   f"{decided['decision']}; cost reads {cost_v}, so nothing "
+                   f"is raised until it reads {decided['reopen_when_cost']}"
+                   + (f" (closed {len(still_open)} open row(s))"
+                      if still_open else ""))
 
     signature = (f"{premise_v}|{'PROVEN' if proven_v else 'NOT_PROVEN'}"
                  f"|{cost_v}")
