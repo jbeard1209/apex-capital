@@ -40343,10 +40343,30 @@ class TestScoreboardReconcilesToTheBroker(unittest.TestCase):
                                     ledger_team="FE"), sb.FE)
         self.assertEqual(sb.book_of("1", "apex-vm-feexecutor-abc123abc123", "NNN",
                                     ledger_team="R&D"), sb.LEGACY)
+        # PR 127's ledger values: the FE order step records "pod_fe"
+        self.assertEqual(sb.book_of("1", "apex-vm-manageragent-abc123abc123", "NNN",
+                                    ledger_team="pod_fe"), sb.FE)
+        self.assertEqual(sb.book_of("1", "apex-vm-feexecutor-abc123abc123", "NNN",
+                                    ledger_team="pod1_rd"), sb.LEGACY)
+        # "unattributed" is not a team: the other rules still decide
+        self.assertEqual(sb.book_of("1", "apex-vm-feexecutor-abc123abc123", "NNN",
+                                    ledger_team="unattributed"), sb.FE)
         self.assertEqual(sb.book_of("1", "x", "LULU", buy_log_source=sb.FE_LANE_SOURCE), sb.FE)
         self.assertEqual(sb.book_of("1", "chairman-lulu", "LULU",
                                     fe_manual_symbols=frozenset({"LULU"})), sb.FE)
         self.assertEqual(sb.book_of("1", "", "SH"), sb.LEGACY)
+
+    def test_reads_team_from_the_order_ledger_list(self):
+        import scoreboard as sb
+        with tempfile.TemporaryDirectory() as d:
+            Path(d, "order_ledger.json").write_text(json.dumps([
+                {"order_id": "o1", "client_order_id": "apex-vm-feexecutor-aaaaaaaaaaaa",
+                 "team": "pod_fe"},
+                {"order_id": "o2", "client_order_id": "apex-vm-manageragent-bbbbbbbbbbbb"}]))
+            with patch.object(sb, "DATA", Path(d)):
+                team_by_id, _src, _fe = sb.attribution_inputs()
+        self.assertEqual(team_by_id.get("o1"), "pod_fe")
+        self.assertNotIn("o2", team_by_id)
 
     def test_fifo_close_belongs_to_the_opening_book(self):
         import scoreboard as sb
@@ -40484,20 +40504,32 @@ class TestFirstEagleOnlyCrontabCut(unittest.TestCase):
         self.assertEqual(c2, [])
         self.assertIn("scoreboard.py", self.t.KEEP)
 
-    def test_switched_off_features_do_not_page_and_kept_ones_still_do(self):
+    def test_a_feature_is_frozen_only_once_its_cron_line_is_cut(self):
         import liveness
+        self.assertEqual(liveness.FROZEN_MARKER, self.t.MARKER)
         reg = json.loads(Path("config/liveness.json").read_text())
-        frozen = {k for k, v in reg["features"].items() if v.get("frozen")}
-        for keep in ("canary", "cro_buy_block", "short_covers", "backup",
-                     "job_failure_monitor", "order_gate"):
-            self.assertNotIn(keep, frozen, keep)
+        gated = {k: v["frozen_when_off"] for k, v in reg["features"].items()
+                 if v.get("frozen_when_off")}
+        self.assertEqual(set(gated), {"kalshi_copy_trader", "kalshi_weather_edge", "chairman_sla"})
+        for script in gated.values():
+            self.assertIn(script, self.t.OFF, script)
+        now = datetime(2026, 12, 23, 15, tzinfo=timezone.utc)
         with patch.object(liveness, "_read_hb", return_value=None):
-            rep = liveness.check(registry=reg, now=datetime(2026, 12, 23, 15, tzinfo=timezone.utc),
-                                 host="vm")
-        alarmed = {n for n, _ in rep["alarms"]}
-        self.assertEqual(alarmed & frozen, set())
-        self.assertIn("canary", alarmed, "a kept feature with no heartbeat must still page")
-        self.assertTrue(all(rep["results"][f]["status"] == "FROZEN" for f in frozen))
+            before = liveness.check(registry=reg, now=now, host="vm", cut=set())
+            new, _c, _u = self.t.plan(self.snap, "cut")
+            cut = {m for ln in new.splitlines() if ln.startswith(self.t.MARKER)
+                   for m in self.t.scripts_on(ln)}
+            after = liveness.check(registry=reg, now=now, host="vm", cut=cut)
+        # before the cut every job keeps its alarm (the Kalshi copier was live)
+        self.assertNotIn("FROZEN", {r["status"] for r in before["results"].values()})
+        self.assertIn("kalshi_copy_trader", {n for n, _ in before["alarms"]})
+        # after it, only the gated features go quiet; kept ones still page
+        alarmed = {n for n, _ in after["alarms"]}
+        self.assertEqual(alarmed & set(gated), set())
+        self.assertTrue(all(after["results"][f]["status"] == "FROZEN" for f in gated))
+        for keep in ("canary", "cro_buy_block", "short_covers", "backup", "job_failure_monitor"):
+            self.assertIn(keep, alarmed, keep)
+
 
 
 if __name__ == "__main__":

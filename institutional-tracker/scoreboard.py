@@ -61,6 +61,7 @@ BOOKS = ("First Eagle", "Legacy")
 FE = "First Eagle"
 LEGACY = "Legacy"
 FE_LANE_SOURCE = "Chairman manual conviction (FE lane)"
+FE_TEAMS = frozenset({"pod_fe", "fe", "first eagle", "first_eagle"})
 HISTORY_COLS = ("date", "book", "trades", "closed", "realized_usd", "open_usd",
                 "total_usd", "spy_same_money_usd", "vs_spy_usd", "equity",
                 "reconcile_gap_usd", "status")
@@ -80,15 +81,17 @@ def _stamp_source(client_order_id) -> str:
 def book_of(order_id, client_order_id, symbol, ledger_team=None, buy_log_source=None,
             fe_manual_symbols=frozenset()) -> str:
     """Which book an OPENING fill belongs to. First match wins:
-      1 the order ledger recorded a team at submission  (the tag being added
-        2026-12-23; the deciding team, not the placing module)
+      1 the order ledger recorded a team at submission (PR 127: the deciding
+        team, not the placing module); "unattributed" falls through
       2 the stamp's source module is an FE module (fe_executor -> "feexecutor")
       3 state.json buy_log says the FE lane placed it (by order id, or by
         symbol + a "chairman-" client id for the two id-less July rows)
       4 everything else is Legacy."""
-    if ledger_team:
-        return FE if str(ledger_team).strip().upper() in ("FE", "FIRST EAGLE", "FIRST_EAGLE") \
-            else LEGACY
+    team = str(ledger_team or "").strip().lower()
+    if team and team != "unattributed":
+        # order_ledger "team" (PR 127) is pod_ledger's attribution: "pod_fe" for
+        # the FE order step, pod1_rd / pod3_macro / hedge / fi / board otherwise.
+        return FE if team in FE_TEAMS else LEGACY
     if _stamp_source(client_order_id).lower().startswith("fe"):
         return FE
     if buy_log_source == FE_LANE_SOURCE:
