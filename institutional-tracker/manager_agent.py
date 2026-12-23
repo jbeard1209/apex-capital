@@ -1193,7 +1193,12 @@ def execute_decision(decision: dict, trader, dry_run: bool = False) -> dict:
                     except Exception as _pl_e:
                         logger.warning(f"  [POD LEDGER] record_trade (BUY) error: {_pl_e}")
             else:
-                result["error"] = "submit_buy returned None"
+                # Say WHY nothing was placed (2026-12-22): a board pause or the
+                # cash floor is a designed refusal, not a failed order.
+                _why = getattr(trader, "last_buy_skip", None)
+                result["error"] = (f"not placed: {_why}" if _why
+                                   else "not placed: submit_buy gave no reason")
+                result["blocked_by_design"] = bool(_why) and str(_why).startswith("BLOCK_")
 
         else:
             # The branch that did not exist, and whose absence cost 66 days of

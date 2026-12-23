@@ -6093,6 +6093,51 @@ class TestLiveSnapshotPathActuallyRecords(unittest.TestCase):
         self.assertEqual((n, rows), (0, []))
 
 
+class TestABlockedBuyIsNotReportedAsAFailure(unittest.TestCase):
+    """2026-12-22 on the VM: 65 lines of "APPROVED: New position in X ...
+    ✗ Failed: submit_buy returned None" while the emergency board's pause
+    (BLOCK_BOARD_PAUSE) was refusing every buy by design. The reason existed
+    one layer down and was dropped: submit_buy returned a bare None.
+    submit_buy now records why it placed nothing, and the manager reports it.
+    """
+
+    def _trader(self, raise_exc=None):
+        import pandas as pd
+        import alpaca_trader as AT
+        t = object.__new__(AT.AlpacaTrader)
+        t.get_positions = lambda: pd.DataFrame()
+        t.calculate_position_size = lambda *a, **k: (10, 1000.0)
+        t.get_account = lambda: {"cash": 50000.0, "portfolio_value": 100000.0}
+        t.check_portfolio_correlation = lambda tk: {"safe_to_add": True, "high_corr": []}
+        t._MarketOrderRequest = lambda **k: k
+        class _E:  BUY = "buy"
+        t._OrderSide = _E
+        class _T:  DAY = "day"
+        t._TimeInForce = _T
+        class _C:
+            def submit_order(self, req):
+                raise raise_exc
+        t.client = _C()
+        return t
+
+    def test_a_gate_refusal_is_recorded_with_its_verdict(self):
+        from risk_gate import RiskLimitBlocked
+        t = self._trader(RiskLimitBlocked("BLOCK_BOARD_PAUSE: new exposure is paused"))
+        self.assertIsNone(t.submit_buy("PTON"))
+        self.assertIn("BLOCK_BOARD_PAUSE", t.last_buy_skip or "")
+
+    def test_a_cash_floor_skip_is_recorded(self):
+        t = self._trader()
+        t.get_account = lambda: {"cash": 20500.0, "portfolio_value": 100000.0}
+        self.assertIsNone(t.submit_buy("PTON"))
+        self.assertIn("cash floor", (t.last_buy_skip or "").lower())
+
+    def test_the_manager_reports_the_reason_not_returned_None(self):
+        src = (Path(__file__).parent / "manager_agent.py").read_text()
+        self.assertNotIn('result["error"] = "submit_buy returned None"', src)
+        self.assertIn("last_buy_skip", src)
+
+
 class TestLiveSnapshotsCarryPriceFeatures(unittest.TestCase):
     """The four price features were 100% NULL in every live snapshot row.
 
