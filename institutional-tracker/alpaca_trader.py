@@ -352,9 +352,13 @@ class AlpacaTrader:
         current_weight_pct:  Existing position weight as % of portfolio (for incremental ADD sizing).
         cro_level:           CRO risk level string for regime cap lookup.
         """
+        # Why the last call placed nothing (2026-12-22: 65 "submit_buy returned
+        # None" lines a day while the board pause refused every buy by design).
+        self.last_buy_skip = None
         positions = self.get_positions()
         if not positions.empty and len(positions) >= MAX_OPEN_POSITIONS:
             logger.info(f"  Max positions ({MAX_OPEN_POSITIONS}) reached, skipping {ticker}")
+            self.last_buy_skip = f"max positions ({MAX_OPEN_POSITIONS}) reached"
             return None
 
         shares, cost = self.calculate_position_size(
@@ -366,6 +370,7 @@ class AlpacaTrader:
 
         if shares <= 0:
             logger.warning(f"  Cannot size position for {ticker} (insufficient buying power or price unavailable)")
+            self.last_buy_skip = "could not size: insufficient buying power or no price"
             return None
 
         # Cash floor: never let cash drop below 20% of portfolio value.
@@ -394,6 +399,7 @@ class AlpacaTrader:
         except Exception as _cf_e:
             logger.warning(f"  [CASH FLOOR] Skipping {ticker} — could not read the "
                            f"account to evaluate the floor: {_cf_e}")
+            self.last_buy_skip = f"cash floor: account unreadable ({_cf_e})"
             return None
         _cash_cf = _num(_acct_cf.get("cash"))
         _pv_cf   = _num(_acct_cf.get("portfolio_value"))
@@ -403,6 +409,7 @@ class AlpacaTrader:
                 f"{_acct_cf.get('cash')!r} equity={_acct_cf.get('portfolio_value')!r}; "
                 f"the floor cannot be evaluated against those."
             )
+            self.last_buy_skip = "cash floor: account values unusable"
             return None
         if (_cash_cf - cost) < (_pv_cf * MIN_CASH_FLOOR_PCT):
             logger.warning(
@@ -410,6 +417,8 @@ class AlpacaTrader:
                 f"would drop cash to ${_cash_cf - cost:,.0f} "
                 f"({(_cash_cf - cost) / _pv_cf * 100:.1f}%), below {MIN_CASH_FLOOR_PCT*100:.0f}% floor."
             )
+            self.last_buy_skip = (f"cash floor: would leave {(_cash_cf - cost) / _pv_cf * 100:.1f}%, "
+                                  f"below {MIN_CASH_FLOOR_PCT*100:.0f}%")
             return None
 
         # Run pairwise correlation check — warn but don't block (Manager Agent decides)
@@ -437,7 +446,13 @@ class AlpacaTrader:
                 "status": str(order.status),
             }
         except Exception as e:
-            logger.error(f"  Buy order failed for {ticker}: {e}")
+            self.last_buy_skip = str(e)
+            if type(e).__name__ == "RiskLimitBlocked":
+                # A designed refusal (risk_gate verdict leads the message), not
+                # a broker failure: WARNING, like order_ledger logs it.
+                logger.warning(f"  Buy not placed for {ticker}: {e}")
+            else:
+                logger.error(f"  Buy order failed for {ticker}: {e}")
             return None
 
     def submit_sell(self, ticker: str, reason: str = "signal") -> Optional[dict]:
