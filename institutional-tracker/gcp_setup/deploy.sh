@@ -188,6 +188,12 @@ echo "  $(wc -l < "$DEPLOY_EXCLUDES" | tr -d ' ') untracked path(s) held back â€
 # data/chairman_decision_corpus.json is its anchor evidence, same story: absent,
 # every resolved_upstream proposal fails claude-review's anchor check there.
 #
+# data/awaiting_chairman.json is wiring_audit's list of modules left
+# unscheduled on purpose until Jack says yes (2026-12-23). Without it the VM's
+# audit reports them as orphans while the Mac's passes, on identical code.
+# data/fundamental_trial_mining_inputs.json is hand-entered from 10-Ks (no code
+# writes it); the trial reads it wherever it runs.
+#
 # data/signoff_mode.json is in the allowlist because the autonomy gate is a
 # firm-wide decision carried in a per-host file. It was tracked in git from the
 # start but never shipped, and the VM is not a checkout â€” so it had never once
@@ -210,6 +216,8 @@ rsync -avz --progress \
     --include="data/signoff_mode.json" \
     --include="data/autoresolve_rules.json" \
     --include="data/chairman_decision_corpus.json" \
+    --include="data/awaiting_chairman.json" \
+    --include="data/fundamental_trial_mining_inputs.json" \
     --exclude="data/*" \
     --exclude-from="$DEPLOY_EXCLUDES" \
     --exclude="logs/" \

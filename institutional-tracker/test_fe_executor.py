@@ -340,6 +340,20 @@ class TestExits(Base):
         self.assertEqual(self.broker.positions["KO"][0], 120)
 
 
+class TestTheArmFileCanNeverTravel(unittest.TestCase):
+    def test_arm_file_and_order_record_are_git_ignored(self):
+        import subprocess
+        root = Path(__file__).resolve().parent.parent
+        for rel in ("institutional-tracker/data/.fe_executor_armed",
+                    "institutional-tracker/data/fe_orders.json"):
+            r = subprocess.run(["git", "-C", str(root), "check-ignore", "-q", rel])
+            self.assertEqual(r.returncode, 0, f"{rel} is not git-ignored, so a deploy could ship it")
+
+    def test_the_audit_exemption_list_ships_to_the_vm(self):
+        deploy = (Path(__file__).resolve().parent / "gcp_setup" / "deploy.sh").read_text()
+        self.assertIn('--include="data/awaiting_chairman.json"', deploy)
+
+
 class TestTheOrphanExemptionExpires(unittest.TestCase):
     def test_entries_exempt_only_until_their_date(self):
         from datetime import date
