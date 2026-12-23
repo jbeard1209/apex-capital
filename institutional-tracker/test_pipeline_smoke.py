@@ -21624,6 +21624,12 @@ class TestReconciliationKeepsAHistory(unittest.TestCase):
 
     def test_the_history_file_is_not_committed(self):
         import subprocess
+        # The VM is rsynced, not cloned: there `git check-ignore` exits 128
+        # ("not a git repository") and this read as "would be committed" — the
+        # one failure in the VM's 2051-test run of 2026-12-23. Commits only
+        # happen from a checkout, so that is the only place this can be asked.
+        if not (Path(__file__).resolve().parent.parent / ".git").exists():
+            self.skipTest("not a git checkout (the VM is rsynced, not cloned)")
         r = subprocess.run(["git", "check-ignore", "-q",
                             "data/reconciliation_history.jsonl"],
                            cwd=Path(__file__).parent)
