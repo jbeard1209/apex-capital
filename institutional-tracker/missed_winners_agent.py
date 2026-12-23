@@ -55,7 +55,7 @@ SCAN_UNIVERSE = [
     "NEE","DUK","SO","D","SRE",
     "PLD","AMT","EQIX","CCI",
     "T","VZ","TMUS","CMCSA",
-    "RKLB","IONQ","RGTI","COIN","HOOD","SOFI","SHOP","SQ","SNOW","NET",
+    "RKLB","IONQ","RGTI","COIN","HOOD","SOFI","SHOP","XYZ","SNOW","NET",
     "DDOG","MDB","ABNB","DASH","RDDT","APP","VRT","ANET","CEG","VST",
 ]
 

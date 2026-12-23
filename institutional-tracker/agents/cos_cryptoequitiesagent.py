@@ -59,7 +59,7 @@ class CryptoEquitiesAgent(SectorResearchAgent):
         "HUT",   # Hut 8; Canadian miner + HPC/AI compute diversification
         "CIFR",  # Cipher Mining; pure-play Texas BTC miner; immersion cooling tech
         "BTBT",  # Bit Digital; BTC mining + Ethereum staking + HPC cloud services
-        "SQ",    # Block (Square); Bitcoin business line + Lightning Network investment
+        "XYZ",   # Block (ex-SQ; ticker XYZ since Jan 2025); Bitcoin business line + Lightning Network investment
         "HOOD",  # Robinhood; crypto trading + retail brokerage; crypto revenue mix
         "PYPL",  # PayPal; PYUSD stablecoin + crypto buy/sell; 400M+ user distribution
         "SOFI",  # SoFi Technologies; crypto trading + banking; active user growth

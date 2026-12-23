@@ -169,7 +169,7 @@ AGENT_CATALOG = [
                           "economic expansion — track NIM expansion and fee-income growth.",
         "watchlist": [
             "JPM", "GS", "MS", "BAC", "WFC", "C",
-            "V", "MA", "PYPL", "SQ", "AFRM", "SOFI",
+            "V", "MA", "PYPL", "XYZ", "AFRM", "SOFI",
             "BX", "KKR", "APO", "ARES", "TROW", "BLK",
         ],
     },
@@ -268,8 +268,8 @@ AGENT_CATALOG = [
                           "not solely dependent on crypto prices.",
         "watchlist": [
             "COIN", "MSTR", "MARA", "RIOT", "CLSK", "IREN",
-            "HUT", "BTBT", "CIFR", "SQ", "PYPL", "HOOD",
-            "CME", "ICE", "CBOE", "OSTK", "GLXY", "DMGI",
+            "HUT", "BTBT", "CIFR", "XYZ", "PYPL", "HOOD",
+            "CME", "ICE", "CBOE", "BYON", "GLXY", "DMGI",
         ],
     },
     {

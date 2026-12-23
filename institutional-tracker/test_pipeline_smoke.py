@@ -39929,6 +39929,42 @@ class TestKalshiWeatherEdgeIsSafeAndShared(unittest.TestCase):
         self.assertGreater(perf["all_time"]["total_usd"], 1.9)
 
 
+class TestNoRetiredTickerInAWatchlist(unittest.TestCase):
+    """A symbol that no longer trades is not a pick, it is an ERROR line every run.
+
+    Block changed its ticker SQ -> XYZ in January 2025, but missed_winners_agent's
+    SCAN_UNIVERSE, two chief_of_staff sector watchlists and the crypto-equities agent
+    still listed SQ. yfinance logs "possibly delisted; no price data found" for it, and
+    CIT's log scanner filed that as "55 ERROR lines -- dominant: unclassified"
+    (CIT-2026-745, loop-sig-a2fd0e943955; VM 2026-12-22: 55 of 55 lines were SQ).
+    The same watchlist carried OSTK, which became BYON in November 2023.
+
+    Scans every list/tuple/set literal in non-test code via AST (not grep: a comment or
+    a sentence like "SQ (now Block)" is not a watchlist entry).
+    """
+
+    RETIRED = {"SQ": "XYZ", "OSTK": "BYON"}
+
+    def test_no_code_literal_lists_a_retired_symbol(self):
+        import ast
+        root = Path(__file__).resolve().parent
+        hits = []
+        for p in root.rglob("*.py"):
+            if p.name.startswith("test_") or "archive" in p.parts or "__pycache__" in p.parts:
+                continue
+            try:
+                tree = ast.parse(p.read_text(encoding="utf-8"))
+            except (SyntaxError, UnicodeDecodeError):
+                continue
+            for node in ast.walk(tree):
+                if isinstance(node, (ast.List, ast.Tuple, ast.Set)):
+                    for elt in node.elts:
+                        if isinstance(elt, ast.Constant) and elt.value in self.RETIRED:
+                            hits.append(f"{p.relative_to(root)}:{elt.lineno} "
+                                        f"{elt.value} -> {self.RETIRED[elt.value]}")
+        self.assertEqual(hits, [], "retired tickers still listed:\n" + "\n".join(hits))
+
+
 if __name__ == "__main__":
     os.chdir(Path(__file__).parent)  # ensure relative paths resolve correctly
     # Load EVERY TestCase in this module.

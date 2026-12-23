@@ -91,3 +91,15 @@ Backup before claim: VM `data/cit_implementation_queue.before-fixer-claim.<UTC s
 The PT-collision row's second half ("PROCESS_IMPROVEMENT unrouted") is not fixed: PT proposals go to
 `rd_pod_pending.json` → `rd_pod_board` → `rd_pod_approved.json`, and no executor reads
 `rd_pod_approved.json`. Whether R&D pod approvals should reach `board_dispatch` is a design call.
+
+## specialist-fixer-run 2026-12-22 evening (read-only checks on the VM, ~00:45Z 12-23; VM at d8b4986, deployed 2026-11-25)
+
+Only rows filed since the 2026-12-13 record (PR #106) were checked; every older group has an open
+fixer PR or a recorded check, and the VM has still not been deployed since 2026-11-25.
+
+| Row(s) | Premise | Check | Verdict |
+|---|---|---|---|
+| ops `CIT-2026-745`, `loop-sig-a2fd0e943955` | "55 ERROR lines -- dominant: unclassified" | all 55 sampled lines are yfinance `$SQ: possibly delisted`; `logs/missed_winners_20261220.log` on the VM; SQ is hardcoded in `missed_winners_agent.SCAN_UNIVERSE`, two `chief_of_staff_agent` watchlists and `agents/cos_cryptoequitiesagent.py` (VM md5 = main). Block's ticker has been XYZ since Jan 2025 | **true, fixed in this PR** (SQ->XYZ, OSTK->BYON, AST guard test) |
+| wiring `loop-sig-779a494d931b` | "the Mac sync check has stopped running" | Mac `pmset` log: asleep from 2026-12-21 06:29 PST to 2026-12-22 16:40 PST; last syncdrift log line 2026-12-21 14:15Z; launchd job loaded, `StartInterval 3600` | false (Mac was asleep); clears on the next hourly run, as the row itself says |
+| fe `loop-sig-7f729b188e4b` (EDGAR cache 21/84 stale, re-filed 12-10) | cache stale | `data/fe_fundamentals_cache` on the VM: 38 of 901 files older than 30d | false, same stale-chairman-row mechanism as PR #101 |
+| ops `loop-sig-52f253043d5e` (disk 76%) | disk elevated | `df -h /` 76% (2.3G free), up from 74% on 12-13 | true, not a code fix (Jack: delete backups or grow the disk) |
