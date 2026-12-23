@@ -40275,6 +40275,48 @@ class TestKalshiWeatherEdgeIsSafeAndShared(unittest.TestCase):
         self.assertGreater(perf["all_time"]["total_usd"], 1.9)
 
 
+class TestTheEtfBoardSurvivesMissingPrices(unittest.TestCase):
+    """2026-12-23 VM, logs/etf_board_20261223.log: the 05:45Z run approved
+    XLK/XLE/XLF, then _generate_orders crashed on math.floor(size / NaN)
+    because `NaN <= 0` is False, so the "no valid price" guard let it through.
+    The 08:45Z run crashed one step earlier: _momentum_score multiplied a
+    None 1-month return. Both runs produced no orders and no summary, every
+    run. A board with a missing input must skip that ETF and say so."""
+
+    def _brief(self, **etfs):
+        return {"etfs": etfs}
+
+    def test_a_none_return_gives_no_score_instead_of_a_crash(self):
+        import etf_pod_board as b
+        self.assertIsNone(b._momentum_score({"price_return_1m": None,
+                                             "price_return_3m": 2.0}))
+        self.assertIsNone(b._momentum_score({"price_return_1m": float("nan")}))
+        self.assertEqual(b._momentum_score({"price_return_1m": 1.0, "price_return_3m": 1.0,
+                                            "pct_from_50ma": 1.0, "volatility_20d": 1.0}), 0.8)
+
+    def test_the_director_skips_an_etf_it_cannot_score(self):
+        import etf_pod_board as b
+        etfs = {e: {"price_return_1m": 1.0, "price_return_3m": 1.0, "pct_from_50ma": 1.0,
+                    "volatility_20d": 1.0} for e in b.ETF_UNIVERSE[:4]}
+        etfs[b.ETF_UNIVERSE[0]]["price_return_1m"] = None
+        with patch.object(b, "_etf_llm_vote", return_value=("", "")):
+            out = b._etf_investment_director({"etfs": etfs, "market": {}})
+        self.assertNotIn(b.ETF_UNIVERSE[0], out.get("etfs", out.get("recommended", [])))
+
+    def test_a_nan_price_is_skipped_not_floored(self):
+        import etf_pod_board as b
+        brief = self._brief(XLK={"current_price": float("nan")},
+                            XLE={"current_price": None},
+                            XLF={"current_price": 50.0, "price_return_1m": None, "rsi_14": None})
+        with patch.object(b, "_pod_unspent", return_value=5091.0), \
+             patch.object(b, "_pod_budget", return_value=5091.0):
+            orders = b._generate_orders(["XLK", "XLE", "XLF"], {"positions": {}}, brief)
+        by = {o["ticker"]: o for o in orders}
+        self.assertTrue(by["XLK"].get("skipped"))
+        self.assertTrue(by["XLE"].get("skipped"))
+        self.assertEqual(by["XLF"]["qty"], 33)
+
+
 class TestNoUndefinedModuleGlobals(unittest.TestCase):
     """A function that reads a module global nobody defines is a NameError
     waiting for its branch — and the firm wraps nearly every agent call in
