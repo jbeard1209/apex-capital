@@ -725,12 +725,14 @@ def _hand_to_full_board(proposal: dict, reason: str, dry_run: bool = False):
         return
     try:
         with aj.update(PENDING_PATH, default=[], expect=list) as pending:
+            # Every copy, not the first (2026-12-23): pending carries
+            # duplicate-id rows, and an unstamped second copy was re-voted
+            # and re-handed-off on every run (CIT-2026-862/863, 10 of 28 runs).
             for p in pending:
                 if p.get("id") == proposal.get("id"):
                     p["deputy_handoff_at"] = proposal["deputy_handoff_at"]
                     p["deputy_handoff_reason"] = reason
                     p.pop("needs_revote", None)
-                    break
     except Exception as e:
         logger.warning(f"  could not stamp full-board hand-off on {proposal.get('id')}: {e}")
 

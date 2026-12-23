@@ -6192,6 +6192,29 @@ class TestDuplicateLogicTeamRowsCollapse(unittest.TestCase):
         self.assertIn("lt_duplicates_superseded", seg)
 
 
+class TestAFullBoardHandOffStampsEveryCopy(unittest.TestCase):
+    """VM 2026-12-17..23: the deputies re-voted CIT-2026-862 and -863 on 10 of
+    28 runs and "handed them to the full board" every time. The pending file
+    carries duplicate-id rows (8 on the VM on 2026-11-09), and
+    _hand_to_full_board stamped only the FIRST copy and broke out of the loop,
+    so the next run found the unstamped copy and voted it again.
+    """
+
+    def test_every_copy_of_the_id_is_stamped(self):
+        import tempfile, deputy_board as D
+        with tempfile.TemporaryDirectory() as t:
+            path = Path(t) / "pending.json"
+            path.write_text(json.dumps([{"id": "CIT-X", "n": 1}, {"id": "OTHER"},
+                                        {"id": "CIT-X", "n": 2}]))
+            with patch.object(D, "PENDING_PATH", str(path)):
+                D._hand_to_full_board({"id": "CIT-X"}, "deputies cannot decide")
+            rows = json.loads(path.read_text())
+        stamped = [r for r in rows if r.get("deputy_handoff_at")]
+        self.assertEqual([r.get("n") for r in stamped], [1, 2],
+                         "a second copy of the id was left in deputy scope")
+        self.assertNotIn("deputy_handoff_at", rows[1], "another id was stamped")
+
+
 class TestLiveSnapshotsCarryPriceFeatures(unittest.TestCase):
     """The four price features were 100% NULL in every live snapshot row.
 
