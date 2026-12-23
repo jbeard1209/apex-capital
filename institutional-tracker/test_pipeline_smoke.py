@@ -32094,6 +32094,60 @@ class TestATruncatedStampIsAWrongAge(unittest.TestCase):
             "move to time_utils.age_hours:\n  " + "\n  ".join(live))
 
 
+class TestTheChairmansKalshiBuildAnswerSticks(unittest.TestCase):
+    """Jack answered build-or-drop on 2026-12-23: scan-only.
+
+    chairman_queue.submit() dedups only against OPEN rows, so closing the row
+    by hand brought it back the next morning from `--report`. The answer has to
+    hold until the evidence changes, and no longer: a HARVESTABLE cost verdict
+    is new evidence and must reach the Chairman again.
+    """
+
+    def _raise(self, path, cost_verdict):
+        import kalshi_calibration as kk
+        agg = TestTheKalshiBuildDecisionIsRecordedNotJustMailed.AGG
+        return kk.queue_build_decision(
+            [], path=path,
+            premise=("DEAD", "premise reason", {"settled": 2007}),
+            proven=(False, "edge reason"),
+            cost=(cost_verdict, "cost reason",
+                  {"settled": 2007, "strata": {}, "aggregate": agg}))
+
+    def test_a_decided_question_is_not_asked_again(self):
+        import kalshi_calibration as kk
+        self.assertTrue(kk.CHAIRMAN_DECISION, "the 2026-12-23 answer is gone")
+        with tempfile.TemporaryDirectory() as d:
+            p = str(Path(d) / "q.json")
+            Path(p).write_text("[]")
+            for verdict in ("UNHARVESTABLE", "MARGINAL", "CANNOT_TELL"):
+                n, why = self._raise(p, verdict)
+                self.assertEqual(0, n, f"{verdict} re-raised a decided question")
+                self.assertIn("Chairman decided", why)
+            self.assertEqual([], json.loads(Path(p).read_text()))
+
+    def test_an_open_row_from_before_the_answer_is_closed_with_the_answer(self):
+        import kalshi_calibration as kk
+        with tempfile.TemporaryDirectory() as d:
+            p = str(Path(d) / "q.json")
+            Path(p).write_text(json.dumps([{
+                "id": "kalshi-build-20261111-c9f4d8", "source": kk.QUEUE_SOURCE,
+                "status": "awaiting_chairman",
+                "dedup_key": "kalshi-build-or-drop|DEAD|NOT_PROVEN|UNHARVESTABLE",
+                "description": "KALSHI BUILD-OR-DROP"}]))
+            self._raise(p, "UNHARVESTABLE")
+            rows = json.loads(Path(p).read_text())
+            self.assertEqual("resolved", rows[0]["status"])
+            self.assertIn("scan-only", rows[0].get("resolved_by", ""))
+
+    def test_new_evidence_reopens_the_question(self):
+        with tempfile.TemporaryDirectory() as d:
+            p = str(Path(d) / "q.json")
+            Path(p).write_text("[]")
+            n, _ = self._raise(p, "HARVESTABLE")
+            self.assertEqual(1, n, "a HARVESTABLE verdict must reach the "
+                                   "Chairman even after he said drop")
+
+
 class TestTheKalshiBuildDecisionIsRecordedNotJustMailed(unittest.TestCase):
     """The build-or-drop verdict must reach a queue, not only an inbox.
 
@@ -32117,6 +32171,15 @@ class TestTheKalshiBuildDecisionIsRecordedNotJustMailed(unittest.TestCase):
                     "spread": 0.01829, "fee": 0.00083, "total": 0.01912},
            "net_point": -0.00309, "net_best_case": 0.00865,
            "direction": "market OVERPRICES yes"}
+
+    def setUp(self):
+        # These pin the raising machinery itself, so they run as if the
+        # Chairman had not yet answered. TestTheChairmansKalshiBuildAnswerSticks
+        # pins what happens once he has.
+        import kalshi_calibration as kk
+        p = patch.object(kk, "CHAIRMAN_DECISION", None)
+        p.start()
+        self.addCleanup(p.stop)
 
     def _raise(self, path, cost_verdict="MARGINAL", agg=None, settled=2007):
         import kalshi_calibration as kk
