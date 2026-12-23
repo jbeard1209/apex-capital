@@ -39296,6 +39296,58 @@ class TestBoardPauseAndPodSlots(unittest.TestCase):
         ok, _, _ = self.G.check("NVDA", "buy", 1, price=100.0, snap=self._snap({}))
         self.assertTrue(ok, "after the undo a buy is allowed again")
 
+    # ── First Eagle's narrow way through the freeze (2026-12-23) ─────────────
+    def _fe_buy(self, symbol="KO", pod="pod_fe", attributed="pod_fe", side="buy"):
+        import pod_ledger
+        from contextlib import nullcontext
+        ctx = pod_ledger.attributing(attributed) if attributed else nullcontext()
+        with ctx, self.G.freeze_pass(pod, "KO"):
+            return self.G.check(symbol, side, 1, price=60.0, snap=self._snap({}))
+
+    def test_a_freeze_blocks_first_eagle_until_its_pod_is_exempted(self):
+        self.G.set_freeze("chairman freeze", by="test")
+        ok, verdict, _ = self._fe_buy()
+        self.assertFalse(ok, "FE got through a freeze nobody opened for it")
+        self.assertEqual("BLOCK_BOARD_PAUSE", verdict)
+        self.G.set_freeze_exempt("pod_fe", True, by="test")
+        ok, _, _ = self._fe_buy()
+        self.assertTrue(ok, "the exempted FE buy was still blocked")
+        self.G.set_freeze_exempt("pod_fe", False, by="test")
+        self.assertFalse(self._fe_buy()[0], "closing the exemption did not close it")
+
+    def test_the_fe_exemption_is_narrow(self):
+        self.G.set_freeze("chairman freeze", by="test")
+        self.G.set_freeze_exempt("pod_fe", True, by="test")
+        # another team, a different symbol, no attribution, a short open,
+        # or a plain buy without the pass: all still frozen
+        self.assertFalse(self._fe_buy(attributed="pod1_rd")[0])
+        self.assertFalse(self._fe_buy(symbol="NVDA")[0])
+        self.assertFalse(self._fe_buy(attributed=None)[0])
+        self.assertFalse(self._fe_buy(side="sell")[0])
+        self.assertFalse(self._fe_buy(pod="pod1_rd", attributed="pod1_rd")[0])
+        ok, _, _ = self.G.check("KO", "buy", 1, price=60.0, snap=self._snap({}))
+        self.assertFalse(ok, "a buy outside freeze_pass got through")
+
+    def test_the_fe_exemption_still_obeys_the_cash_floor(self):
+        self.G.set_freeze("chairman freeze", by="test")
+        self.G.set_freeze_exempt("pod_fe", True, by="test")
+        import pod_ledger
+        with pod_ledger.attributing("pod_fe"), self.G.freeze_pass("pod_fe", "KO"):
+            ok, verdict, _ = self.G.check("KO", "buy", 300, price=60.0,
+                                          snap=self._snap({}, cash=25000.0))
+        self.assertFalse(ok)
+        self.assertNotEqual("BLOCK_BOARD_PAUSE", verdict)
+
+    def test_refreezing_drops_the_fe_exemption(self):
+        self.G.set_freeze("chairman freeze", by="test")
+        self.G.set_freeze_exempt("pod_fe", True, by="test")
+        self.G.set_freeze("chairman freeze again", by="test")
+        self.assertFalse(self._fe_buy()[0])
+
+    def test_an_exemption_needs_a_freeze(self):
+        with self.assertRaises(ValueError):
+            self.G.set_freeze_exempt("pod_fe", True, by="test")
+
     def test_an_unreadable_pause_file_fails_closed_for_buys(self):
         self.G.PAUSE_PATH.write_text("{not json")
         ok, verdict, _ = self.G.check("NVDA", "buy", 1, price=100.0, snap=self._snap({}))
@@ -39713,23 +39765,43 @@ class TestFEDeepResearchReachesTheBoard(unittest.TestCase):
         self.assertEqual(self._load(live_price=571.62), [])
 
     def test_a_deep_research_pick_survives_the_fe_board_vote(self):
-        """Producer -> loader -> merge -> fe_board.run_board, rule-based votes.
-        conviction must be numeric: fe_board compares conv >= 3."""
+        """Producer -> loader -> merge -> fe_board.run_board.
+
+        Since 2026-12-23 the board approves no buys (it approved 76 of 76 by
+        construction; see fe_board.py). It now runs hard checks: a pick that
+        reaches it must come out with a decision, never be dropped, and once
+        the multi-factor step has enriched it with real scores it is eligible
+        for the full model. Jack, not the board, approves a buy."""
         import fe_pipeline as P
         import fe_board as B
         self._write_memo_via_producer("XYZ", self._good_valuation())
         queue = P._merge_deep_research([], self._load(live_price=60.0))
         self.assertIsInstance(queue[0]["conviction"], int)
-        qf = self.root / "fe_picks_queue.json"
-        qf.write_text(json.dumps(queue))
-        with patch.object(B, "PICKS_QUEUE", qf), \
-             patch.object(B, "APPROVED_PICKS", self.root / "approved.json"), \
-             patch.object(B, "BOARD_LOG", self.root / "board_log.json"), \
-             patch.object(B, "DATA_DIR", self.root), \
-             patch.object(B, "_fe_llm_vote", return_value=(None, None)):
-            report = B.run_board()
-        approved = report.get("approved", report.get("approved_picks", []))
-        self.assertEqual([p["ticker"] for p in approved], ["XYZ"], report)
+
+        def run(q):
+            qf = self.root / "fe_picks_queue.json"
+            qf.write_text(json.dumps(q))
+            with patch.object(B, "PICKS_QUEUE", qf), \
+                 patch.object(B, "APPROVED_PICKS", self.root / "approved.json"), \
+                 patch.object(B, "BOARD_LOG", self.root / "board_log.json"), \
+                 patch.object(B, "DATA_DIR", self.root), \
+                 patch.object(B, "TRIAL_PROPOSALS", self.root / "none.json"):
+                return B.run_board()
+
+        report = run(queue)
+        self.assertEqual(report["approved"], [], "the board approved a buy")
+        self.assertEqual([p["ticker"] for p in report["rejected"]], ["XYZ"],
+                         "un-enriched pick was not blocked")
+        enriched = dict(queue[0], data_source="EDGAR_XBRL",
+                        current_price=60.0, conservative_iv=100.0, margin_of_safety=0.40,
+                        fraud_result={"risk_level": "LOW", "recommendation": "CLEAR", "mscore": -2.5},
+                        mgmt_result={"category": "GOOD", "score": 70, "notes": []},
+                        moat_result={"moat_width": "WIDE", "score": 70, "gross_margin_avg": 0.4},
+                        scoring_suite={"piotroski": {"score": 7}, "altman": {"zone": "SAFE"},
+                                       "value_trap": {"verdict": "NOT A TRAP"}})
+        report = run([enriched])
+        self.assertEqual([p["ticker"] for p in report["eligible"]], ["XYZ"], report)
+        self.assertEqual(report["approved"], [])
 
     def test_run_pipeline_uses_the_loader_that_reads_the_producers_keys(self):
         import inspect

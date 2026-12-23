@@ -181,11 +181,12 @@ def sector_of(ticker: str, fe_ok: bool = True) -> Optional[str]:
 
 
 def fe_candidates() -> list[str]:
-    """Tickers the First Eagle board approved. FE has no order executor (no
-    fe_* module or manager path places its picks, checked 2026-12-23), so its
-    approvals were never bought; the trial is where they get the full process."""
+    """Tickers the First Eagle board passed its hard checks (fe_board.py
+    "eligible"; "approved" read too for files written by the old board). The
+    trial is where they get the full process before Jack sees them."""
     d = _load(FE_APPROVED_PATH, {})
-    rows = d.get("approved", []) if isinstance(d, dict) else d
+    rows = ((d.get("eligible") or []) + (d.get("ready_for_jack") or [])
+            + (d.get("approved") or [])) if isinstance(d, dict) else d
     return sorted({str(r.get("ticker", "")).upper() for r in rows if r.get("ticker")})
 
 
@@ -948,6 +949,7 @@ def record(batch: list[tuple[dict, Model, Optional[Fact]]]) -> None:
                           "value_per_share": c["value_per_share"], "upside": c["upside"],
                           "peer_median_upside": c.get("peer_median_upside"),
                           "factset_value_per_share": (c.get("factset") or {}).get("value_per_share"),
+                          "factset_status": (c.get("factset") or {}).get("status"),
                           "writeup": c.get("writeup"), "status": "awaiting_jack"})
     _save(CALLS_PATH, calls)
     _save(PROPOSALS_PATH, props)

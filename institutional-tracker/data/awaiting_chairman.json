@@ -1,0 +1,13 @@
+{
+  "note": "Built, tested and deliberately unscheduled until Jack says yes. wiring_audit.py exempts each from the orphan check until its date; after that it fails again.",
+  "modules": {
+    "fundamental_trial.py": {
+      "until": "2027-01-31",
+      "why": "First Eagle full-model trial (PR 123); Jack decides whether it runs monthly on the VM"
+    },
+    "fe_executor.py": {
+      "until": "2027-01-31",
+      "why": "First Eagle order step (PR 123); off until Jack arms it and opens the freeze for pod_fe"
+    }
+  }
+}
