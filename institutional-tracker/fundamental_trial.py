@@ -82,6 +82,11 @@ SECTORS: dict[str, dict] = {
         "discount_rate": 0.080,      # stage 2 only (per-share DCF of consensus FCF)
         "tickers": ["NNN", "O", "ADC", "EPRT", "FCPT", "VICI", "GLPI", "SPG",
                     "PLD", "PSA", "EXR", "WPC"],
+        "kill_criteria": [
+            "Occupancy falls below 97% (from 99%+ at net-lease peers)",
+            "A top-3 tenant misses rent or files for bankruptcy",
+            "FactSet consensus FCF (AFFO) per share is cut by more than 10%",
+        ],
         "drivers": [
             "Cap rate the REIT buys at versus its cost of capital (external growth)",
             "Occupancy and tenant credit (does the rent keep coming?)",
@@ -95,6 +100,11 @@ SECTORS: dict[str, dict] = {
         "discount_rate": 0.080,
         "tickers": ["PG", "KO", "PEP", "CL", "KMB", "GIS", "MDLZ", "HSY",
                     "KHC", "CHD", "CLX", "SJM"],
+        "kill_criteria": [
+            "Organic volume falls two quarters in a row while price rises (pricing power breaking)",
+            "Gross margin drops more than 2 points year on year",
+            "FactSet consensus FCF per share is cut by more than 10%",
+        ],
         "drivers": [
             "Volume versus price: can it keep raising prices without losing units?",
             "Gross margin: input costs against pricing power",
@@ -108,6 +118,11 @@ SECTORS: dict[str, dict] = {
         "discount_rate": 0.085,
         "tickers": ["LMT", "NOC", "GD", "RTX", "LHX", "HII", "TXT", "BWXT",
                     "CW", "TDG"],
+        "kill_criteria": [
+            "Backlog falls more than 10% from the entry quarter",
+            "A charge on a fixed-price program larger than one quarter's operating income",
+            "FactSet consensus FCF per share is cut by more than 10%",
+        ],
         "drivers": [
             "Backlog (remaining performance obligations) versus revenue",
             "Program margins: fixed-price contracts can lose money",
@@ -122,6 +137,11 @@ SECTORS: dict[str, dict] = {
         "model": "dcf",
         "discount_rate": 0.090,
         "tickers": [],
+        "kill_criteria": [
+            "Free cash flow falls more than 20% from the model's base",
+            "Net debt rises above 3x operating cash flow",
+            "FactSet consensus FCF per share is cut by more than 10%",
+        ],
         "drivers": [
             "Free cash flow and what drives it (read the 10-K's MD&A)",
             "Balance sheet: can it survive a bad year?",
@@ -133,6 +153,11 @@ SECTORS: dict[str, dict] = {
         "benchmark": "GDX",
         "model": "mining_nav",
         "tickers": ["NEM", "RGLD", "CDE", "HL", "SSRM", "FCX"],
+        "kill_criteria": [
+            "Reserves cut by more than 10% in the next technical report",
+            "All-in sustaining cost rises more than 15% above the model",
+            "Gold falls below the price the share price implied at entry",
+        ],
         "drivers": [
             "Reserves and mine life (from the S-K 1300 technical report)",
             "All-in sustaining cost per ounce against the metal price",
@@ -753,6 +778,10 @@ def render_writeup(c: dict, m: Model, price: Fact) -> str:
         "## Theses",
         *[f"{i}. {t}" for i, t in enumerate(m.theses, 1)],
         "",
+        "## What would prove us wrong (thesis-break exits)",
+        *[f"- {k}" for k in s.get("kill_criteria", [])],
+        "- Hard stop: price 25% below entry, whatever the reason",
+        "",
         "## Model",
         "| Item | Value | Source |",
         "|---|---|---|",
@@ -1038,6 +1067,50 @@ def factset_confirm(call: dict, entries: Optional[dict] = None,
             "all_traced": not untraced(facts)}
 
 
+# ── Monthly five (Jack, 2026-12-23) ──────────────────────────────────────────
+# First Eagle is the only active team and the long book. Each month: screen the
+# whole universe (cheap, scored calls), then pick about five names for the full
+# TBC write-up (FactSet consensus, drivers, theses, kill criteria) and buy only
+# those whose theses hold and whose model shows clear upside. Some months, none.
+MONTHLY_N = 5
+MONTHLY_PER_SECTOR = 2
+MONTHLY_RECOVER_DAYS = 90       # don't re-model a name inside a quarter
+_FS_RANK = {"CONFIRMED": 0, "CONTRARIAN": 1, "NEEDS_FACTSET": 2, "NOT_CONFIRMED": 3}
+
+
+def select_monthly(calls: list[dict], today: date, modeled: Optional[dict] = None,
+                   n: int = MONTHLY_N) -> list[dict]:
+    """The month's names for full models. Uses each ticker's latest screen call.
+    Order: FactSet-confirmed first, then contrarian, then unchecked, then the
+    rest; inside each, by upside (FactSet's if any, else the screen's
+    sector-relative upside). At most two per sector so all four get tested."""
+    modeled = modeled or {}
+    latest: dict[str, dict] = {}
+    for c in calls:
+        if c.get("upside") is None or c.get("status") != "OK":
+            continue
+        if c["ticker"] not in latest or c["date"] >= latest[c["ticker"]]["date"]:
+            latest[c["ticker"]] = c
+
+    def key(c):
+        fs = c.get("factset") or {}
+        rel = c["upside"] - (c.get("peer_median_upside") or 0.0)
+        return (_FS_RANK.get(fs.get("status"), 2), -(fs.get("upside", rel)))
+
+    out, per = [], {}
+    for c in sorted(latest.values(), key=key):
+        last = modeled.get(c["ticker"])
+        if last and (today - date.fromisoformat(last)).days < MONTHLY_RECOVER_DAYS:
+            continue
+        if c.get("screen_verdict") == "AVOID" or per.get(c["sector"], 0) >= MONTHLY_PER_SECTOR:
+            continue
+        per[c["sector"]] = per.get(c["sector"], 0) + 1
+        out.append(c)
+        if len(out) == n:
+            break
+    return out
+
+
 # ── Scoring every call ───────────────────────────────────────────────────────
 def score_calls(calls: list[dict], closes_fn: Callable = _yahoo_closes,
                 today: Optional[date] = None) -> int:
@@ -1110,6 +1183,8 @@ def main(argv=None) -> int:
     ap.add_argument("--sector", choices=sorted(SECTORS),
                     help="fe_other = First Eagle board approvals outside the 4 sectors")
     ap.add_argument("--dry-run", action="store_true", help="print, record nothing")
+    ap.add_argument("--monthly", action="store_true",
+                    help="list this month's names for full TBC models")
     ap.add_argument("--score", action="store_true")
     ap.add_argument("--report", action="store_true")
     a = ap.parse_args(argv)
@@ -1126,6 +1201,11 @@ def main(argv=None) -> int:
             pm = c.get("peer_median_upside")
             rel = f"(peers {pm:+.1%})" if pm is not None else ""
             print(f"{c['ticker']:6s} {c['sector']:8s} {c['status']:10s} {c['verdict']:6s} {up} {rel}")
+        return 0
+    if a.monthly:
+        for c in select_monthly(_load(CALLS_PATH, []), date.today()):
+            fs = (c.get("factset") or {}).get("status", "NEEDS_FACTSET")
+            print(f"{c['ticker']:6s} {c['sector']:8s} screen {c['upside']:+.1%}  FactSet: {fs}")
         return 0
     if a.score:
         calls = _load(CALLS_PATH, [])

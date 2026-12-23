@@ -283,6 +283,33 @@ class TestPipeline(unittest.TestCase):
         self.assertEqual(ft.sector_of("EOG"), "fe_other")
 
 
+class TestMonthly(unittest.TestCase):
+    def _c(self, t, sec, up, fs=None, sv="PASS", d="2026-12-23"):
+        c = {"ticker": t, "sector": sec, "upside": up, "status": "OK", "date": d,
+             "screen_verdict": sv, "peer_median_upside": 0.0}
+        if fs:
+            c["factset"] = {"status": fs[0], "upside": fs[1]}
+        return c
+
+    def test_picks_five_confirmed_first_two_per_sector_no_avoids(self):
+        calls = [self._c("A", "defense", 0.1, ("NOT_CONFIRMED", 0.13)),
+                 self._c("B", "defense", 0.3, ("CONFIRMED", 0.2)),
+                 self._c("C", "defense", 0.2, ("CONTRARIAN", 0.8)),
+                 self._c("D", "defense", 0.5),
+                 self._c("E", "reits", 0.4, sv="AVOID"),
+                 self._c("F", "reits", 0.1, ("CONTRARIAN", 0.5)),
+                 self._c("G", "staples", 0.05), self._c("H", "mining", -0.01),
+                 self._c("I", "staples", 0.02, d="2026-11-01")]
+        got = [c["ticker"] for c in ft.select_monthly(calls, date(2026, 12, 23))]
+        self.assertEqual(got, ["B", "C", "F", "G", "I"])
+        got = [c["ticker"] for c in ft.select_monthly(calls, date(2026, 12, 23),
+                                                       modeled={"B": "2026-12-01"})]
+        self.assertNotIn("B", got)
+
+    def test_writeup_lists_thesis_break_exits(self):
+        self.assertTrue(all(s.get("kill_criteria") for s in ft.SECTORS.values()))
+
+
 class TestScoring(unittest.TestCase):
     def test_score_starts_the_close_after_the_call(self):
         days = [(date(2026, 1, 1) + timedelta(days=i)).isoformat() for i in range(100)]
