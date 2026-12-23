@@ -6192,6 +6192,87 @@ class TestDuplicateLogicTeamRowsCollapse(unittest.TestCase):
         self.assertIn("lt_duplicates_superseded", seg)
 
 
+class TestAnUnfilledOrderIsNotAnAbsentPosition(unittest.TestCase):
+    """2026-11-20..23 on the VM: canary RED over a weekend. Each Manager run
+    checked only FILLED positions for SH, saw none (the market was shut), and
+    bought again: 26 runs, 26 queued SH buys, then 2 more at the open, 2,206
+    shares, 70% of the book at 14:39Z. risk_gate could not see them either:
+    its in-flight reservations live in process memory and every cron run is a
+    new process. Open broker orders are the reservation that survives a
+    process, so the gate and the hedge branch must count them.
+    """
+
+    class _O:
+        def __init__(self, sym, side, qty, limit=None, notional=None):
+            self.symbol, self.side, self.qty = sym, side, qty
+            self.limit_price, self.notional = limit, notional
+
+    class _Client:
+        def __init__(self, orders, positions=()):
+            self._orders, self._pos = orders, positions
+        def get_account(self):
+            class A: cash = 50000.0; portfolio_value = 100000.0
+            return A()
+        def get_all_positions(self):
+            return list(self._pos)
+        def get_orders(self, *a, **k):
+            return list(self._orders)
+
+    def setUp(self):
+        import risk_gate
+        self.G = risk_gate
+        risk_gate.clear_reservations()
+        self.addCleanup(risk_gate.clear_reservations)
+
+    def test_the_snapshot_carries_open_buys(self):
+        c = self._Client([self._O("SH", "buy", 73, limit=34.0),
+                          self._O("SH", "buy", 73, limit=34.0),
+                          self._O("KO", "sell", 5, limit=60.0)])
+        snap = self.G.snapshot(client=c, force=True)
+        self.assertEqual(snap["open_buys"]["SH"]["qty"], 146)
+        self.assertAlmostEqual(snap["open_buys"]["SH"]["cost"], 146 * 34.0)
+        self.assertNotIn("KO", snap["open_buys"], "a sell is not a pending entry")
+
+    def test_open_buys_count_as_in_flight_in_a_new_process(self):
+        c = self._Client([self._O("SH", "buy", 73, limit=34.0)])
+        snap = self.G.snapshot(client=c, force=True)
+        syms, cost = self.G._live_inflight(snap)
+        self.assertIn("SH", syms, "a queued order from an earlier run was invisible")
+        self.assertAlmostEqual(cost, 73 * 34.0)
+
+    def test_a_process_reservation_is_not_counted_twice(self):
+        c = self._Client([self._O("SH", "buy", 73, limit=34.0)])
+        snap = self.G.snapshot(client=c, force=True)
+        self.G.reserve("SH", 73 * 34.0)
+        _, cost = self.G._live_inflight(snap)
+        self.assertAlmostEqual(cost, 73 * 34.0)
+
+    def test_the_single_name_measure_includes_pending_shares(self):
+        c = self._Client([self._O("SH", "buy", 200, limit=34.0)])     # 6.8% queued
+        snap = self.G.snapshot(client=c, force=True)
+        v = self.G.position_pct_shadow("SH", "buy", 73, price=34.0, snap=snap)
+        self.assertIsNotNone(v, "queued 6.8% + 2.5% read as 2.5%")
+
+    def test_POISON_PILL_no_open_orders_changes_nothing(self):
+        snap = self.G.snapshot(client=self._Client([]), force=True)
+        self.assertEqual(snap["open_buys"], {})
+        self.assertEqual(self.G._live_inflight(snap), (set(), 0))
+
+    def test_an_unreadable_order_book_does_not_fail_the_snapshot(self):
+        c = self._Client([])
+        def boom(*a, **k): raise RuntimeError("orders endpoint down")
+        c.get_orders = boom
+        snap = self.G.snapshot(client=c, force=True)
+        self.assertIsNotNone(snap)
+        self.assertIsNone(snap["open_buys"], "unknown must not read as 'none open'")
+
+    def test_the_manager_hedge_checks_open_orders_too(self):
+        src = (Path(__file__).parent / "manager_agent.py").read_text()
+        i = src.index("[CANARY RED] Checking SH")
+        self.assertIn("open_buys", src[i:i + 2500],
+                      "the SH hedge still checks only filled positions")
+
+
 class TestLiveSnapshotsCarryPriceFeatures(unittest.TestCase):
     """The four price features were 100% NULL in every live snapshot row.
 
