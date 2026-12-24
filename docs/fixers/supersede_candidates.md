@@ -91,3 +91,23 @@ Backup before claim: VM `data/cit_implementation_queue.before-fixer-claim.<UTC s
 The PT-collision row's second half ("PROCESS_IMPROVEMENT unrouted") is not fixed: PT proposals go to
 `rd_pod_pending.json` → `rd_pod_board` → `rd_pod_approved.json`, and no executor reads
 `rd_pod_approved.json`. Whether R&D pod approvals should reach `board_dispatch` is a design call.
+
+## specialist-fixer-run 2026-12-24 (read-only checks on the VM, ~06:15-06:55Z; VM at 428e86a, deployed 2026-12-23T23:48Z, same as origin/main)
+
+| Row(s) | Premise | Check | Verdict |
+|---|---|---|---|
+| `PHM-*-PROD` STALE_CODE | VM runs old code | `deploy_stamp.json` sha 428e86a = origin/main | false, supersede |
+| `loop-sig-4fdba04d6b1d`, `loop-sig-481223f56aa2` (FE cron stale) | FE pipeline not running | `logs/fe_20261223.log` written 12-23 15:15Z; limit 73h | false, supersede |
+| `loop-sig-59899b98d9df` (ML drift cron stale) | drift job not running | `ml_feature_drift.log` 12-23 20:21Z | false, supersede |
+| `loop-sig-c83c20e19a7b` (EDGAR scraper stale) | scraper not running | `edgar_13f_20261223.log` 12-23 18:40Z | false, supersede |
+| ops disk rows | VM disk elevated | 78% of 9.7G used, 2.1G free | true, not a code fix |
+| risk `loop-sig-b92740cbf61d`, `LO-20261118201625-unexplained_loss`; wiring `LT-loss_no_attribution` | loss attribution stale | unchanged: a written attribution is a board/Chairman judgment | not a fixer row |
+| `loop-sig-f590f52eb1a1` (+ `-7f729b188e4b`, `-c908c7cdf23c`, `-3320b605c966`) EDGAR cache stale | FE fundamentals cache not refreshing | 784 of 901 files refreshed 12-23. 92 are >30d old: names that left the scan list. 90 of those left because the 13F `LIMIT 600` cut an 832-way tie by ticker spelling | true, cause fixed in the `claude/fixer-fe-20261224-funnel` PR |
+
+After the funnel fix, files of names that leave for a real reason (e.g. GOLD) still age, and
+`check_edgar_cache` alarms on ANY file over 30 days, so the alarm will not reach zero. PR #108 edits
+that function; it should count only names in the current scan list.
+
+Seen, not fixed: `historical_13f.db` stores `value_usd` at 1000x dollars (XOM = 162,750 per share), and
+name-based tickers merge different companies (`AAPL` holds rows priced $16 and $333, `ETHB` holds every
+iShares Inc fund). Rankings survive the first, not always the second.

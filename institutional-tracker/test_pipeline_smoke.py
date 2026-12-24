@@ -37805,6 +37805,7 @@ class TestKalshiReportNeverReachesAPublicRepo(unittest.TestCase):
                     patch.object(kp, "fetch_report", fetch or (lambda **k: "report")), \
                     patch.object(kp, "fetch_history", lambda **k: None), \
                     patch.object(kp, "fetch_pod_history", lambda **k: None), \
+                    patch.object(kp, "fetch_scoreboard", lambda **k: {}), \
                     patch.object(kp, "push", lambda r, t, e=None, k=None: pushed.append(t) or True), \
                     patch("sys.stdout", new_callable=io.StringIO):
                 return kp.main([]), pushed
@@ -37979,6 +37980,7 @@ class TestKalshiPnlIsRecordedLikeEveryOtherDesk(unittest.TestCase):
                     patch.object(kp, "fetch_report", lambda **k: "report"), \
                     patch.object(kp, "fetch_history", lambda **k: doc), \
                     patch.object(kp, "fetch_pod_history", lambda **k: None), \
+                    patch.object(kp, "fetch_scoreboard", lambda **k: {}), \
                     patch.object(kp, "push", lambda r, t, e=None, k=None: pushed.append(e) or True), \
                     patch("sys.stdout", new_callable=io.StringIO):
                 self.assertEqual(kp.main([]), 0)
@@ -38121,6 +38123,7 @@ class TestEveryPodPnlIsRecordedDaily(unittest.TestCase):
                     patch.object(kp, "fetch_report", lambda **k: calls.append(k) or "r"), \
                     patch.object(kp, "fetch_history", lambda **k: None), \
                     patch.object(kp, "fetch_pod_history", lambda **k: pods), \
+                    patch.object(kp, "fetch_scoreboard", lambda **k: {}), \
                     patch.object(kp, "push",
                                  lambda r, t, e=None, k=None: calls.append((set(e), k)) or True), \
                     patch("sys.stdout", new_callable=io.StringIO):
@@ -39985,6 +39988,15 @@ class TestFEDeepResearchReachesTheBoard(unittest.TestCase):
         self.assertIn("_check_research_library(", src)
         self.assertNotIn('.get("synthesis_date"', src)
 
+    def test_the_loader_exists_when_cron_runs_the_file_as_a_script(self):
+        """Found 2026-12-24: `if __name__ == "__main__": run_pipeline()` sat ABOVE
+        `def _check_research_library`, so under cron the name did not exist yet and
+        every VM run on disk logged "name '_check_research_library' is not defined"
+        and carried on with no research picks. Importing the module (what every test
+        above does) defines everything first, so they were all green."""
+        src = (Path(__file__).parent / "fe_pipeline.py").read_text(encoding="utf-8")
+        self.assertEqual(TestTheMainBlockRunsLast._late_names(src), [])
+
 
 
 class TestTheSyncCheckIsItselfWatched(unittest.TestCase):
@@ -40520,6 +40532,65 @@ class TestKalshiWeatherEdgeIsSafeAndShared(unittest.TestCase):
                                "reduce_only": False})
         perf = self.wx.paper_performance(market=lambda t: {"result": "yes"}, now=self.NOW)
         self.assertGreater(perf["all_time"]["total_usd"], 1.9)
+
+
+class TestTheMainBlockRunsLast(unittest.TestCase):
+    """A script's `if __name__ == "__main__":` block runs where it stands. Any
+    top-level def/assignment below it does not exist yet, so calling one is a
+    NameError in production and fine under import, which is how tests load it.
+    TestNoUndefinedModuleGlobals cannot see this: the name IS defined, later.
+
+    Found 2026-12-24 in fe_pipeline.py: the deep-research hand-off to the FE board
+    (restored 2026-11-19) had never once run under cron."""
+
+    ROOT = Path(__file__).parent
+    SKIP_PARTS = {"venv", ".venv", "__pycache__", "archive", "node_modules"}
+
+    @staticmethod
+    def _late_names(src):
+        """Names bound at top level after the __main__ block starts."""
+        import ast
+        seen, late = False, []
+        for n in ast.parse(src).body:
+            if isinstance(n, ast.If) and any(
+                    isinstance(c, ast.Name) and c.id == "__name__"
+                    for c in ast.walk(n.test)):
+                seen = True
+            elif seen and isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+                late.append(n.name)
+            elif seen and isinstance(n, (ast.Assign, ast.AnnAssign)):
+                targets = n.targets if isinstance(n, ast.Assign) else [n.target]
+                late.extend(c.id for t in targets for c in ast.walk(t)
+                            if isinstance(c, ast.Name))
+            elif seen and isinstance(n, (ast.Import, ast.ImportFrom)):
+                late.extend((a.asname or a.name) for a in n.names)
+        return late
+
+    def test_the_detector_catches_a_planted_late_definition(self):
+        pill = ("def run():\n    return helper()\n"
+                "if __name__ == '__main__':\n    run()\n"
+                "LIMIT = 3\n"
+                "def helper():\n    return LIMIT\n")
+        self.assertEqual(self._late_names(pill), ["LIMIT", "helper"])
+        clean = ("def helper():\n    return 1\n"
+                 "if __name__ == '__main__':\n    helper()\n")
+        self.assertEqual(self._late_names(clean), [])
+
+    def test_no_script_defines_names_below_its_main_block(self):
+        examined, found = 0, []
+        for p in sorted(self.ROOT.rglob("*.py")):
+            if self.SKIP_PARTS & set(p.relative_to(self.ROOT).parts):
+                continue
+            src = p.read_text(encoding="utf-8", errors="replace")
+            if "__main__" not in src:
+                continue
+            examined += 1
+            late = self._late_names(src)
+            if late:
+                found.append(f"{p.relative_to(self.ROOT)}: {', '.join(late)}")
+        self.assertGreater(examined, 100, f"only {examined} scripts examined")
+        self.assertEqual(found, [], "defined below the __main__ block, so missing "
+                         "when run as a script:\n  " + "\n  ".join(found))
 
 
 class TestNoUndefinedModuleGlobals(unittest.TestCase):
