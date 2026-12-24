@@ -91,3 +91,16 @@ Backup before claim: VM `data/cit_implementation_queue.before-fixer-claim.<UTC s
 The PT-collision row's second half ("PROCESS_IMPROVEMENT unrouted") is not fixed: PT proposals go to
 `rd_pod_pending.json` → `rd_pod_board` → `rd_pod_approved.json`, and no executor reads
 `rd_pod_approved.json`. Whether R&D pod approvals should reach `board_dispatch` is a design call.
+
+## specialist-fixer-run 2026-12-24 ~09:45Z (read-only checks on the VM; stamp 428e86a = origin/main)
+
+No code fix and nothing claimed. No open row was filed after `loop-sig-c83c20e19a7b` (12-23 19:30Z), and
+every open row in the six areas matches an open fixer PR or a recorded check. Checks that changed or were new:
+
+| Row(s) | Premise | Check | Verdict |
+|---|---|---|---|
+| research `loop-sig-f51982771719`, `COUNCIL-HR-etf_picks-20261123120002` | ETF pod produced 0 qualified picks | The pod health run on 12-23 15:30Z logged "[ETF] OK — 3 picks, 0 errors". `data/etf_board_meeting.json` 12-24 08:45Z: APPROVED, targets XLU, XLY, XLP; `etf_pod_orders.json` holds 3 BUYs. The bear/VIX>25 exit recorded in November no longer applies (VIX 15.7). `data/buy_pause.json` (12-23 11:05Z, "freeze all teams except First Eagle") stops the pod buying | false as written (it picks), supersede. The pod still deploys no capital, which is the Chairman's freeze, not a defect. The NaN-price crash is separate: PRs #128 and #129 |
+| no queue row: CIT ISS-8647 "10 ERROR lines — dominant: unclassified" (12-24 01:04Z) | new code errors | `grep ERROR` over the 12-23 and 12-24 VM logs finds 5 distinct lines, each in both `cron_20261223.log` and `run_20261223.log`: 4 are the `nested_probabilities_are_monotone` law reporting Kalshi quotes, 1 is a hedge order refused by the freeze | not a code defect. The scanner counts each line twice because both logs carry it |
+
+Merge state at 09:50Z: #128 and #129 fix the same ETF crash, so only one is needed (#128 conflicts with
+main, #129 does not). Fixer PRs that conflict with main: #64 #66 #67 #68 #74 #75 #76 #81 #92 #96 #109 #128.
