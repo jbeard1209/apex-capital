@@ -535,6 +535,38 @@ FE_VALUE_UNIVERSE = [
 ]
 
 
+def _widely_held_13f(db_path, target: int = 600, ceiling: int = 1000) -> list:
+    """The ~`target` most widely held 13F tickers (>= 5 institutions), most held first.
+
+    Everyone tied with the last name kept is kept too. Only 8 institutions are
+    tracked, so the count barely ranks: on 2026-12-24 a plain LIMIT 600 cut inside
+    an 832-way tie at 8 and SQLite filled it in reverse-alphabetical order, leaving
+    out every tied name from A to DOCS. `ceiling` bounds the scan's run time; if a
+    tie overruns it, dollars held in each institution's latest filing decide.
+    """
+    import sqlite3
+    con = sqlite3.connect(str(db_path))
+    try:
+        rows = con.execute(
+            "SELECT h.ticker, COUNT(DISTINCT h.institution) AS n, "
+            "SUM(CASE WHEN h.filing_date = l.latest THEN h.value_usd ELSE 0 END) AS v "
+            "FROM holdings h JOIN (SELECT institution, MAX(filing_date) AS latest "
+            "FROM holdings GROUP BY institution) l ON l.institution = h.institution "
+            "WHERE h.ticker != '' GROUP BY h.ticker HAVING n >= 5 "
+            "ORDER BY n DESC, v DESC, h.ticker"
+        ).fetchall()
+    finally:
+        con.close()
+    if len(rows) > target:
+        floor = rows[target - 1][1]
+        rows = [r for r in rows if r[1] >= floor]
+    if len(rows) > ceiling:
+        logger.warning(f"[Prescreen] 13F funnel: {len(rows)} names tie into the top "
+                       f"{target}; keeping the {ceiling} with the most dollars held")
+        rows = rows[:ceiling]
+    return [r[0] for r in rows]
+
+
 def prescreen_universe():
     """
     Pre-compute fraud scores for all tickers in all agent watchlists PLUS the broad
@@ -577,17 +609,9 @@ def prescreen_universe():
     # set: the most widely-held tickers from the 13F holdings DB (each held by >=5
     # institutions). These are liquid, real businesses — exactly where to hunt value.
     try:
-        import sqlite3 as _sql
         _db = BASE_DIR / "data" / "historical_13f.db"
         if _db.exists():
-            _c = _sql.connect(str(_db))
-            held = _c.execute(
-                "SELECT ticker FROM holdings WHERE ticker!='' "
-                "GROUP BY ticker HAVING COUNT(DISTINCT institution) >= 5 "
-                "ORDER BY COUNT(DISTINCT institution) DESC LIMIT 600"
-            ).fetchall()
-            _c.close()
-            all_tickers.update(t[0] for t in held if t[0])
+            all_tickers.update(_widely_held_13f(_db))
     except Exception as _he:
         logger.warning(f"[Prescreen] 13F funnel unavailable: {_he}")
 
