@@ -63,6 +63,12 @@ ETF_SYMBOLS = frozenset({
 })
 MIN_INSTITUTIONS_SIGNAL = 2           # Minimum institutions buying same stock to trigger buy
 STOP_LOSS_PCT          = 0.07         # 7% stop loss per position
+# Resting GTC stop at the broker for every holding (broker_stops.py), so a
+# stock still gets sold if every host is down. Wider than STOP_LOSS_PCT on
+# purpose: while the VM runs, the code's -7% exit fires first. OFF until Jack
+# chooses a level (open-bugs A5, 2026-12-24).
+BROKER_STOPS_ENABLED   = False
+BROKER_STOP_PCT        = 0.15
 TAKE_PROFIT_PCT        = 0.20         # 20% take profit per position
 MAX_OPEN_POSITIONS     = 20           # Max simultaneous open positions
                                       # TRIAL 2026-07-27 → review 2026-08-17: raised 15→20.

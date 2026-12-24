@@ -1,0 +1,180 @@
+"""
+broker_stops.py — resting "disaster" stop orders at the broker for every holding.
+
+Why (2026-12-24, open-bugs A5): every exit in the firm (main.py's -7% stop,
+take-profit, the 60-day sale, canary's -8%) is code that runs on the VM a few
+times a day. If the VM is down, nothing sells, however far a stock falls. A stop
+order resting AT ALPACA keeps working when every one of our hosts is off.
+
+Design:
+  * One GTC stop per holding, at BROKER_STOP_PCT from the average entry price
+    (sell-stop below a long, buy-stop above a short). It is wider than the
+    code's own -7% on purpose: while the VM is up, the code exits first and the
+    broker stop never fires; it only matters when the code cannot run.
+  * Our stops are recognised by their stamp source ("broker_stops"), which
+    order_ledger writes on every order. Nothing else is ever cancelled.
+  * A resting stop RESERVES the shares (Alpaca: held_for_orders), so every other
+    sell would fail "insufficient qty available". order_ledger therefore calls
+    release() before any other exit order on the same symbol; the next
+    refresh() re-places a stop for whatever is still held.
+  * Off by default (config.BROKER_STOPS_ENABLED). `--dry-run` (the default)
+    only prints the plan and sends nothing.
+
+Usage:
+  python3 broker_stops.py            # dry run: show what would be placed
+  python3 broker_stops.py --apply    # place/replace (needs BROKER_STOPS_ENABLED)
+"""
+import logging
+import sys
+from typing import List, Optional
+
+logger = logging.getLogger("broker_stops")
+
+SOURCE = "broker_stops"
+
+
+def _cfg():
+    try:
+        import config
+        return (bool(getattr(config, "BROKER_STOPS_ENABLED", False)),
+                float(getattr(config, "BROKER_STOP_PCT", 0.15)))
+    except Exception:
+        return False, 0.15
+
+
+def _f(v) -> Optional[float]:
+    try:
+        return float(v)
+    except (TypeError, ValueError):
+        return None
+
+
+def _side(o) -> str:
+    return str(getattr(o, "side", "")).lower()
+
+
+def is_ours(order) -> bool:
+    try:
+        import order_ledger
+        st = order_ledger.parse_stamp(getattr(order, "client_order_id", None))
+        return bool(st and st["source"] == SOURCE)
+    except Exception:
+        return False
+
+
+def plan(positions, open_orders, pct: float) -> List[dict]:
+    """Pure: what each holding needs. Sends nothing.
+
+    positions: broker position objects (symbol, qty, avg_entry_price, current_price).
+    open_orders: open broker orders (only ours are considered).
+    Returns one dict per holding with action in place / replace / ok / skip.
+    """
+    ours = {}
+    for o in open_orders or []:
+        if is_ours(o):
+            ours.setdefault(str(o.symbol).upper(), []).append(o)
+    out = []
+    for p in positions or []:
+        sym = str(getattr(p, "symbol", "")).upper()
+        qty = _f(getattr(p, "qty", None))
+        entry = _f(getattr(p, "avg_entry_price", None))
+        price = _f(getattr(p, "current_price", None))
+        row = {"symbol": sym, "qty": qty, "entry": entry, "price": price,
+               "existing": [str(o.id) for o in ours.get(sym, [])]}
+        if not qty or not entry or entry <= 0:
+            row.update(action="skip", reason="no qty or entry price")
+            out.append(row)
+            continue
+        long = qty > 0
+        stop = round(entry * (1 - pct) if long else entry * (1 + pct), 2)
+        row.update(side="sell" if long else "buy", stop_price=stop, abs_qty=abs(qty))
+        # A stop already through the market would fire at once: that is a sale
+        # decision, not insurance. The code's own -7% exit owns that case.
+        if price is not None and ((long and price <= stop) or (not long and price >= stop)):
+            row.update(action="skip", reason=f"price {price} already past stop {stop}")
+            out.append(row)
+            continue
+        cur = ours.get(sym, [])
+        if (len(cur) == 1 and _f(getattr(cur[0], "qty", None)) == abs(qty)
+                and _f(getattr(cur[0], "stop_price", None)) == stop
+                and row["side"] in _side(cur[0])):
+            row.update(action="ok")
+        else:
+            row.update(action="replace" if cur else "place")
+        out.append(row)
+    held = {r["symbol"] for r in out}
+    for sym, orders in ours.items():          # stop left on a stock we no longer hold
+        if sym not in held:
+            out.append({"symbol": sym, "action": "cancel", "existing": [str(o.id) for o in orders],
+                        "reason": "no longer held"})
+    return out
+
+
+def release(client, symbol: str) -> int:
+    """Cancel our resting stops on `symbol` so another exit can use the shares.
+    Never raises; returns how many were cancelled."""
+    n = 0
+    try:
+        from alpaca.trading.requests import GetOrdersRequest
+        from alpaca.trading.enums import QueryOrderStatus
+        orders = client.get_orders(GetOrdersRequest(status=QueryOrderStatus.OPEN,
+                                                     symbols=[str(symbol).upper()]))
+        for o in orders or []:
+            if is_ours(o):
+                client.cancel_order_by_id(o.id)
+                n += 1
+        if n:
+            import time
+            time.sleep(1)   # let the broker free the held shares before the sell lands
+    except Exception as e:
+        logger.warning(f"  [broker_stops] release({symbol}) failed: {e}")
+    return n
+
+
+def refresh(client, apply: bool = False) -> List[dict]:
+    enabled, pct = _cfg()
+    from alpaca.trading.requests import GetOrdersRequest, StopOrderRequest
+    from alpaca.trading.enums import QueryOrderStatus, OrderSide, TimeInForce
+    positions = client.get_all_positions()
+    orders = client.get_orders(GetOrdersRequest(status=QueryOrderStatus.OPEN, limit=500))
+    rows = plan(positions, orders, pct)
+    if not (apply and enabled):
+        return rows
+    for r in rows:
+        try:
+            if r["action"] in ("replace", "cancel"):
+                for oid in r["existing"]:
+                    client.cancel_order_by_id(oid)
+            if r["action"] in ("place", "replace"):
+                client.submit_order(StopOrderRequest(
+                    symbol=r["symbol"], qty=r["abs_qty"],
+                    side=OrderSide.SELL if r["side"] == "sell" else OrderSide.BUY,
+                    time_in_force=TimeInForce.GTC, stop_price=r["stop_price"]))
+                r["done"] = True
+        except Exception as e:
+            r["error"] = str(e)
+            logger.error(f"  [broker_stops] {r['symbol']} {r['action']} failed: {e}")
+    return rows
+
+
+def main(argv=None) -> int:
+    argv = sys.argv[1:] if argv is None else argv
+    logging.basicConfig(level=logging.INFO, format="%(message)s")
+    import config  # noqa: F401  (installs the order_ledger choke point)
+    from alpaca_trader import AlpacaTrader
+    enabled, pct = _cfg()
+    apply = "--apply" in argv
+    if apply and not enabled:
+        print("BROKER_STOPS_ENABLED is False in config.py: nothing sent.")
+        apply = False
+    rows = refresh(AlpacaTrader().client, apply=apply)
+    print(f"broker_stops {'APPLY' if apply else 'DRY RUN'}  pct={pct:.0%}  holdings={len(rows)}")
+    for r in rows:
+        print(f"  {r['symbol']:6} {r['action']:8} qty={r.get('abs_qty', '')} "
+              f"entry={r.get('entry')} now={r.get('price')} stop={r.get('stop_price', '')} "
+              f"{r.get('reason', '')}{' ERROR ' + r['error'] if r.get('error') else ''}")
+    return 1 if any(r.get("error") for r in rows) else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
