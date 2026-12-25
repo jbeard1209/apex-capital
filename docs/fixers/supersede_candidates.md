@@ -91,3 +91,13 @@ Backup before claim: VM `data/cit_implementation_queue.before-fixer-claim.<UTC s
 The PT-collision row's second half ("PROCESS_IMPROVEMENT unrouted") is not fixed: PT proposals go to
 `rd_pod_pending.json` → `rd_pod_board` → `rd_pod_approved.json`, and no executor reads
 `rd_pod_approved.json`. Whether R&D pod approvals should reach `board_dispatch` is a design call.
+
+## specialist-fixer-run 2026-12-25 ~13:00Z (read-only checks on the VM; stamp 428e86a = origin/main)
+
+No code fix and nothing claimed. The newest open row was queued 2026-12-24 20:19Z, and every open row in the
+six areas already has a fixer PR or a recorded check.
+
+| Row(s) | Premise | Check | Verdict |
+|---|---|---|---|
+| risk `loop-sig-018f54cc39f5` (`recorded_exits_are_executed`) | an XLK exit was recorded but never executed. PR #66's record says "do not supersede yet": the September XLK orders had aged out of the law's order window, so the profit or loss might be phantom | Asked the paper broker for each order by id (GET only), which does not depend on the window. Of 171 `sell_log` rows, 132 carry an `order_id`, and all 132 are `filled`. That includes all 10 XLK rows from 2026-09-22 to 2026-10-09; the 9 with a logged quantity match the filled quantity. The law reads HOLDS, 139 exits examined | false, supersede. The caveat is answered: no phantom XLK exit. Not covered: the 39 older rows with no `order_id`, which cannot be looked up this way |
+| wiring `PHM-*-PROD`, `loop-sig-560f1c2f7a96` (deploy drift) | VM runs stale code | md5 of all 252 tracked top-level `.py` files: VM = origin/main | false, supersede |
