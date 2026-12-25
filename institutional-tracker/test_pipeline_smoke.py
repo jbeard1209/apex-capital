@@ -26341,6 +26341,13 @@ class TestPodBudgetsAreBackedByCashAndFollowPerformance(unittest.TestCase):
         ok, why = self.P.can_trade("idle", "SPY", 1, 500.0, "long")
         self.assertFalse(ok, why)
 
+    def test_negative_equity_does_not_add_to_deployable_cash(self):
+        # M06 audit 2026-12-25: -floor_pct*equity ADDED cash when equity < 0.
+        r = self.P.rebalance_budgets(-1000.0, 5000.0, floor_pct=0.20, apply=False)
+        self.assertEqual(r["deployable_cash"], 5000.0)
+        r0 = self.P.rebalance_budgets(0.0, 5000.0, floor_pct=0.20, apply=False)
+        self.assertEqual(r["deployable_cash"], r0["deployable_cash"])
+
     def test_no_pod_takes_more_than_the_cap(self):
         w = self.P.performance_weights({"a": {"return": 5.0}, "b": {"return": 0.0},
                                         "c": {"return": 0.0}})

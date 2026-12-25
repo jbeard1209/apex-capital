@@ -901,7 +901,10 @@ def rebalance_budgets(broker_equity: float, broker_cash: float,
             floor_pct = 0.20
     data = _load()
     pods = data.get("pods") or {}
-    equity, cash = _f(broker_equity), _f(broker_cash)
+    # M06 2026-12-25: a negative equity made `- floor_pct * equity` ADD to the
+    # deployable cash (equity -1000, cash 5000 -> 5200). A blown-up account is
+    # the last time to hand the pods more to spend, so equity floors at 0.
+    equity, cash = max(0.0, _f(broker_equity)), _f(broker_cash)
     shorts = abs(_f(short_value))
     deployable = round(max(0.0, cash - shorts - floor_pct * equity), 2)
     perf = pod_performance(data)
