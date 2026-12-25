@@ -1956,6 +1956,62 @@ class TestBigBackupsAreCompressedAndRestorable(unittest.TestCase):
         self.assertGreaterEqual(bd.GZIP_MIN_BYTES, 1 << 20)
 
 
+class TestInlineFixBacksUpOnlyWhatItChanges(unittest.TestCase):
+    """2026-12-25: _try_inline_fix copied the target file before it knew whether
+    any pattern matched. The VM held 12,501 copies (352MB, +283 a day) of 71
+    scripts in data/backups/cit_inline while no applied fix was on record, and
+    nothing prunes that folder. A no-op must leave nothing; a real change must
+    still leave the exact pre-change bytes, or the reviewer cannot revert it."""
+
+    MAKEDIRS = {"evidence": "victim.py:2", "proposed_fix": "add a makedirs guard here"}
+    NONE_CHECK = {"evidence": "obj.run() at victim.py:2",
+                  "proposed_fix": "check that obj is not None first"}
+
+    def _run(self, source, finding, check):
+        import cit_director as cd
+        with tempfile.TemporaryDirectory() as d:
+            base = Path(d); data = base / "data"; data.mkdir()
+            victim = base / "victim.py"; victim.write_text(source)
+            with patch.object(cd, "BASE_DIR", base), patch.object(cd, "DATA_DIR", data):
+                result = cd._try_inline_fix(finding)
+                copies = list((data / "backups").rglob("*.bak"))
+                check(cd, result, victim, copies)
+
+    def test_no_matching_pattern_leaves_no_copy(self):
+        src = "x = 1\ny = 2\n"
+        findings = [
+            {"evidence": "victim.py:2", "proposed_fix": "rename this variable for clarity"},
+            self.MAKEDIRS,      # no open( in the file
+            self.NONE_CHECK,    # no obj. line in the file
+        ]
+
+        def check(cd, result, victim, copies):
+            self.assertFalse(result["applied"])
+            self.assertEqual(victim.read_text(), src)
+            self.assertEqual(copies, [])
+
+        for f in findings:
+            with self.subTest(fix=f["proposed_fix"]):
+                self._run(src, f, check)
+
+    def test_each_applied_fix_can_be_reverted_from_its_backup(self):
+        cases = [
+            ("import os\nf = open('a')\n", self.MAKEDIRS),
+            ("def go(obj):\n    obj.run()\n", self.NONE_CHECK),
+        ]
+        for src, f in cases:
+            def check(cd, result, victim, copies, src=src):
+                self.assertTrue(result["applied"])
+                self.assertNotEqual(victim.read_text(), src)
+                self.assertEqual([str(c) for c in copies], [result["backup"]])
+                self.assertEqual(copies[0].read_text(), src)
+                cd._revert_inline_fix(result)
+                self.assertEqual(victim.read_text(), src)
+
+            with self.subTest(fix=f["proposed_fix"]):
+                self._run(src, f, check)
+
+
 class TestChairmanQueueDedup(unittest.TestCase):
     """Chronic findings (CRO paralysis, stale-chairman-actions, ...) render a
     growing cycle/day count into their title every run. Dedup that compares
@@ -37805,6 +37861,7 @@ class TestKalshiReportNeverReachesAPublicRepo(unittest.TestCase):
                     patch.object(kp, "fetch_report", fetch or (lambda **k: "report")), \
                     patch.object(kp, "fetch_history", lambda **k: None), \
                     patch.object(kp, "fetch_pod_history", lambda **k: None), \
+                    patch.object(kp, "fetch_scoreboard", lambda **k: {}), \
                     patch.object(kp, "push", lambda r, t, e=None, k=None: pushed.append(t) or True), \
                     patch("sys.stdout", new_callable=io.StringIO):
                 return kp.main([]), pushed
@@ -37979,6 +38036,7 @@ class TestKalshiPnlIsRecordedLikeEveryOtherDesk(unittest.TestCase):
                     patch.object(kp, "fetch_report", lambda **k: "report"), \
                     patch.object(kp, "fetch_history", lambda **k: doc), \
                     patch.object(kp, "fetch_pod_history", lambda **k: None), \
+                    patch.object(kp, "fetch_scoreboard", lambda **k: {}), \
                     patch.object(kp, "push", lambda r, t, e=None, k=None: pushed.append(e) or True), \
                     patch("sys.stdout", new_callable=io.StringIO):
                 self.assertEqual(kp.main([]), 0)
@@ -38121,6 +38179,7 @@ class TestEveryPodPnlIsRecordedDaily(unittest.TestCase):
                     patch.object(kp, "fetch_report", lambda **k: calls.append(k) or "r"), \
                     patch.object(kp, "fetch_history", lambda **k: None), \
                     patch.object(kp, "fetch_pod_history", lambda **k: pods), \
+                    patch.object(kp, "fetch_scoreboard", lambda **k: {}), \
                     patch.object(kp, "push",
                                  lambda r, t, e=None, k=None: calls.append((set(e), k)) or True), \
                     patch("sys.stdout", new_callable=io.StringIO):

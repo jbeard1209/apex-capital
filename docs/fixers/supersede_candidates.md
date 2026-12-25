@@ -91,3 +91,20 @@ Backup before claim: VM `data/cit_implementation_queue.before-fixer-claim.<UTC s
 The PT-collision row's second half ("PROCESS_IMPROVEMENT unrouted") is not fixed: PT proposals go to
 `rd_pod_pending.json` → `rd_pod_board` → `rd_pod_approved.json`, and no executor reads
 `rd_pod_approved.json`. Whether R&D pod approvals should reach `board_dispatch` is a design call.
+
+## specialist-fixer-run 2026-12-25 (read-only checks on the VM, ~03:45-04:00Z; VM at 428e86a = origin/main)
+
+| Row(s) | Premise | Check | Verdict |
+|---|---|---|---|
+| `loop-sig-0fd24236addf`, `loop-sig-084f0ca3f3e9`, `loop-sig-ff9abac71121`, `loop-sig-bdd145a69e42` | ML drift monitor log stale | `logs/ml_feature_drift.log` written 2026-12-24 20:19Z | false, supersede. PR #86 stops the re-run loop. The job still compares nothing (0 historical rows), see PR #137 |
+| `loop-sig-52f253043d5e`, `loop-sig-f62730f2afd9`, `loop-sig-645a591b2892` (disk elevated) | disk filling up | `df -h /`: 79% of 9.7G (2.0G free), was 71% on 11-24 | TRUE, and partly a code fault, which earlier entries here missed. `data/backups/cit_inline` holds 12,501 files, 352M, about +283 files / 7.7M a day, from copies `_try_inline_fix` made before knowing whether it would change anything. Fixed in the PR that adds this entry |
+
+Still on the VM, and Jack's call to delete: the existing `data/backups/cit_inline` files (352M) and
+`data/historical_13f.before-two-sigma-cik.20261119201815.db` (162M). The fix stops growth; it frees nothing.
+`data/slow_gate_logs` (70M, about 171 logs) has no pruning that was found.
+
+**Defect found, not fixed:** `job-failure-921862b01fec` counts as "repeated" partly by accident. Line 1 of
+`logs/pick_gate_trial.log` is an old undated FileNotFoundError traceback, and that log has no timestamps, so
+`job_failure_monitor` dates it by file mtime, which is today on every daily run. Until the log is trimmed or the
+monitor stops dating undated lines by mtime, any single FileNotFoundError elsewhere becomes "repeated". Replayed
+on copied logs. The data_integrity crash of 2026-12-23 in the same row is real and is what PR #137 fixes.

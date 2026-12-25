@@ -1456,8 +1456,14 @@ def _try_inline_fix(finding: dict) -> dict:
     try:
         original = target.read_text()
         backup_path = DATA_DIR / "backups" / "cit_inline" / f"{fname}.{datetime.now().strftime('%Y%m%d_%H%M%S')}.bak"
-        backup_path.parent.mkdir(parents=True, exist_ok=True)
-        shutil.copy2(target, backup_path)
+
+        def _write_with_backup(new_text: str) -> None:
+            # Copy only when about to change the file. Copying up front left
+            # 12,501 copies (352MB) on the VM by 2026-12-25, with no applied fix
+            # on record, and nothing prunes this folder.
+            backup_path.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(target, backup_path)
+            target.write_text(new_text)
 
         # Pattern: makedirs guard
         if "makedirs" in fix_text.lower() and "open(" in original:
@@ -1475,7 +1481,7 @@ def _try_inline_fix(finding: dict) -> dict:
                         content = "".join(lines)
                         if "import os" not in content:
                             content = "import os\n" + content
-                        target.write_text(content)
+                        _write_with_backup(content)
                         return {"applied": True, "file": str(target.name), "change": f"makedirs guard at line {lineno}", "backup": str(backup_path)}
 
         # Pattern: None-check before attribute access
@@ -1489,7 +1495,7 @@ def _try_inline_fix(finding: dict) -> dict:
                     1,
                 )
                 if new_content != original:
-                    target.write_text(new_content)
+                    _write_with_backup(new_content)
                     return {"applied": True, "file": str(target.name), "change": f"None-check guard for {var}", "backup": str(backup_path)}
 
     except Exception as _e:
