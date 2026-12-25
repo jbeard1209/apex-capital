@@ -168,7 +168,7 @@ def _chunks_by_line_date(lines: list[str], default_day):
     Chairman each morning after the 07:00 run touched the file. Undated lines
     (traceback bodies) belong to the last dated line above them; lines before
     the first timestamp go with the first one. A log with no timestamps at all
-    keeps the old mtime behaviour, which is the only evidence it has."""
+    is dated by _date_untimed_failures, from what earlier scans saw in it."""
     out: list = []
     cur_day, cur, lead = None, [], []
     for line in lines:
@@ -191,9 +191,46 @@ def _chunks_by_line_date(lines: list[str], default_day):
     return out
 
 
+def _date_untimed_failures(path: Path, msgs: list[str], day, seen: dict) -> list:
+    """[(day, msg)] for an undated log whose lines carry no timestamps.
+
+    2026-12-25: line 1 of pick_gate_trial.log is a months-old crash, and the job
+    appends one clean line a day. Dating the log by mtime moved that crash to
+    "today" every day, so any single unrelated FileNotFoundError became a
+    failure REPEATED on a NEW day, and re-alerted. A failure is as old as the
+    first scan that saw it, so remember, per log, how many failures each day
+    added. The first sighting still uses mtime, the only evidence there is.
+
+    Only an append keeps history. If the bytes seen last time are not still the
+    start of the file, or the same bytes were written again (`>` rather than
+    `>>`), the content is new and is dated by mtime. One case is not told apart:
+    a `>` job whose output begins with ALL of its previous output."""
+    try:
+        data, mtime = path.read_bytes(), path.stat().st_mtime
+    except OSError:
+        return [(day, m) for m in msgs]
+    if len(data) > MAX_LOG_BYTES:       # only a tail was scanned; cannot count
+        return [(day, m) for m in msgs]
+    old = seen.get(path.name) or {}
+    size = old.get("size", 0)
+    appended = (0 < size <= len(data)
+                and hashlib.sha1(data[:size]).hexdigest() == old.get("sha1")
+                and (size < len(data) or mtime == old.get("mtime")))
+    days = list(old["days"])[:len(msgs)] if appended else []
+    days += [day.isoformat()] * (len(msgs) - len(days))
+    seen[path.name] = {"size": len(data), "sha1": hashlib.sha1(data).hexdigest(),
+                       "mtime": mtime, "days": days}
+    return [(datetime.strptime(d, "%Y-%m-%d").date(), m) for d, m in zip(days, msgs)]
+
+
 def scan_logs(log_dir: Path = LOG_DIR, now: datetime | None = None,
-              window_days: int = WINDOW_DAYS) -> tuple[dict, int]:
-    """→ ({sig: {"jobs", "days", "count", "sample"}}, n_logs_examined)."""
+              window_days: int = WINDOW_DAYS,
+              seen: dict | None = None) -> tuple[dict, int]:
+    """→ ({sig: {"jobs", "days", "count", "sample"}}, n_logs_examined).
+
+    `seen` is the memory _date_untimed_failures needs between runs; it is updated
+    in place. Without it an untimestamped log is dated by mtime."""
+    seen = {} if seen is None else seen
     now = now or datetime.now()
     cutoff = (now - timedelta(days=window_days - 1)).date()
     found: dict = {}
@@ -206,18 +243,24 @@ def scan_logs(log_dir: Path = LOG_DIR, now: datetime | None = None,
             continue
         n += 1
         lines = _read(path)
-        chunks = ([(day, lines)] if _DATED.match(path.name)
-                  else _chunks_by_line_date(lines, day))
-        for cday, clines in chunks:
+        if _DATED.match(path.name):
+            dated = [(day, m) for m in extract_failures(lines)]
+        elif any(_LINE_DATE.match(ln) for ln in lines):
+            dated = [(cday, m) for cday, clines in _chunks_by_line_date(lines, day)
+                     for m in extract_failures(clines)]
+        else:
+            dated = _date_untimed_failures(path, extract_failures(lines), day, seen)
+        for cday, msg in dated:
             if cday < cutoff:
                 continue
-            for msg in extract_failures(clines):
-                sig = signature_of(msg)
-                rec = found.setdefault(sig, {"jobs": set(), "days": set(),
-                                             "count": 0, "sample": msg[:300]})
-                rec["jobs"].add(job)
-                rec["days"].add(cday.isoformat())
-                rec["count"] += 1
+            sig = signature_of(msg)
+            rec = found.setdefault(sig, {"jobs": set(), "days": set(),
+                                         "count": 0, "sample": msg[:300]})
+            rec["jobs"].add(job)
+            rec["days"].add(cday.isoformat())
+            rec["count"] += 1
+    for name in [k for k in seen if not (log_dir / k).exists()]:
+        del seen[name]
     return found, n
 
 
@@ -311,7 +354,7 @@ def run(write: bool = True, log_dir: Path = LOG_DIR, now: datetime | None = None
         baseline: bool = False) -> dict:
     now = now or datetime.now()
     state = _load_state()
-    found, n_logs = scan_logs(log_dir, now)
+    found, n_logs = scan_logs(log_dir, now, seen=state.setdefault("untimed_logs", {}))
     found.update(scan_status_files(state))
 
     failures = []

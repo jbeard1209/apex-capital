@@ -1387,6 +1387,56 @@ class TestJobFailureMonitorCatchesSwallowedCrashes(unittest.TestCase):
         self.assertIs(written["ok"], True)
         self.assertEqual(written["n_known"], 1)
 
+    # ── undated logs with no timestamps (pick_gate_trial.log, 2026-12-24) ─────
+    _TB = ("Traceback (most recent call last):\n  File \"x.py\", line 1, in <module>\n"
+           "    f()\nFileNotFoundError: [Errno 2] No such file: 'x.json'\n")
+
+    def _undated_days(self, steps):
+        """steps: [(day, mode, text)]. Write logs/quiet_job.log as a cron job
+        would on each day ('a' = `>>`, 'w' = `>`), run the monitor after each
+        write, and return the days it holds for the failure after every run."""
+        import job_failure_monitor as jfm
+        out = []
+        with tempfile.TemporaryDirectory() as d:
+            logs = Path(d) / "logs"; logs.mkdir()
+            p = logs / "quiet_job.log"
+            with patch.object(jfm, "STATUS_FILE_NAMES", {}), \
+                 patch.object(jfm, "STATE_PATH", Path(d) / "s.json"), \
+                 patch.object(jfm, "REPORT_PATH", Path(d) / "r.json"), \
+                 patch.object(jfm, "_file_proposal", lambda f: None), \
+                 patch.object(jfm, "_email", lambda due: True):
+                for day, mode, text in steps:
+                    now = datetime(2026, 12, day, 13, 0)
+                    with open(p, mode) as fh:
+                        fh.write(text)
+                    os.utime(p, (now.timestamp(), now.timestamp()))
+                    rep = jfm.run(log_dir=logs, now=now + timedelta(minutes=40))
+                    out.append(rep["failures"][0]["days"] if rep["failures"] else [])
+        return out
+
+    def test_an_old_crash_in_an_untimestamped_log_keeps_its_day(self):
+        """Line 1 of the VM's pick_gate_trial.log is a months-old crash; every
+        later run appends one clean line. mtime re-dated the crash to 'today'
+        each day, so it kept counting as a failure on a NEW day."""
+        clean = "Trial no longer ACTIVE (REVIEWED) - nothing to review.\n"
+        days = self._undated_days([(21, "a", self._TB), (22, "a", clean), (23, "a", clean),
+                                   (24, "a", clean), (25, "a", clean)])
+        self.assertEqual(days[:4], [["2026-12-21"]] * 4)
+        self.assertEqual(days[4], [], "it ages out of the window like any other failure")
+
+    def test_a_job_still_crashing_into_an_untimestamped_log_is_still_repeated(self):
+        for mode in ("a", "w"):     # `>>` appends; `>` rewrites identical bytes
+            with self.subTest(mode=mode):
+                days = self._undated_days([(22, "a", self._TB), (23, mode, self._TB)])
+                self.assertIn("2026-12-23", days[1])
+        appended = self._undated_days([(22, "a", self._TB), (23, "a", self._TB)])
+        self.assertEqual(appended[1], ["2026-12-22", "2026-12-23"])
+
+    def test_a_traceback_caught_half_written_is_dated_when_it_finishes(self):
+        head, tail = self._TB[:60], self._TB[60:]
+        days = self._undated_days([(22, "a", head), (23, "a", tail)])
+        self.assertEqual(days, [[], ["2026-12-23"]])
+
     def test_monitor_and_vote_status_are_watched_and_scheduled(self):
         import freshness_sentinel as fs
         for rel in ("data/board_vote_status.json", "data/job_failure_report.json"):
@@ -37979,6 +38029,7 @@ class TestKalshiPnlIsRecordedLikeEveryOtherDesk(unittest.TestCase):
                     patch.object(kp, "fetch_report", lambda **k: "report"), \
                     patch.object(kp, "fetch_history", lambda **k: doc), \
                     patch.object(kp, "fetch_pod_history", lambda **k: None), \
+                    patch.object(kp, "fetch_scoreboard", lambda **k: {}), \
                     patch.object(kp, "push", lambda r, t, e=None, k=None: pushed.append(e) or True), \
                     patch("sys.stdout", new_callable=io.StringIO):
                 self.assertEqual(kp.main([]), 0)

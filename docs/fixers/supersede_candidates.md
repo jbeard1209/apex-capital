@@ -91,3 +91,15 @@ Backup before claim: VM `data/cit_implementation_queue.before-fixer-claim.<UTC s
 The PT-collision row's second half ("PROCESS_IMPROVEMENT unrouted") is not fixed: PT proposals go to
 `rd_pod_pending.json` → `rd_pod_board` → `rd_pod_approved.json`, and no executor reads
 `rd_pod_approved.json`. Whether R&D pod approvals should reach `board_dispatch` is a design call.
+
+## specialist-fixer-run 2026-12-25 ~06:45Z (read-only checks on the VM; VM at 428e86a = origin/main)
+
+Nothing claimed and no queue row changed. No row was filed after `loop-sig-2733dd4cbc6c` (12-24 20:19Z), and every
+open row in the six areas is in an open fixer PR or covered by a recorded check, by id or as a member of a group
+(the June `zero_picks` copies, the `PHM-*-PROD` rows, the `Sweep: N finding(s)` loop rows).
+
+**Fixed on `claude/fixer-ops-20261225-undated`:** the undated-log defect the 2026-12-25 ~03:45Z run recorded in PR #138.
+`job_failure_monitor` dated a log with no timestamps by mtime, so the months-old crash on line 1 of
+`logs/pick_gate_trial.log` moved to "today" on every daily run. This is the second cause of
+`job-failure-921862b01fec`; the first (the real 2026-12-23 data_integrity crash) is PR #137. That row is already
+`pr_open` against #137 and was left as it is.
