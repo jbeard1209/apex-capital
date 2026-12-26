@@ -41102,6 +41102,22 @@ class TestBackupsKeepHistoriesAndGoodSnapshots(unittest.TestCase):
         self.assertTrue(all((b / d / "_manifest.json").exists() for d in left))
 
 
+    def test_same_day_reruns_do_not_evict_older_days(self):
+        """G7. Three hand runs on Dec 25 evicted the dailies, so the oldest
+        backup was 25 h old. Keep the newest snapshot of each of the last
+        MAX_BACKUPS days, not the last MAX_BACKUPS runs."""
+        b = self.data / "backups"
+        b.mkdir()
+        for d in ("2026-12-23_030000", "2026-12-24_030000", "2026-12-25_030000",
+                  "2026-12-25_180000", "2026-12-25_190000"):
+            (b / d).mkdir(); (b / d / "_manifest.json").write_text("{}")
+        r = self.bd.run_backup(quiet=True)
+        left = sorted(d.name for d in b.iterdir())
+        self.assertEqual(len(left), 3, left)
+        self.assertIn("2026-12-24_030000", left)   # the older day survives
+        self.assertIn("2026-12-25_190000", left)   # newest of its day
+        self.assertIn(r["backup_timestamp"], left)
+
 class TestACrashedGateStillHoldsTheFreeze(unittest.TestCase):
     """F5. risk_gate.check catches every exception and returned
     ALLOW_UNVERIFIED, and its try covers the exit test and the pause test. So
