@@ -6,7 +6,7 @@
 # Run automatically at the end of the daily pipeline (main.py Step 12+)
 # or manually at any time.
 #
-# Retention policy: keeps the last MAX_BACKUPS (3) snapshots, then prunes oldest.
+# Retention policy: keeps the newest snapshot of each of the last MAX_BACKUPS (3) days.
 #
 # Usage:
 #   python3 backup_data.py              # backup and prune
@@ -134,7 +134,7 @@ def prune_cit_inline(now=None, keep_days: int = CIT_INLINE_KEEP_DAYS) -> list:
 def run_backup(quiet: bool = False) -> dict:
     """
     Create a timestamped snapshot of data/ in data/backups/YYYY-MM-DD_HHMMSS/.
-    Prunes backups older than MAX_BACKUPS days.
+    Keeps the newest complete snapshot of each of the last MAX_BACKUPS days.
     Returns a dict with backup metadata.
     """
     BACKUP_DIR.mkdir(parents=True, exist_ok=True)
@@ -189,13 +189,23 @@ def run_backup(quiet: bool = False) -> dict:
         pruned.append(broken.name)
         if not quiet:
             logger.info(f"  🗑  Removed incomplete backup: {broken.name}")
-    all_backups = [d for d in _snapshots() if _is_complete(d)]
-    while len(all_backups) > MAX_BACKUPS:
-        oldest = all_backups.pop(0)
-        shutil.rmtree(oldest)
-        pruned.append(oldest.name)
+    # Keep the newest complete snapshot of each of the last MAX_BACKUPS
+    # DAYS, not the last MAX_BACKUPS runs. On 2026-12-25 three hand runs
+    # evicted the dailies and the oldest backup left was 25 h old (G7). Same
+    # disk budget: still at most MAX_BACKUPS snapshots.
+    keep = set()
+    days = set()
+    for d in reversed([d for d in _snapshots() if _is_complete(d)]):
+        day = d.name[:10]
+        if day not in days and len(days) < MAX_BACKUPS:
+            days.add(day)
+            keep.add(d.name)
+    keep.add(dest.name)
+    for old in [d for d in _snapshots() if d.name not in keep]:
+        shutil.rmtree(old)
+        pruned.append(old.name)
         if not quiet:
-            logger.info(f"  🗑  Pruned old backup: {oldest.name}")
+            logger.info(f"  🗑  Pruned old backup: {old.name}")
 
     try:
         _cit = prune_cit_inline()

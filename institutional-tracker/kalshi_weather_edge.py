@@ -1092,7 +1092,13 @@ def health(now=None):
                     " (cron: hourly at :20); check the VM crontab"})
     live, why = armed()
     if armed_intent and not live:
-        out.append({"kind": "WEATHER_ARMED_BUT_PAPER", "severity": "CRITICAL",
+        # The copier's halt file is a gate of this strategy too, and the
+        # Chairman chose to keep it (2026-12-22, "Stop Kalshi trading"), so
+        # paper is the decision, not a fault: digest, not a page (11 CRITICAL
+        # emails in the week to 12-26). The manager reports the halt itself.
+        stopped = ct.HALT_FILE.exists()
+        out.append({"kind": "WEATHER_ARMED_BUT_PAPER",
+                    "severity": "MEDIUM" if stopped else "CRITICAL",
                     "detail": f"weather-edge is armed but trading on paper because: {why}"})
     due = ct._parse_ts(AUTO_ARM_AT)
     a = ct._read_json(AUTO_ARM_FILE, {})

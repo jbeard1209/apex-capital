@@ -1,0 +1,3528 @@
+{
+"_about": "Team of every lot opened 2026-03-23..2026-12-24, from the 12-26 trade trace (docs/audit/2026-12-26-trade-trace.md, -lots.csv, -trace.py). Keyed by the Alpaca id of the order that opened the lot; value = [team, confidence, symbol, opened]. scoreboard.py reads it first, ahead of the order ledger, because the ledger's pod1_rd tag also held ReviewAgent picks (G13/H4). Edit only by re-running the trace; test_pipeline_smoke pins it to the lots CSV.",
+"built": "2026-12-26",
+"orders": {
+"b6c9c255-4438-4d1a-85e7-e48ce19be72d": [
+"Unknown",
+"unknown",
+"DIS",
+"2026-03-23"
+],
+"e64c2918-bfdd-4342-8b40-f2db497c9c37": [
+"Unknown",
+"unknown",
+"DIS",
+"2026-03-23"
+],
+"458cfe65-03d4-427b-8efd-c3f77965c41a": [
+"Unknown",
+"unknown",
+"BA",
+"2026-04-02"
+],
+"46220e77-bbbb-4b4a-94ae-c0c2a2b0bf61": [
+"SH hedge",
+"proven",
+"SH",
+"2026-04-02"
+],
+"13a19175-f90d-43a5-a11c-9bf178375086": [
+"Unknown",
+"unknown",
+"NVDA",
+"2026-04-06"
+],
+"766dcc84-b5b2-43a3-b407-50a81493a2fb": [
+"Unknown",
+"unknown",
+"AVGO",
+"2026-04-06"
+],
+"8470411d-107d-4289-9418-aaebb5c2cf5d": [
+"Unknown",
+"unknown",
+"AMD",
+"2026-04-06"
+],
+"a7bddf87-f6e2-473e-bf8f-7cb9c798e704": [
+"Unknown",
+"unknown",
+"MRVL",
+"2026-04-06"
+],
+"c5d6653f-cae3-498f-b36c-c50ab537b7d6": [
+"Unknown",
+"unknown",
+"DIS",
+"2026-05-05"
+],
+"1675ddde-48e8-4cfd-a746-819f37df486e": [
+"Manager's own picks",
+"proven",
+"APD",
+"2026-05-06"
+],
+"2cb7a2c4-77e4-429a-85cb-d4f112f28c26": [
+"Manager's own picks",
+"proven",
+"LLY",
+"2026-05-06"
+],
+"412d2eac-ebc8-4086-8bb5-54927172a505": [
+"Manager's own picks",
+"proven",
+"LLY",
+"2026-05-06"
+],
+"4a081244-951b-4959-a77a-597163d50745": [
+"SH hedge",
+"proven",
+"SH",
+"2026-05-06"
+],
+"55d92bdd-4c06-4f7c-b838-20441a40a4ed": [
+"Manager's own picks",
+"proven",
+"GS",
+"2026-05-06"
+],
+"5d867e2a-4e70-4353-9ce1-6b70eb33f7fa": [
+"Manager's own picks",
+"proven",
+"GS",
+"2026-05-06"
+],
+"601cb107-cb0c-4507-bb96-368c6801ed2e": [
+"Manager's own picks",
+"proven",
+"AVGO",
+"2026-05-06"
+],
+"614a8a6d-eea5-4c96-a6cf-5a33fa5f8915": [
+"Manager's own picks",
+"proven",
+"GS",
+"2026-05-06"
+],
+"62c98a19-4068-45e5-aa3b-faeb6cac274d": [
+"SH hedge",
+"proven",
+"SH",
+"2026-05-06"
+],
+"63a68a47-8419-4f85-957c-6a74cf72c316": [
+"Manager's own picks",
+"proven",
+"APD",
+"2026-05-06"
+],
+"65eb72ad-1505-4ee6-8d72-5474f34eee01": [
+"Manager's own picks",
+"proven",
+"NEE",
+"2026-05-06"
+],
+"67606fca-47b4-42db-8ec1-507abce51f71": [
+"Manager's own picks",
+"proven",
+"AVGO",
+"2026-05-06"
+],
+"682b3a21-f6f6-47c3-ab83-ea267d35b29d": [
+"SH hedge",
+"proven",
+"SH",
+"2026-05-06"
+],
+"7d6499d6-6004-4ea2-99a2-ea6d6f9a2012": [
+"Manager's own picks",
+"proven",
+"APD",
+"2026-05-06"
+],
+"a6446e97-ed90-46e2-805e-0abfaaefbb25": [
+"Manager's own picks",
+"proven",
+"GS",
+"2026-05-06"
+],
+"b2db06a8-2e2b-497a-b46e-80a08752e038": [
+"Manager's own picks",
+"proven",
+"NEE",
+"2026-05-06"
+],
+"c755cc06-df09-4d6c-be90-b0bd0583b112": [
+"SH hedge",
+"proven",
+"SH",
+"2026-05-06"
+],
+"cf336cdd-e1fe-45eb-8291-59533ea2f1d5": [
+"Manager's own picks",
+"proven",
+"AVGO",
+"2026-05-06"
+],
+"d062f42c-8786-4901-8d0a-08af9f7cc541": [
+"Manager's own picks",
+"proven",
+"AVGO",
+"2026-05-06"
+],
+"daeca4b1-585d-40aa-b018-931d7d69c449": [
+"Manager's own picks",
+"proven",
+"NEE",
+"2026-05-06"
+],
+"dc0a5b50-d1b6-4eae-9c5b-73ade3d949af": [
+"Manager's own picks",
+"proven",
+"APD",
+"2026-05-06"
+],
+"df51df91-ab3b-4fae-96b8-c52323523f9c": [
+"Manager's own picks",
+"proven",
+"LLY",
+"2026-05-06"
+],
+"dfeaa022-548f-48d5-aebf-cd24e12d4201": [
+"Manager's own picks",
+"proven",
+"LLY",
+"2026-05-06"
+],
+"f5183182-b49f-4cc1-970e-e508e6893c1b": [
+"SH hedge",
+"proven",
+"SH",
+"2026-05-06"
+],
+"f81be5a5-cab4-4cd7-82e0-bd6b7f263735": [
+"Manager's own picks",
+"proven",
+"NEE",
+"2026-05-06"
+],
+"1271d9d8-28be-45ae-8039-bbe77da09f7b": [
+"Unknown",
+"unknown",
+"COST",
+"2026-05-07"
+],
+"3058b8ec-853f-4dee-94b2-b37c14eaa618": [
+"Unknown",
+"unknown",
+"UNP",
+"2026-05-07"
+],
+"32f1de48-c5ea-4152-9385-26b921faa4ed": [
+"R&D",
+"likely",
+"ETN",
+"2026-05-07"
+],
+"34be5ac8-8d0e-42a7-8955-4d4207856723": [
+"Unknown",
+"unknown",
+"SBUX",
+"2026-05-07"
+],
+"3e148aee-867f-4f28-99ac-571aef42b10a": [
+"Unknown",
+"unknown",
+"JPM",
+"2026-05-07"
+],
+"703d7d88-dfc8-4241-82f1-ee21d7a3a813": [
+"Unknown",
+"unknown",
+"TSLA",
+"2026-05-07"
+],
+"9218803b-38d2-479a-a196-bc586653694a": [
+"Unknown",
+"unknown",
+"GE",
+"2026-05-07"
+],
+"b25e9477-efc0-4be0-8be6-142cab642b51": [
+"Unknown",
+"unknown",
+"KO",
+"2026-05-07"
+],
+"c53be5e2-3ef3-4afa-be44-842a8fcb2a09": [
+"SH hedge",
+"proven",
+"SH",
+"2026-05-07"
+],
+"e5cb5c80-a88e-4598-8445-25337322181a": [
+"Unknown",
+"unknown",
+"ARM",
+"2026-05-07"
+],
+"a700c7f5-f6a0-4b5c-9de1-1ff3a763d4e7": [
+"Unknown",
+"unknown",
+"XLE",
+"2026-05-15"
+],
+"8f6c6e25-d0eb-414e-bbf3-465bc5f865b5": [
+"Unknown",
+"unknown",
+"XLK",
+"2026-05-18"
+],
+"980690ad-9506-4957-9cb5-ee2c84681e65": [
+"Unknown",
+"unknown",
+"QQQ",
+"2026-05-18"
+],
+"e1f79101-b552-46d0-a4a5-b1282360b8a8": [
+"Unknown",
+"unknown",
+"BA",
+"2026-05-18"
+],
+"656e3d4a-0c9b-4a65-9931-0876fa580825": [
+"Unknown",
+"unknown",
+"QQQ",
+"2026-05-26"
+],
+"a623b6d8-350b-4e28-aa55-60f0f3688361": [
+"Unknown",
+"unknown",
+"XLY",
+"2026-05-26"
+],
+"63939e02-7f19-47cb-9e14-89246b7ff1bb": [
+"Unknown",
+"unknown",
+"XLF",
+"2026-05-27"
+],
+"830507fc-3199-47a4-bc0e-7187823244e3": [
+"SH hedge",
+"proven",
+"SH",
+"2026-05-27"
+],
+"8666c79d-69ca-45c4-a46c-1c55d3d5ffb4": [
+"Unknown",
+"unknown",
+"XLE",
+"2026-05-27"
+],
+"3d785765-fc10-4386-91d0-fae0a83e20b9": [
+"SH hedge",
+"proven",
+"SH",
+"2026-05-28"
+],
+"4955f465-9ddf-42fc-b5ad-25225bfd4f18": [
+"SH hedge",
+"proven",
+"SH",
+"2026-05-28"
+],
+"4c3339be-a312-4473-b026-a0ecbe21c9f3": [
+"SH hedge",
+"proven",
+"SH",
+"2026-05-28"
+],
+"5be76f0d-e621-4da1-b9d5-62540bfecb4f": [
+"Unknown",
+"unknown",
+"XLY",
+"2026-05-28"
+],
+"70cb1aa8-a72a-44f7-97ce-23e300a84ac5": [
+"SH hedge",
+"proven",
+"SH",
+"2026-05-28"
+],
+"82280c07-19c4-4f3c-ba4e-92984dfc0612": [
+"SH hedge",
+"proven",
+"SH",
+"2026-05-28"
+],
+"9ec9ded3-1666-4eea-9fcf-dc6c6d5e14eb": [
+"SH hedge",
+"proven",
+"SH",
+"2026-05-28"
+],
+"ad1f7067-46ba-4097-bb06-2a75afd30237": [
+"SH hedge",
+"proven",
+"SH",
+"2026-05-28"
+],
+"b142cd7f-a0bd-41b2-a473-cd65e4da167e": [
+"SH hedge",
+"proven",
+"SH",
+"2026-05-28"
+],
+"d74fee32-00f9-47af-a1b9-04bf4dbcdbbc": [
+"SH hedge",
+"proven",
+"SH",
+"2026-05-28"
+],
+"d771e600-8f86-4c03-9817-92f4cf04bdf9": [
+"SH hedge",
+"proven",
+"SH",
+"2026-05-28"
+],
+"1dc89bd7-87bd-449a-a97c-6e1bd30ece83": [
+"SH hedge",
+"proven",
+"SH",
+"2026-05-29"
+],
+"312aa2d5-686f-460f-874f-85ebd7c74159": [
+"SH hedge",
+"proven",
+"SH",
+"2026-05-29"
+],
+"321b24f0-bb60-4f5d-bdce-763c063f5928": [
+"SH hedge",
+"proven",
+"SH",
+"2026-05-29"
+],
+"3ffa0562-227a-4fe5-a8de-8834693191d0": [
+"SH hedge",
+"proven",
+"SH",
+"2026-05-29"
+],
+"841e2337-5094-4b64-b68e-97ee49ef5089": [
+"SH hedge",
+"proven",
+"SH",
+"2026-05-29"
+],
+"a5cba0e8-ffbb-4d29-934c-6b56edae6540": [
+"SH hedge",
+"proven",
+"SH",
+"2026-05-29"
+],
+"c3811616-09a4-4741-9fd6-ff2f7c1bc4fe": [
+"SH hedge",
+"proven",
+"SH",
+"2026-05-29"
+],
+"cfd0c5f4-3aa4-480c-bddf-d8879b0a4f21": [
+"SH hedge",
+"proven",
+"SH",
+"2026-05-29"
+],
+"d18a7985-2af0-4e21-a4d4-5d06effaa982": [
+"SH hedge",
+"proven",
+"SH",
+"2026-05-29"
+],
+"d6aef103-8af2-4d4b-b903-4609248926fc": [
+"SH hedge",
+"proven",
+"SH",
+"2026-05-29"
+],
+"ebcd4a11-cfd9-43a7-a3fe-81edef3f83fb": [
+"FI",
+"proven",
+"IEF",
+"2026-05-29"
+],
+"f08bb745-2445-40e5-8708-6bdb94c51046": [
+"SH hedge",
+"proven",
+"SH",
+"2026-05-29"
+],
+"9e245c03-04cd-46fe-8048-40d438ac27ba": [
+"Unknown",
+"unknown",
+"DIS",
+"2026-06-01"
+],
+"40986c18-64fa-4f4b-8b48-0c863118c74d": [
+"Unknown",
+"unknown",
+"KO",
+"2026-06-02"
+],
+"465a1ec5-5b09-4adc-8471-5ea4fff94de2": [
+"Unknown",
+"unknown",
+"QQQ",
+"2026-06-02"
+],
+"742d103a-3a73-4780-94a7-1836182f7bb2": [
+"Unknown",
+"unknown",
+"XLY",
+"2026-06-02"
+],
+"7fe3708b-deaf-448a-a39e-9ddc621fd9fb": [
+"SH hedge",
+"proven",
+"SH",
+"2026-06-02"
+],
+"969ba4c9-0cb2-4a8f-b08a-51d7b42deccd": [
+"R&D",
+"proven",
+"AMAT",
+"2026-06-02"
+],
+"a86977cd-1e26-424d-820d-f90cc552fbda": [
+"R&D",
+"proven",
+"ZION",
+"2026-06-02"
+],
+"da7de490-6375-4ef2-abab-56555eae6b45": [
+"R&D",
+"proven",
+"RF",
+"2026-06-02"
+],
+"30935c40-99bd-44ee-a832-6dbbfec72e15": [
+"SH hedge",
+"proven",
+"SH",
+"2026-06-04"
+],
+"3757a3ef-670a-48f6-83f3-08d8bc6b8d2c": [
+"SH hedge",
+"proven",
+"SH",
+"2026-06-05"
+],
+"917279af-736c-4807-9405-b6f4af1f292c": [
+"SH hedge",
+"proven",
+"SH",
+"2026-06-05"
+],
+"3c126a2b-fa7b-48a5-91b2-f4fda836026a": [
+"R&D",
+"proven",
+"RUN",
+"2026-06-08"
+],
+"58546e20-5128-4ea3-b237-d20d5507d3c2": [
+"R&D",
+"proven",
+"CFG",
+"2026-06-08"
+],
+"6719d0f8-6149-493d-b1cc-797fd3813f35": [
+"SH hedge",
+"proven",
+"SH",
+"2026-06-08"
+],
+"75d747d7-3198-4849-8a3b-4f82eb3df33e": [
+"Unknown",
+"unknown",
+"XLY",
+"2026-06-08"
+],
+"7edda327-2a82-4fa7-9e6a-81701dcc9cb8": [
+"SH hedge",
+"proven",
+"SH",
+"2026-06-08"
+],
+"88ef09f5-aa13-440f-a3fc-5f5148b6843a": [
+"SH hedge",
+"proven",
+"SH",
+"2026-06-08"
+],
+"8a902bba-5630-4d4b-b64a-12962e0d8ebd": [
+"R&D",
+"proven",
+"KEY",
+"2026-06-08"
+],
+"a7075d43-7f7c-4a8d-8cf6-c7e7f70cd8a2": [
+"SH hedge",
+"proven",
+"SH",
+"2026-06-08"
+],
+"a7a79e1a-8f1a-4faf-9daf-272fdd5235d2": [
+"R&D",
+"proven",
+"TENB",
+"2026-06-08"
+],
+"ab8fc4ea-0264-49cf-9a5b-79951c525a30": [
+"Unknown",
+"unknown",
+"QQQ",
+"2026-06-08"
+],
+"ac75ddb8-1a63-4410-99e8-3426cfeef500": [
+"SH hedge",
+"proven",
+"SH",
+"2026-06-08"
+],
+"acd1d927-24e9-4c84-a812-995c86993f99": [
+"R&D",
+"proven",
+"USB",
+"2026-06-08"
+],
+"b9343e32-5c9c-4923-9dc2-98a040b177e9": [
+"SH hedge",
+"proven",
+"SH",
+"2026-06-08"
+],
+"ba322cb5-55fe-4d32-b41c-a50a3136e3a2": [
+"R&D",
+"proven",
+"ENPH",
+"2026-06-08"
+],
+"c0469ef3-1b32-4f52-a322-29cabd6e0f04": [
+"SH hedge",
+"proven",
+"SH",
+"2026-06-08"
+],
+"d2422e55-1b68-40ce-949e-5027a4d6118d": [
+"SH hedge",
+"proven",
+"SH",
+"2026-06-08"
+],
+"d5ac7f64-5778-42df-9707-953b29e62c6d": [
+"SH hedge",
+"proven",
+"SH",
+"2026-06-08"
+],
+"dcc04c70-3a02-4208-9798-f97e3f560dd4": [
+"SH hedge",
+"proven",
+"SH",
+"2026-06-08"
+],
+"e7a95132-9130-490e-9722-cee8d9e5e97a": [
+"SH hedge",
+"proven",
+"SH",
+"2026-06-08"
+],
+"ea0cce29-293a-49aa-be8f-353ab60eae90": [
+"FI",
+"proven",
+"IEF",
+"2026-06-08"
+],
+"f41b9211-ac8d-4cd4-bc40-48a538749f96": [
+"SH hedge",
+"proven",
+"SH",
+"2026-06-08"
+],
+"13f0e19d-2936-4567-b673-d07de2abeb15": [
+"SH hedge",
+"proven",
+"SH",
+"2026-06-09"
+],
+"1a9e44d0-503c-41da-9a3a-7eb2229e3fd5": [
+"SH hedge",
+"proven",
+"SH",
+"2026-06-09"
+],
+"2a00cd4b-ed23-4449-939b-839e58c8a532": [
+"SH hedge",
+"proven",
+"SH",
+"2026-06-09"
+],
+"33fad894-2138-416e-8c39-34cc167fe1c9": [
+"SH hedge",
+"proven",
+"SH",
+"2026-06-09"
+],
+"40099920-197f-4ea0-b690-05c761d8a91e": [
+"Macro/ETF",
+"likely",
+"XLV",
+"2026-06-09"
+],
+"4c54c3ac-9446-41ed-bfa2-4553da6e30ea": [
+"SH hedge",
+"proven",
+"SH",
+"2026-06-09"
+],
+"7168d280-65e9-4b95-80ac-c602f95f367f": [
+"Momentum shorts",
+"likely",
+"QQQ",
+"2026-06-09"
+],
+"9d3f4b0f-fa00-4357-a5d5-8f7106fe8475": [
+"SH hedge",
+"proven",
+"SH",
+"2026-06-09"
+],
+"cb311e2b-af94-4439-9ac2-ba2671825c02": [
+"SH hedge",
+"proven",
+"SH",
+"2026-06-09"
+],
+"cd0029b0-8e32-4c33-a726-c3d53f3e8f75": [
+"SH hedge",
+"proven",
+"SH",
+"2026-06-09"
+],
+"ed6edf04-2df8-4d78-8cc8-627ac86b9d72": [
+"SH hedge",
+"proven",
+"SH",
+"2026-06-09"
+],
+"eebe5f78-f254-4393-aac4-536cdbd6e68d": [
+"SH hedge",
+"proven",
+"SH",
+"2026-06-09"
+],
+"f0d10056-e05f-4544-8d5e-7f8144e625ff": [
+"SH hedge",
+"proven",
+"SH",
+"2026-06-09"
+],
+"f652067e-7ab5-468e-9312-ebcb9c505c9f": [
+"SH hedge",
+"proven",
+"SH",
+"2026-06-09"
+],
+"fe38147a-bf36-404b-a1e8-3c77fb946f5f": [
+"SH hedge",
+"proven",
+"SH",
+"2026-06-09"
+],
+"2171eb42-d3c8-45fd-bf3f-0eff08e07aaa": [
+"SH hedge",
+"proven",
+"SH",
+"2026-06-10"
+],
+"21cca8b0-4612-4742-b40f-e352dc9e8e84": [
+"SH hedge",
+"proven",
+"SH",
+"2026-06-10"
+],
+"473cda16-8bf6-4dd6-bb7c-71441b77b1b6": [
+"FI",
+"proven",
+"IEF",
+"2026-06-10"
+],
+"49dcc8f1-8fbd-48ac-a35a-d4df984b5fcb": [
+"SH hedge",
+"proven",
+"SH",
+"2026-06-10"
+],
+"4c63b305-4933-4bae-963f-e79a4e59b14b": [
+"SH hedge",
+"proven",
+"SH",
+"2026-06-10"
+],
+"4fc360d2-a679-4c40-88e6-90614c434265": [
+"SH hedge",
+"proven",
+"SH",
+"2026-06-10"
+],
+"5f095ecd-dfc9-4c49-ba12-c2c1db4c3440": [
+"SH hedge",
+"proven",
+"SH",
+"2026-06-10"
+],
+"79a9e18a-e771-45a6-9eb9-31c5d7f7a77d": [
+"SH hedge",
+"proven",
+"SH",
+"2026-06-10"
+],
+"90454585-3f03-405b-b4aa-bca0be46cefb": [
+"SH hedge",
+"proven",
+"SH",
+"2026-06-10"
+],
+"a5a4f77c-a666-42ff-a685-2e5413b155ca": [
+"SH hedge",
+"proven",
+"SH",
+"2026-06-10"
+],
+"b5a0f425-a0e3-41e5-a8b6-89af42e04b9b": [
+"SH hedge",
+"proven",
+"SH",
+"2026-06-10"
+],
+"c1244d20-3771-4933-a096-a2dc3150927d": [
+"SH hedge",
+"proven",
+"SH",
+"2026-06-10"
+],
+"c66e6964-addb-4252-97f0-3e346f4dbb2e": [
+"SH hedge",
+"proven",
+"SH",
+"2026-06-10"
+],
+"d497f6a2-d670-4a1c-a917-be33f7ac00e0": [
+"SH hedge",
+"proven",
+"SH",
+"2026-06-10"
+],
+"dc5736ee-a129-49e3-a4c5-aa28d2d67c25": [
+"SH hedge",
+"proven",
+"SH",
+"2026-06-10"
+],
+"df613e99-4f50-4914-ae1b-5eb67aee2912": [
+"SH hedge",
+"proven",
+"SH",
+"2026-06-10"
+],
+"e8134a8d-3c02-4c5e-94a8-7a3e6b7c3daa": [
+"SH hedge",
+"proven",
+"SH",
+"2026-06-10"
+],
+"f02a7126-8dba-4a6c-aa38-c49b554672af": [
+"SH hedge",
+"proven",
+"SH",
+"2026-06-10"
+],
+"f0a5ee5e-af88-4791-97af-556fc144d9f1": [
+"SH hedge",
+"proven",
+"SH",
+"2026-06-10"
+],
+"f63bd41c-6177-4c9c-b63a-c209c5713ffa": [
+"SH hedge",
+"proven",
+"SH",
+"2026-06-10"
+],
+"93781b39-5186-4d71-acbb-abbf0656ab78": [
+"SH hedge",
+"proven",
+"SH",
+"2026-06-12"
+],
+"af192629-dda6-4f0f-b424-f01bf46cdd6e": [
+"Unknown",
+"unknown",
+"XLF",
+"2026-06-15"
+],
+"cfff73de-121c-4af7-91d2-53f0333b146a": [
+"SH hedge",
+"proven",
+"SH",
+"2026-06-15"
+],
+"2065e697-49a4-40aa-90d3-4e13358c7dac": [
+"SH hedge",
+"proven",
+"SH",
+"2026-06-16"
+],
+"2893f960-b386-44e9-8e4e-47b34f55a004": [
+"SH hedge",
+"proven",
+"SH",
+"2026-06-16"
+],
+"89bacfdd-c418-4c00-9ee8-a460a2390117": [
+"SH hedge",
+"proven",
+"SH",
+"2026-06-16"
+],
+"cce49309-9228-4c92-bf83-db8f59876840": [
+"SH hedge",
+"proven",
+"SH",
+"2026-06-16"
+],
+"ce20468d-3e51-4d27-8a07-2fc5e8f7ec1d": [
+"SH hedge",
+"proven",
+"SH",
+"2026-06-16"
+],
+"db35de40-4f8f-45c0-90ca-375ff9576347": [
+"FI",
+"proven",
+"PFFD",
+"2026-06-16"
+],
+"1be61129-7bf6-4757-8ddb-5d3789367139": [
+"SH hedge",
+"proven",
+"SH",
+"2026-06-17"
+],
+"8f2fe394-cf62-4139-85ad-aa92a6026ddd": [
+"Unknown",
+"unknown",
+"XLI",
+"2026-06-22"
+],
+"628aef0e-d2d4-40b5-a5b5-0970fe3ffc84": [
+"Momentum shorts",
+"likely",
+"QQQ",
+"2026-07-02"
+],
+"6cd09806-a5f6-4ef3-b94b-ffaaec335cc1": [
+"SH hedge",
+"proven",
+"SH",
+"2026-07-02"
+],
+"983ba4e3-711e-4e6c-8666-da3b750c2ac4": [
+"SH hedge",
+"proven",
+"SH",
+"2026-07-02"
+],
+"ac2069b8-a67f-4a68-8515-8ee771ef0465": [
+"SH hedge",
+"proven",
+"SH",
+"2026-07-02"
+],
+"b6ab3883-5c8b-4186-a5ac-682238d19437": [
+"Unknown",
+"unknown",
+"XLF",
+"2026-07-02"
+],
+"16e15563-14b7-4f4d-8f6a-edec8baa1202": [
+"SH hedge",
+"proven",
+"SH",
+"2026-07-06"
+],
+"2684e4ef-6a53-4bcb-8382-d9cc23d4ea3a": [
+"First Eagle",
+"proven",
+"CMCSA",
+"2026-07-06"
+],
+"ce9540a4-87ad-4e7a-bf76-2dced8d9c782": [
+"Unknown",
+"unknown",
+"XLI",
+"2026-07-06"
+],
+"e2f43c9d-46b6-4d1f-af31-c62555bfedbf": [
+"First Eagle",
+"proven",
+"LULU",
+"2026-07-06"
+],
+"eacb61db-c888-48b9-9284-999c836d7f21": [
+"SH hedge",
+"proven",
+"SH",
+"2026-07-06"
+],
+"f01b1877-767e-4ced-9b24-25726be6bfcd": [
+"SH hedge",
+"proven",
+"SH",
+"2026-07-06"
+],
+"19c43f14-d086-46c4-bf70-79cb7b8b9a6d": [
+"SH hedge",
+"proven",
+"SH",
+"2026-07-07"
+],
+"5a3fb4bd-bf2a-47fb-829a-70478941f869": [
+"SH hedge",
+"proven",
+"SH",
+"2026-07-07"
+],
+"9975a5eb-82d4-44fd-9a65-d14378fdc046": [
+"Momentum shorts",
+"likely",
+"PFE",
+"2026-07-07"
+],
+"abc281b4-2658-4a24-bea4-4d685b1d13be": [
+"Momentum shorts",
+"likely",
+"DIS",
+"2026-07-07"
+],
+"c6bac651-bcd6-41df-adf9-fe92dd8bd669": [
+"Unknown",
+"unknown",
+"XLK",
+"2026-07-07"
+],
+"f0339565-4b82-476c-82d2-ff11d4e7db53": [
+"Momentum shorts",
+"likely",
+"VFC",
+"2026-07-07"
+],
+"5aeef689-484f-41f8-a4d7-20a224f055ef": [
+"Unknown",
+"unknown",
+"XLI",
+"2026-07-08"
+],
+"4870d609-71f9-4083-9d77-23be80428d48": [
+"SH hedge",
+"proven",
+"SH",
+"2026-07-09"
+],
+"127f06e5-3e40-4386-95c9-281599b1af61": [
+"Unknown",
+"unknown",
+"XLK",
+"2026-07-10"
+],
+"583b9267-782b-4251-9d4d-e75e4b6eeeb6": [
+"SH hedge",
+"proven",
+"SH",
+"2026-07-10"
+],
+"6c4a1099-a119-42a1-9a58-a7cf75c81b22": [
+"SH hedge",
+"proven",
+"SH",
+"2026-07-10"
+],
+"349e33ea-b4ec-43f0-9a49-de5bda3b791b": [
+"SH hedge",
+"proven",
+"SH",
+"2026-07-13"
+],
+"423f6879-2ec2-49b0-834f-81575328cebf": [
+"Unknown",
+"unknown",
+"MRNA",
+"2026-07-13"
+],
+"487a0fc3-64bd-466d-87c6-e542781247a0": [
+"R&D",
+"likely",
+"SOFI",
+"2026-07-13"
+],
+"57e9d593-ff89-4e43-a5d6-73c1c1eb9007": [
+"R&D",
+"likely",
+"RIVN",
+"2026-07-13"
+],
+"5aa70507-5263-40dd-bb5e-a7f9bc05a9f2": [
+"R&D",
+"likely",
+"IFF",
+"2026-07-13"
+],
+"5d56a8c3-1e8f-404d-9ab2-0a346d6b90ec": [
+"SH hedge",
+"proven",
+"SH",
+"2026-07-13"
+],
+"633822ce-0d56-4774-81e1-58bcb614f729": [
+"Momentum shorts",
+"likely",
+"QQQ",
+"2026-07-13"
+],
+"6e4111b5-d5fa-4064-bd9d-f05b36c81fe8": [
+"SH hedge",
+"proven",
+"SH",
+"2026-07-13"
+],
+"7293ef69-3df1-4d8c-bd4d-7eaee155fa45": [
+"SH hedge",
+"proven",
+"SH",
+"2026-07-13"
+],
+"8181dcaf-05a3-44d8-8304-52ca576ddc91": [
+"Unknown",
+"unknown",
+"KSS",
+"2026-07-13"
+],
+"850654b3-9f85-4ba2-b546-20a24949648d": [
+"R&D",
+"likely",
+"DXCM",
+"2026-07-13"
+],
+"87a3d32d-6df4-4e03-a65a-05f699f843e2": [
+"R&D",
+"likely",
+"MRNA",
+"2026-07-13"
+],
+"8d13fb4e-83d0-4c07-9354-695940178da5": [
+"R&D",
+"likely",
+"AES",
+"2026-07-13"
+],
+"92bc39ba-4a21-4db3-b9d9-94000370e114": [
+"SH hedge",
+"proven",
+"SH",
+"2026-07-13"
+],
+"9d74385b-16bf-43ae-8128-4c28529da7ed": [
+"SH hedge",
+"proven",
+"SH",
+"2026-07-13"
+],
+"a1ed582e-71ef-4220-872a-cc3d40cbb728": [
+"R&D",
+"likely",
+"NVO",
+"2026-07-13"
+],
+"c5a06b5f-21b6-4e48-a06d-1599cbb49635": [
+"Unknown",
+"unknown",
+"KSS",
+"2026-07-13"
+],
+"c7287600-9198-45bf-a7e8-98b3c142b116": [
+"SH hedge",
+"proven",
+"SH",
+"2026-07-13"
+],
+"d1afd791-1aa5-4075-8680-b59f2ff49ba4": [
+"Unknown",
+"unknown",
+"DKNG",
+"2026-07-13"
+],
+"e1462b34-e827-4c27-9f36-8d5c703dd0bc": [
+"SH hedge",
+"proven",
+"SH",
+"2026-07-13"
+],
+"eb0bb590-e3ee-491e-b040-60536e04c472": [
+"SH hedge",
+"proven",
+"SH",
+"2026-07-13"
+],
+"16e2ff81-d902-4ded-807c-c3f063c29596": [
+"SH hedge",
+"proven",
+"SH",
+"2026-07-14"
+],
+"21374cb8-0f30-4e2d-b73d-a34026fe2299": [
+"SH hedge",
+"proven",
+"SH",
+"2026-07-14"
+],
+"284c871c-7552-49fb-9347-2e98142a661d": [
+"SH hedge",
+"proven",
+"SH",
+"2026-07-14"
+],
+"2bca4063-26c5-4e14-a213-dfbe54bb1060": [
+"SH hedge",
+"proven",
+"SH",
+"2026-07-14"
+],
+"309e53fe-7d39-4893-9e2a-803449ba0619": [
+"SH hedge",
+"proven",
+"SH",
+"2026-07-14"
+],
+"3337a6b7-e5cc-4d14-8369-6806baf0791c": [
+"SH hedge",
+"proven",
+"SH",
+"2026-07-14"
+],
+"4cb892b5-a61b-49de-8fc1-783480e6fef8": [
+"SH hedge",
+"proven",
+"SH",
+"2026-07-14"
+],
+"766a3047-f54d-4bb2-945f-b787c0c4918b": [
+"SH hedge",
+"proven",
+"SH",
+"2026-07-14"
+],
+"90572770-a7b0-41cd-89eb-8790ff3ac27d": [
+"SH hedge",
+"proven",
+"SH",
+"2026-07-14"
+],
+"9ee169d2-96a6-436f-9948-5924fb2de313": [
+"SH hedge",
+"proven",
+"SH",
+"2026-07-14"
+],
+"a45da132-e25c-4877-9878-8b46c2d19aa0": [
+"SH hedge",
+"proven",
+"SH",
+"2026-07-14"
+],
+"cc7f1046-4297-42c6-a280-a68f5afcc4c5": [
+"SH hedge",
+"proven",
+"SH",
+"2026-07-14"
+],
+"dfdf9bbb-e952-4284-811b-0df180715354": [
+"SH hedge",
+"proven",
+"SH",
+"2026-07-14"
+],
+"e7d5b78b-d467-492d-ba1a-302887f2ae5b": [
+"SH hedge",
+"proven",
+"SH",
+"2026-07-14"
+],
+"f2ddef89-cd40-4da8-9586-754e0f56f06f": [
+"SH hedge",
+"proven",
+"SH",
+"2026-07-14"
+],
+"357d0e2b-144d-4ea9-b72e-dd5c108ea080": [
+"SH hedge",
+"proven",
+"SH",
+"2026-07-15"
+],
+"42dafd02-9e4e-45ce-a8b5-2b30d8492aef": [
+"SH hedge",
+"proven",
+"SH",
+"2026-07-15"
+],
+"45b8f905-62b1-4ec0-8f06-7f2c2f4b636c": [
+"SH hedge",
+"proven",
+"SH",
+"2026-07-15"
+],
+"4641f942-1ae9-483f-9a00-b7cde3562956": [
+"SH hedge",
+"proven",
+"SH",
+"2026-07-15"
+],
+"48c07c7e-cca4-4634-aead-496aef32bb6e": [
+"SH hedge",
+"proven",
+"SH",
+"2026-07-15"
+],
+"56fe2a9a-3240-421d-8da6-353690ed9fee": [
+"SH hedge",
+"proven",
+"SH",
+"2026-07-15"
+],
+"62366b4d-3c01-4e76-961a-a4dae1160d14": [
+"SH hedge",
+"proven",
+"SH",
+"2026-07-15"
+],
+"6ba96412-3cd8-424f-b22e-8598f52c7e21": [
+"SH hedge",
+"proven",
+"SH",
+"2026-07-15"
+],
+"6d90e135-f7f5-42ec-94b8-6d20ee19aee0": [
+"Momentum shorts",
+"likely",
+"QQQ",
+"2026-07-15"
+],
+"8f2e75c6-ff04-46e6-a1f4-b5f19f523fe9": [
+"SH hedge",
+"proven",
+"SH",
+"2026-07-15"
+],
+"945f34de-2a6c-4c44-a5f4-ba052e112684": [
+"SH hedge",
+"proven",
+"SH",
+"2026-07-15"
+],
+"bd20938b-acad-439d-a7ae-982604092478": [
+"SH hedge",
+"proven",
+"SH",
+"2026-07-15"
+],
+"e19b6e5b-7eb0-48ef-8e37-0f27acd9752c": [
+"SH hedge",
+"proven",
+"SH",
+"2026-07-15"
+],
+"ed93e5b4-8049-4936-949a-4cc83b3b7d0f": [
+"SH hedge",
+"proven",
+"SH",
+"2026-07-15"
+],
+"fe29f062-ad2a-4a2e-8123-0a4d26842cef": [
+"SH hedge",
+"proven",
+"SH",
+"2026-07-15"
+],
+"2105310a-3d34-4e5a-9bae-0c9ccf63d1d0": [
+"SH hedge",
+"proven",
+"SH",
+"2026-07-16"
+],
+"29252d75-c1ed-47bf-8db0-1035dc0adf6e": [
+"SH hedge",
+"proven",
+"SH",
+"2026-07-16"
+],
+"334eae3d-0341-4235-aca5-720b1da36210": [
+"SH hedge",
+"proven",
+"SH",
+"2026-07-16"
+],
+"56599975-7cd8-42db-8494-48cd20867785": [
+"SH hedge",
+"proven",
+"SH",
+"2026-07-16"
+],
+"75ae69e1-7db7-43dd-a012-894c05b6d0ba": [
+"SH hedge",
+"proven",
+"SH",
+"2026-07-16"
+],
+"8eb57198-69c5-4ce4-8536-91f9e1f09169": [
+"SH hedge",
+"proven",
+"SH",
+"2026-07-16"
+],
+"a09d1316-8538-4f73-8521-deeb86d43525": [
+"SH hedge",
+"proven",
+"SH",
+"2026-07-16"
+],
+"df8671d0-748d-401d-814f-dab3b625ec87": [
+"SH hedge",
+"proven",
+"SH",
+"2026-07-16"
+],
+"25cb339d-22b2-4e96-926d-5629e373bb2f": [
+"SH hedge",
+"proven",
+"SH",
+"2026-07-17"
+],
+"3551335e-9dcb-4ba8-b8e9-9bb499ebfa34": [
+"SH hedge",
+"proven",
+"SH",
+"2026-07-17"
+],
+"3beff194-15a4-456a-85e3-d82fc6fe3933": [
+"SH hedge",
+"proven",
+"SH",
+"2026-07-17"
+],
+"42980f69-8db0-4a42-b12b-ac1cb541d493": [
+"R&D",
+"likely",
+"XLP",
+"2026-07-17"
+],
+"6d2a7aa2-9d82-4dba-a6a5-fd2323cc6478": [
+"SH hedge",
+"proven",
+"SH",
+"2026-07-17"
+],
+"ae406af2-e3fe-4bc1-b8a6-061997464fe0": [
+"Momentum shorts",
+"likely",
+"XLE",
+"2026-07-17"
+],
+"ba4d5e4f-e7d9-40fd-a598-1a53ac2683c6": [
+"SH hedge",
+"proven",
+"SH",
+"2026-07-17"
+],
+"e4556837-ecd2-4488-97a0-b715b0877926": [
+"SH hedge",
+"proven",
+"SH",
+"2026-07-17"
+],
+"fc1a0c96-9b3e-474a-b315-dc84250d06dc": [
+"Momentum shorts",
+"likely",
+"XLK",
+"2026-07-17"
+],
+"2a2dd8db-0735-411f-8d25-69f976da9263": [
+"SH hedge",
+"proven",
+"SH",
+"2026-07-20"
+],
+"75b9d317-0a74-4809-8318-059003ed155b": [
+"SH hedge",
+"proven",
+"SH",
+"2026-07-20"
+],
+"826fda26-30d5-4183-942f-cdf0f1585a18": [
+"SH hedge",
+"proven",
+"SH",
+"2026-07-20"
+],
+"1d0aaa7a-8d8c-4594-9e84-20d9b65102c6": [
+"SH hedge",
+"proven",
+"SH",
+"2026-07-21"
+],
+"26f731f4-79dd-473f-a6c9-c59359797b40": [
+"SH hedge",
+"proven",
+"SH",
+"2026-07-21"
+],
+"297e241c-18fa-4fa1-a8e0-c5bb3ee179c7": [
+"SH hedge",
+"proven",
+"SH",
+"2026-07-21"
+],
+"2a92658b-b836-4450-a61d-a3db5d20f934": [
+"SH hedge",
+"proven",
+"SH",
+"2026-07-21"
+],
+"a079f3dd-3954-409e-941f-7fdf8a4c601d": [
+"SH hedge",
+"proven",
+"SH",
+"2026-07-21"
+],
+"f24b0bda-d4aa-4ce3-95b5-9e8e993524e1": [
+"SH hedge",
+"proven",
+"SH",
+"2026-07-21"
+],
+"2a7250a0-ef75-45ef-b9d4-82cb4dce591a": [
+"SH hedge",
+"proven",
+"SH",
+"2026-07-22"
+],
+"54459bcd-1c12-4695-b162-f306d93a4ab5": [
+"SH hedge",
+"proven",
+"SH",
+"2026-07-22"
+],
+"eaf1bda5-5c3c-4a24-b0ad-e17423bffe67": [
+"SH hedge",
+"proven",
+"SH",
+"2026-07-22"
+],
+"ffe835dd-d9d0-41df-936a-342abe98d603": [
+"SH hedge",
+"proven",
+"SH",
+"2026-07-22"
+],
+"24724a7c-b382-4b05-ba5c-7525789f4230": [
+"SH hedge",
+"proven",
+"SH",
+"2026-07-23"
+],
+"3c983bd9-f144-4f1a-aa3b-2efce423d46b": [
+"SH hedge",
+"proven",
+"SH",
+"2026-07-23"
+],
+"440bfdc3-4b24-4142-b6e0-78d03487528d": [
+"SH hedge",
+"proven",
+"SH",
+"2026-07-23"
+],
+"5045bcc1-47fa-4e0c-b1ef-f4f46a4c1eec": [
+"SH hedge",
+"proven",
+"SH",
+"2026-07-23"
+],
+"b5c88a06-f4d5-47fd-9e1d-90d34bd07040": [
+"SH hedge",
+"proven",
+"SH",
+"2026-07-23"
+],
+"c23f158f-53f6-44bc-91d8-9fb66a9929e4": [
+"SH hedge",
+"proven",
+"SH",
+"2026-07-23"
+],
+"cb9c3d6e-d53d-45f1-82c3-9d405ee050df": [
+"SH hedge",
+"proven",
+"SH",
+"2026-07-23"
+],
+"dc54b5fa-df66-4639-83da-1245c4437b25": [
+"SH hedge",
+"proven",
+"SH",
+"2026-07-23"
+],
+"e29bea80-87b1-4e42-909f-c22b51c0925e": [
+"SH hedge",
+"proven",
+"SH",
+"2026-07-23"
+],
+"e96b0966-e728-44ee-9963-24fc354b8ee5": [
+"SH hedge",
+"proven",
+"SH",
+"2026-07-23"
+],
+"f815415c-7f9e-428d-a8cb-5a3d60a7781f": [
+"SH hedge",
+"proven",
+"SH",
+"2026-07-23"
+],
+"faa420a0-0f3b-45e9-885e-2481c7937342": [
+"SH hedge",
+"proven",
+"SH",
+"2026-07-23"
+],
+"15c2da40-e4be-4e64-868e-d347da421dbb": [
+"SH hedge",
+"proven",
+"SH",
+"2026-07-24"
+],
+"1a31f555-1b9f-4ea4-9483-ca86810cd96e": [
+"SH hedge",
+"proven",
+"SH",
+"2026-07-24"
+],
+"1c8dea61-520d-42f4-90fb-9129d1dc6a4e": [
+"SH hedge",
+"proven",
+"SH",
+"2026-07-24"
+],
+"2835237e-ea03-4ea4-9169-6c6dff6361ea": [
+"SH hedge",
+"proven",
+"SH",
+"2026-07-24"
+],
+"336a9d31-bb5a-4277-a217-d0fdc61d5010": [
+"SH hedge",
+"proven",
+"SH",
+"2026-07-24"
+],
+"421c26d4-5e56-4b51-b5df-f7c476785a65": [
+"SH hedge",
+"proven",
+"SH",
+"2026-07-24"
+],
+"56332821-6970-4e0c-993e-263f96dbf607": [
+"SH hedge",
+"proven",
+"SH",
+"2026-07-24"
+],
+"60dba669-1456-4217-9447-2da7b2b56100": [
+"SH hedge",
+"proven",
+"SH",
+"2026-07-24"
+],
+"626a12f5-9af8-4c01-9fe6-6123b656cd44": [
+"SH hedge",
+"proven",
+"SH",
+"2026-07-24"
+],
+"8c7dad55-2098-4516-9a36-90d27a627463": [
+"SH hedge",
+"proven",
+"SH",
+"2026-07-24"
+],
+"a6d144aa-2384-4814-bafb-add67a70ef00": [
+"SH hedge",
+"proven",
+"SH",
+"2026-07-24"
+],
+"ab7bd02a-8f8f-4ea8-a5d1-9c1c32dc1a9b": [
+"SH hedge",
+"proven",
+"SH",
+"2026-07-24"
+],
+"bd5672ab-4612-4ef4-ba61-c785ac3a8e7e": [
+"SH hedge",
+"proven",
+"SH",
+"2026-07-24"
+],
+"c57d9dc1-b797-4eb5-92de-22321bc7285b": [
+"SH hedge",
+"proven",
+"SH",
+"2026-07-24"
+],
+"da4279de-44f3-4f49-a435-d73521c61048": [
+"SH hedge",
+"proven",
+"SH",
+"2026-07-24"
+],
+"ea6dc941-fabf-4dae-a6f0-345ae11d99b3": [
+"SH hedge",
+"proven",
+"SH",
+"2026-07-24"
+],
+"39e63006-5fea-44de-8ec3-b7e4e5d6b8dc": [
+"SH hedge",
+"proven",
+"SH",
+"2026-07-27"
+],
+"21a36e1c-d8cd-4073-981a-88f1b5608f4b": [
+"R&D",
+"proven",
+"S",
+"2026-07-28"
+],
+"220292f2-289d-457e-86a9-9fdd012611cf": [
+"R&D",
+"proven",
+"FITB",
+"2026-07-28"
+],
+"2ee84cc3-555a-4ae8-8f45-21eb6a27a074": [
+"Momentum shorts",
+"likely",
+"XLE",
+"2026-07-28"
+],
+"501b6879-8972-441f-92da-c892fa57f507": [
+"R&D",
+"proven",
+"GTLB",
+"2026-07-28"
+],
+"58e065fe-c0e8-4608-aace-efa6372b20f2": [
+"R&D",
+"proven",
+"FITB",
+"2026-07-28"
+],
+"64512f02-b0ac-4549-93a7-dee59c06450f": [
+"R&D",
+"proven",
+"DXCM",
+"2026-07-28"
+],
+"6b267e9f-b665-4142-b7e2-3bc7cbfbb832": [
+"R&D",
+"proven",
+"NTNX",
+"2026-07-28"
+],
+"81beeef0-935f-47e3-b0f4-70ea18c78d13": [
+"R&D",
+"likely",
+"XLP",
+"2026-07-28"
+],
+"91e6f135-8b6b-44c0-8bd4-9498f05c531f": [
+"R&D",
+"proven",
+"ZION",
+"2026-07-28"
+],
+"a81b579c-d7ff-47a6-b567-077656ee1ef9": [
+"R&D",
+"proven",
+"D",
+"2026-07-28"
+],
+"cb618c06-d6b8-480e-a255-a8e5d4c4cce2": [
+"R&D",
+"proven",
+"PINS",
+"2026-07-28"
+],
+"db27271d-ec8f-442c-934a-e4d67bb0af8b": [
+"R&D",
+"proven",
+"ARQT",
+"2026-07-28"
+],
+"2d86b4a0-6056-4b5d-8469-84e71b8ecca0": [
+"R&D",
+"likely",
+"XLP",
+"2026-07-29"
+],
+"cb2b907a-29dc-402b-b945-d99fdacc5f08": [
+"Momentum shorts",
+"likely",
+"XLE",
+"2026-07-29"
+],
+"3fd13f94-c33f-4799-a849-1b8f9cee3470": [
+"R&D",
+"proven",
+"USB",
+"2026-07-31"
+],
+"745f11c8-e964-411c-9e1f-8149871b8e16": [
+"R&D",
+"proven",
+"TFC",
+"2026-07-31"
+],
+"18ca205d-0654-4b02-b7eb-c0a3176d48e9": [
+"R&D",
+"proven",
+"NNN",
+"2026-08-04"
+],
+"22ede257-31c5-4566-a7f3-5b4131192a92": [
+"SH hedge",
+"proven",
+"SH",
+"2026-08-04"
+],
+"3c3b066b-567e-4510-81f2-700dce1a5ab4": [
+"R&D",
+"proven",
+"BAC",
+"2026-08-04"
+],
+"409b2bb1-2192-4bae-b556-7c2329708927": [
+"R&D",
+"proven",
+"BILL",
+"2026-08-04"
+],
+"4e52ed7d-c34d-449c-a929-f4b3f349a793": [
+"R&D",
+"proven",
+"ZION",
+"2026-08-04"
+],
+"51cf62a2-6593-484a-9aa8-14ae39f0769d": [
+"R&D",
+"proven",
+"AFRM",
+"2026-08-04"
+],
+"86c33689-52fa-4452-83f8-d62ea581976f": [
+"R&D",
+"proven",
+"SOFI",
+"2026-08-04"
+],
+"8e4319ee-b06f-46ea-b1f7-9740de65981f": [
+"R&D",
+"proven",
+"U",
+"2026-08-04"
+],
+"bfaba111-b766-40bf-a23f-a4dc0eeb5c0c": [
+"R&D",
+"proven",
+"USB",
+"2026-08-04"
+],
+"e7eef218-3f9d-42c9-ace4-f00a5a5013a2": [
+"Momentum shorts",
+"likely",
+"ORCL",
+"2026-08-04"
+],
+"feb30b31-13ab-4438-8c48-2d16e023d63c": [
+"R&D",
+"proven",
+"KVYO",
+"2026-08-04"
+],
+"19291920-b243-4091-9321-03c5bdc3ba93": [
+"Momentum shorts",
+"likely",
+"SMCI",
+"2026-08-05"
+],
+"8686449a-a34f-4576-b4fa-df9f026ca6fe": [
+"Macro/ETF",
+"likely",
+"XLI",
+"2026-08-05"
+],
+"b46c130e-11ec-47b7-9fba-05ddcc30530d": [
+"Momentum shorts",
+"likely",
+"VFC",
+"2026-08-05"
+],
+"ed13ce3c-a844-444d-8c8d-c066562a86c6": [
+"Momentum shorts",
+"likely",
+"XLE",
+"2026-08-05"
+],
+"32a7b577-6ccd-4d19-b2fc-a74e0197f30c": [
+"R&D",
+"proven",
+"BAC",
+"2026-08-06"
+],
+"6cf089ce-37f4-4fd0-8ab4-1a636e532611": [
+"R&D",
+"proven",
+"CART",
+"2026-08-06"
+],
+"78bba28c-15a2-4d60-a33a-5cd250a6bd8f": [
+"R&D",
+"proven",
+"AFRM",
+"2026-08-06"
+],
+"b04cfa74-b5bc-47fe-9800-98041c4c0017": [
+"R&D",
+"proven",
+"USB",
+"2026-08-06"
+],
+"bf35b11c-1785-4cc9-81c0-5af58a30d9cc": [
+"Macro/ETF",
+"likely",
+"XLK",
+"2026-08-06"
+],
+"c6c4ddd9-dce8-44ec-8b6d-2c34701c0d1f": [
+"R&D",
+"proven",
+"UL",
+"2026-08-06"
+],
+"3a18e43c-37a1-407e-b7f9-4113589b947f": [
+"Manager's own picks",
+"likely",
+"VZ",
+"2026-08-14"
+],
+"bd82b9f1-c506-4b9c-aa0f-fa209bf84157": [
+"R&D",
+"likely",
+"DOW",
+"2026-08-14"
+],
+"cff5c399-13d8-4b0c-8f44-fe81008f2924": [
+"R&D",
+"likely",
+"T",
+"2026-08-14"
+],
+"11e8fc99-6fb4-4678-a0a2-17f370e87a26": [
+"Macro/ETF",
+"likely",
+"XLE",
+"2026-08-17"
+],
+"1e66d19b-e76b-48ff-8ebf-7a5490ffe57a": [
+"R&D",
+"likely",
+"PCG",
+"2026-08-17"
+],
+"28fd0550-4c29-4384-82be-86cbe3c6c91c": [
+"R&D",
+"likely",
+"FCX",
+"2026-08-17"
+],
+"384a6c64-acb6-484e-9218-93aa8e40b522": [
+"Unknown",
+"unknown",
+"APPN",
+"2026-08-17"
+],
+"42b8a6e3-8dd4-459b-8ae2-68be9686c49b": [
+"R&D",
+"likely",
+"HASI",
+"2026-08-17"
+],
+"4a8fcb1f-a62c-4b10-8b28-ed7dafeb6d22": [
+"R&D",
+"likely",
+"AMC",
+"2026-08-17"
+],
+"7ac3f542-eaba-4eb5-9fe1-6632683cb9d9": [
+"Unknown",
+"unknown",
+"SOFI",
+"2026-08-17"
+],
+"7b3b5ffd-0a4e-4216-a90a-af27b7d65056": [
+"Unknown",
+"unknown",
+"CLOV",
+"2026-08-17"
+],
+"7e3e2b0b-3435-4dab-a3b2-d5b118992351": [
+"R&D",
+"likely",
+"CLOV",
+"2026-08-17"
+],
+"b1390be2-1a8a-499a-b7b2-4f3955fbb519": [
+"Unknown",
+"unknown",
+"CLOV",
+"2026-08-17"
+],
+"cd194f3f-8d6f-4225-be17-48feecba19de": [
+"Unknown",
+"unknown",
+"FCX",
+"2026-08-17"
+],
+"ce5e59aa-26fa-4e4f-9bd6-aafae51d91d6": [
+"Unknown",
+"unknown",
+"APPN",
+"2026-08-17"
+],
+"d29ee03c-1e1b-4db7-b735-1b6a943327da": [
+"R&D",
+"likely",
+"SOFI",
+"2026-08-17"
+],
+"d3350bdc-3173-44d8-88c3-c85e82572ba0": [
+"Macro/ETF",
+"likely",
+"GLD",
+"2026-08-17"
+],
+"ea661ec1-41b4-4847-b795-c61d8e010b9e": [
+"R&D",
+"likely",
+"APPN",
+"2026-08-17"
+],
+"f1d30b07-192c-4da3-96c6-5c14375afaaa": [
+"R&D",
+"likely",
+"SQM",
+"2026-08-17"
+],
+"22dc08a0-bd5f-4b9c-87b2-4e683bed7210": [
+"Macro/ETF",
+"likely",
+"XLE",
+"2026-08-18"
+],
+"b6fa72e9-3543-4416-a6c7-eb370381d2bf": [
+"SH hedge",
+"proven",
+"SH",
+"2026-08-18"
+],
+"6990b0fc-57fa-441e-b7c2-2f9ccf4b5925": [
+"R&D",
+"likely",
+"MELI",
+"2026-08-28"
+],
+"f66ef224-4fa9-4b10-b6cc-c0ea27cf548c": [
+"Macro/ETF",
+"likely",
+"XLE",
+"2026-08-28"
+],
+"120a1f39-3071-47f6-a521-1b61a8f1e7c1": [
+"SH hedge",
+"proven",
+"SH",
+"2026-08-31"
+],
+"21d2b2e7-3b45-46c2-a16d-e5909efa1474": [
+"Macro/ETF",
+"likely",
+"XLV",
+"2026-08-31"
+],
+"36e35ce0-8ea5-456e-ae89-9ca57bb6d054": [
+"Unknown",
+"unknown",
+"ABBV",
+"2026-08-31"
+],
+"6dd5f795-d790-4c93-9b89-8db79ce56536": [
+"Unknown",
+"unknown",
+"ABBV",
+"2026-08-31"
+],
+"93da731a-752c-4b84-9e7a-24b0aa9a4276": [
+"Macro/ETF",
+"likely",
+"XLV",
+"2026-08-31"
+],
+"9b831f8f-804c-4ab0-9802-3ec953ad5825": [
+"R&D",
+"likely",
+"AMGN",
+"2026-08-31"
+],
+"a9525a25-5ff5-4710-9b38-5eb75313c5f7": [
+"Unknown",
+"unknown",
+"ABBV",
+"2026-08-31"
+],
+"de1afc5d-25a4-4863-8b18-897c6f8f0238": [
+"Unknown",
+"unknown",
+"VRTX",
+"2026-08-31"
+],
+"8b220492-0855-40a3-9869-91399a705b43": [
+"Macro/ETF",
+"likely",
+"XLV",
+"2026-09-01"
+],
+"964dae6a-61be-4f8e-a63d-1eaec92ad1c6": [
+"Macro/ETF",
+"likely",
+"XLV",
+"2026-09-01"
+],
+"5470f76a-d969-4676-9b06-a133a2dbc616": [
+"Macro/ETF",
+"likely",
+"XLF",
+"2026-09-03"
+],
+"d6a8affb-eb44-4c8c-9e8d-aca3130c01eb": [
+"SH hedge",
+"proven",
+"SH",
+"2026-09-04"
+],
+"4a6f9f3f-78df-4ba9-939e-7ed57ec85eb4": [
+"R&D",
+"likely",
+"NEM",
+"2026-09-08"
+],
+"4d0be159-04d2-4763-9fa5-625a261d8f66": [
+"R&D",
+"likely",
+"MRVL",
+"2026-09-08"
+],
+"72475696-1220-459b-b4e1-ec7ca1436967": [
+"R&D",
+"likely",
+"SPGI",
+"2026-09-09"
+],
+"737f5877-7818-472a-b192-5a2a25adedd8": [
+"Macro/ETF",
+"likely",
+"XLF",
+"2026-09-09"
+],
+"1863639b-a5ff-4938-9c1d-4cd405c7b415": [
+"Macro/ETF",
+"likely",
+"XLV",
+"2026-09-10"
+],
+"40f302a9-929c-4934-8da6-01da6527df84": [
+"R&D",
+"likely",
+"NOW",
+"2026-09-10"
+],
+"697a7868-bfae-467e-99f5-895d0e220b57": [
+"Macro/ETF",
+"likely",
+"XLF",
+"2026-09-10"
+],
+"6f41f285-53bb-4d51-8e9c-a0347e137ddd": [
+"Macro/ETF",
+"likely",
+"XLV",
+"2026-09-11"
+],
+"5a346d15-8f54-489d-b9c0-5aaddb1b60de": [
+"Unknown",
+"unknown",
+"TSM",
+"2026-09-14"
+],
+"b88370a2-0ac2-4355-9804-d9bbb637c803": [
+"R&D",
+"likely",
+"ZS",
+"2026-09-14"
+],
+"70de68b3-a79d-4ca2-9fc7-11a013862c2a": [
+"Macro/ETF",
+"likely",
+"XLE",
+"2026-09-15"
+],
+"1064193e-3f81-4c36-abaf-afe9bbcdf51c": [
+"Macro/ETF",
+"likely",
+"XLE",
+"2026-09-16"
+],
+"10c3b1b6-8e7f-40f2-9bbb-c28d8b619d42": [
+"Unknown",
+"unknown",
+"MSFT",
+"2026-09-16"
+],
+"26ff1421-95a0-4dc4-99b9-b4c7094afbd5": [
+"Macro/ETF",
+"likely",
+"XLE",
+"2026-09-16"
+],
+"c9a5b68c-5e32-4503-ac78-6eeda79e359c": [
+"R&D",
+"likely",
+"NUE",
+"2026-09-17"
+],
+"81a88eae-fc9a-4ef5-bc4d-8fab95311567": [
+"Macro/ETF",
+"likely",
+"XLE",
+"2026-09-18"
+],
+"88a67ddb-a4bd-4200-a12b-ee2b22534bd7": [
+"Unknown",
+"unknown",
+"GOOGL",
+"2026-09-18"
+],
+"1a9441d7-0fe3-41b5-82ed-dbdad2152669": [
+"Unknown",
+"unknown",
+"REGN",
+"2026-09-22"
+],
+"c99a9a52-18ba-4bf1-bcc4-a077dc05c237": [
+"Macro/ETF",
+"likely",
+"XLK",
+"2026-09-22"
+],
+"21154ddf-3c70-4c01-857b-2e913611682e": [
+"Macro/ETF",
+"likely",
+"XLE",
+"2026-09-23"
+],
+"6f348daf-7e2d-4cd0-94f9-868f0ea1cc70": [
+"R&D",
+"likely",
+"LRCX",
+"2026-09-23"
+],
+"9c7daadf-0ed7-4ffb-93bb-4892ab22c471": [
+"Macro/ETF",
+"likely",
+"QQQ",
+"2026-09-23"
+],
+"9ea86686-d6a3-4b1d-accf-cc13b25cf898": [
+"Macro/ETF",
+"likely",
+"XLK",
+"2026-09-23"
+],
+"a44052d5-09ba-4dd9-82df-9e2c193e8d3e": [
+"Macro/ETF",
+"likely",
+"XLK",
+"2026-09-23"
+],
+"f805053b-6b7a-4e18-8d4a-fe27d12af75a": [
+"Unknown",
+"unknown",
+"META",
+"2026-09-23"
+],
+"84f49fe4-f51f-44cd-b27f-1bc66949ec39": [
+"Macro/ETF",
+"likely",
+"QQQ",
+"2026-09-24"
+],
+"af6f5f8d-2874-4f35-aa4f-bcd0e0a2f8cf": [
+"Macro/ETF",
+"likely",
+"XLE",
+"2026-09-24"
+],
+"b2e48854-8fb1-4a77-8d46-0ca208d9a179": [
+"Macro/ETF",
+"likely",
+"XLK",
+"2026-09-24"
+],
+"1494362f-e870-423e-af36-2fd63698b333": [
+"R&D",
+"likely",
+"CE",
+"2026-09-25"
+],
+"40afbc8d-9b6b-491b-9fdc-9f4499df1b74": [
+"R&D",
+"likely",
+"MU",
+"2026-09-25"
+],
+"562f6d45-aef2-4cbb-96cc-b59a8adb2db8": [
+"R&D",
+"likely",
+"CLOV",
+"2026-09-25"
+],
+"8c4be0bf-5b1c-4237-87e3-cd3d44b15aa6": [
+"R&D",
+"likely",
+"GILD",
+"2026-09-25"
+],
+"b52e0368-b87f-4565-a84f-901a4ee4328d": [
+"R&D",
+"proven",
+"GTLB",
+"2026-09-25"
+],
+"d92f1b0d-c3f5-438f-99cc-75732edb17f7": [
+"R&D",
+"likely",
+"U",
+"2026-09-25"
+],
+"de51956e-04cb-452d-8601-4187e25e640d": [
+"R&D",
+"likely",
+"LRCX",
+"2026-09-25"
+],
+"86b770b0-2a5e-4863-a51a-b9100ef28e8a": [
+"Momentum shorts",
+"likely",
+"QQQ",
+"2026-09-28"
+],
+"d94d7821-9a51-44d8-a3cd-568039073d98": [
+"Macro/ETF",
+"likely",
+"QQQ",
+"2026-09-28"
+],
+"74ac0b48-f7f2-47db-ad14-46b528d7a508": [
+"Macro/ETF",
+"likely",
+"XLK",
+"2026-09-29"
+],
+"8ef3b36c-7182-4274-b756-aa67eb3d8668": [
+"Macro/ETF",
+"likely",
+"XLE",
+"2026-09-29"
+],
+"a9587386-486d-407e-8dfa-ea2aca7c0af0": [
+"SH hedge",
+"proven",
+"SH",
+"2026-09-29"
+],
+"c4fb8df6-e8f8-4b1a-89d9-039963d24ef5": [
+"Macro/ETF",
+"likely",
+"XLK",
+"2026-09-29"
+],
+"c96c268d-b587-4b24-9f27-9848540b033c": [
+"Macro/ETF",
+"likely",
+"XLE",
+"2026-09-29"
+],
+"1130b4a5-c046-4462-b443-1c5c8c7732b9": [
+"Macro/ETF",
+"likely",
+"QQQ",
+"2026-09-30"
+],
+"7d1ff337-e3ea-4a3c-8b77-058da35e8c9a": [
+"Macro/ETF",
+"likely",
+"XLE",
+"2026-09-30"
+],
+"a07030d9-1936-4e35-9744-a6d44b2f674d": [
+"Macro/ETF",
+"likely",
+"XLV",
+"2026-09-30"
+],
+"ea8d66d4-adcc-4681-a64f-88ac0b107ba1": [
+"Macro/ETF",
+"likely",
+"XLE",
+"2026-09-30"
+],
+"269d33ff-d7c6-478e-8c72-93d0270172d4": [
+"Macro/ETF",
+"likely",
+"QQQ",
+"2026-10-01"
+],
+"77d76925-6b18-4471-a750-654815bad3c7": [
+"Macro/ETF",
+"likely",
+"XLK",
+"2026-10-01"
+],
+"a03175cd-e590-4150-bfd3-007eaa0f241d": [
+"Macro/ETF",
+"likely",
+"XLE",
+"2026-10-01"
+],
+"a48596bf-9739-4c0d-884a-b8872fcfd048": [
+"Macro/ETF",
+"likely",
+"XLK",
+"2026-10-01"
+],
+"c3f5413e-1255-4dc6-b1de-186a29890fcd": [
+"Macro/ETF",
+"likely",
+"XLE",
+"2026-10-01"
+],
+"e4d8fc78-1a40-4470-8499-0957e91c63bf": [
+"Macro/ETF",
+"likely",
+"XLE",
+"2026-10-01"
+],
+"15396ff0-4baa-4be0-af0f-ad882e4b5341": [
+"R&D",
+"likely",
+"ETN",
+"2026-10-02"
+],
+"5a81a22a-5f14-4398-801d-47b36af8b52a": [
+"R&D",
+"likely",
+"SAP",
+"2026-10-02"
+],
+"70cae790-20fb-4d05-a2a8-9205d3fca47d": [
+"Momentum shorts",
+"likely",
+"BA",
+"2026-10-02"
+],
+"9506bbdb-7d71-4a39-915e-608d38230384": [
+"R&D",
+"likely",
+"SMCI",
+"2026-10-02"
+],
+"aa3b5c54-7c6b-41b2-b761-7aede1f74502": [
+"Macro/ETF",
+"likely",
+"XLK",
+"2026-10-02"
+],
+"c6265efe-aca5-4f23-be4d-3f0453291ce3": [
+"R&D",
+"proven",
+"DUOL",
+"2026-10-02"
+],
+"cfa1a1ad-df22-4829-9b0f-8ef1df7fb689": [
+"Unknown",
+"unknown",
+"CAT",
+"2026-10-02"
+],
+"d7231b77-9d10-4c67-84a0-89a8a41fcddb": [
+"R&D",
+"likely",
+"HOOD",
+"2026-10-02"
+],
+"dc8129b1-8df3-483e-95fe-abd9e22f6a61": [
+"SH hedge",
+"proven",
+"SH",
+"2026-10-02"
+],
+"e104e2f2-94f2-4206-a2ed-55a299700eb6": [
+"R&D",
+"likely",
+"SNAP",
+"2026-10-02"
+],
+"e2398818-0958-44ec-a7db-906c8ae29eb3": [
+"R&D",
+"likely",
+"APPN",
+"2026-10-02"
+],
+"f670a0e5-3ae9-4057-824c-28b4964cb957": [
+"R&D",
+"likely",
+"JCI",
+"2026-10-02"
+],
+"c1ce8c61-36b4-4b3c-8c43-4b9c43415d53": [
+"Macro/ETF",
+"likely",
+"XLE",
+"2026-10-05"
+],
+"464d3ef5-3c7e-4f30-8d20-04985c9c7640": [
+"Unknown",
+"unknown",
+"GOOGL",
+"2026-10-07"
+],
+"a3a6d1e1-4eb4-4780-aae1-0877e1768ad3": [
+"Macro/ETF",
+"likely",
+"XLE",
+"2026-10-07"
+],
+"bc99eef5-67bd-42c3-8b67-08951c5f9c78": [
+"Unknown",
+"unknown",
+"ABBV",
+"2026-10-07"
+],
+"d0ba4944-82a9-4289-8135-56ecf36911a3": [
+"SH hedge",
+"proven",
+"SH",
+"2026-10-07"
+],
+"d9c924b6-b781-4bc7-a9df-85f35a9c80dc": [
+"R&D",
+"likely",
+"MU",
+"2026-10-07"
+],
+"1a004967-8c92-42f2-aabd-c4da407a50a0": [
+"Unknown",
+"unknown",
+"NVDA",
+"2026-10-09"
+],
+"c34596f3-d6c6-4d1c-a01a-3563b6f05eec": [
+"Macro/ETF",
+"likely",
+"XLK",
+"2026-10-09"
+],
+"f5ff4466-8245-41ab-89aa-1dbb2598d1f8": [
+"R&D",
+"likely",
+"ASAN",
+"2026-10-09"
+],
+"34617039-1695-4d0b-aa80-d06543c773ae": [
+"Macro/ETF",
+"likely",
+"XLE",
+"2026-10-12"
+],
+"50ff56cf-0831-4bc4-a8ca-e08a84fa2f6e": [
+"Macro/ETF",
+"likely",
+"XLV",
+"2026-10-13"
+],
+"a0f32df1-ce1f-41df-81d2-065de1ad49c8": [
+"Macro/ETF",
+"likely",
+"XLE",
+"2026-10-13"
+],
+"15d12669-b1f0-4536-a544-7dbe61a22846": [
+"Manager's own picks",
+"likely",
+"U",
+"2026-10-14"
+],
+"56308b29-7807-4669-8756-3f8d26aadafd": [
+"R&D",
+"likely",
+"AMC",
+"2026-10-14"
+],
+"7cdcde59-4d89-4bf4-b9d3-95776e20a211": [
+"R&D",
+"likely",
+"TXN",
+"2026-10-14"
+],
+"7e5f53dc-d31f-4870-acdc-ca1e5bd7774c": [
+"R&D",
+"likely",
+"ASAN",
+"2026-10-14"
+],
+"80803ac6-6ff2-40d7-9bbe-e26a8dba47af": [
+"R&D",
+"likely",
+"CLOV",
+"2026-10-14"
+],
+"8590a5f4-2d8f-42eb-9cef-0d4779bde0e4": [
+"Momentum shorts",
+"likely",
+"ORCL",
+"2026-10-14"
+],
+"901d4e2f-7e82-473e-9cb1-c14c2057b9f0": [
+"Momentum shorts",
+"likely",
+"KLAC",
+"2026-10-14"
+],
+"a36a59df-810f-4f08-a7a4-5e50e5ad5647": [
+"Unknown",
+"unknown",
+"AMZN",
+"2026-10-14"
+],
+"bdc0b465-aa29-4c42-b5c4-8a1b2efd85bf": [
+"Momentum shorts",
+"likely",
+"AVGO",
+"2026-10-14"
+],
+"d82fe20e-30ae-4d1f-9aaf-a47db456185f": [
+"Manager's own picks",
+"likely",
+"NVDA",
+"2026-10-14"
+],
+"d7b64ac8-cd97-46d9-bec7-adb79b925e2d": [
+"R&D",
+"likely",
+"NU",
+"2026-10-15"
+],
+"1d47fee1-a55b-4011-a35f-4272b24d48b3": [
+"SH hedge",
+"proven",
+"SH",
+"2026-10-16"
+],
+"2107cd00-6a1f-4394-9c98-00d59d4656d1": [
+"Macro/ETF",
+"likely",
+"XLP",
+"2026-10-16"
+],
+"b759e027-ba08-4a21-b7fd-ac644fa7405a": [
+"Macro/ETF",
+"likely",
+"XLV",
+"2026-10-16"
+],
+"c591ed12-1a3d-44eb-9e31-8a8da3466ca8": [
+"Macro/ETF",
+"likely",
+"XLE",
+"2026-10-16"
+],
+"3d7a16e1-9805-4bbf-8378-d662e1ac68de": [
+"R&D",
+"likely",
+"PM",
+"2026-10-20"
+],
+"5d519167-e54e-49a6-b415-f692768ea962": [
+"R&D",
+"likely",
+"M",
+"2026-10-20"
+],
+"6d97a54b-55f1-437e-a7be-124168905878": [
+"R&D",
+"likely",
+"JCI",
+"2026-10-20"
+],
+"62be8a31-b41e-4be6-bb32-70b0e883f6a0": [
+"R&D",
+"likely",
+"AMGN",
+"2026-10-21"
+],
+"cee2d209-e63e-48c4-abfd-7c69264aac71": [
+"Unknown",
+"unknown",
+"REGN",
+"2026-10-21"
+],
+"f0596684-11e8-4355-a80f-283256d0e5a3": [
+"Unknown",
+"unknown",
+"MSFT",
+"2026-10-23"
+],
+"54391856-9a07-42d8-a9c5-777e8b7b12d2": [
+"R&D",
+"likely",
+"HUM",
+"2026-10-28"
+],
+"e9666cd3-d89f-46a3-9dda-869ab7afe7d6": [
+"Unknown",
+"unknown",
+"VRTX",
+"2026-10-29"
+],
+"ac02b94f-7854-44d2-8478-74e077ad28f3": [
+"Macro/ETF",
+"likely",
+"XLP",
+"2026-10-30"
+],
+"c89dca59-df97-4245-9331-ab146553c095": [
+"Macro/ETF",
+"likely",
+"XLP",
+"2026-10-30"
+],
+"dd51f531-83da-4c11-a210-aed5925c24cb": [
+"Momentum shorts",
+"likely",
+"ORCL",
+"2026-10-30"
+],
+"26a5b2a8-d8ca-4206-91c4-1ff1548ab6ee": [
+"R&D",
+"proven",
+"ICE",
+"2026-11-02"
+],
+"45f65a1b-a2c4-4137-ab8f-d2d4526728f7": [
+"R&D",
+"likely",
+"ABNB",
+"2026-11-02"
+],
+"5224758a-5ef6-4a65-a089-93aa87fce6d6": [
+"R&D",
+"likely",
+"RCL",
+"2026-11-02"
+],
+"5ebbbc65-8e9c-4f56-80b2-e5b0e1c65261": [
+"R&D",
+"likely",
+"MDT",
+"2026-11-02"
+],
+"7bfaed32-5395-493b-a6bd-7e941d01f6a9": [
+"R&D",
+"likely",
+"ABT",
+"2026-11-02"
+],
+"9f819b1a-4b91-434d-9d37-66d822a2ca34": [
+"R&D",
+"likely",
+"AXP",
+"2026-11-02"
+],
+"b0c221ae-2cad-4ae6-98aa-6f7e9ceb0878": [
+"R&D",
+"likely",
+"CL",
+"2026-11-02"
+],
+"c7552bc3-ab33-42d2-b61b-4257a1353fda": [
+"R&D",
+"likely",
+"AMGN",
+"2026-11-02"
+],
+"d2c005f1-e3e3-41dc-9d3a-96d1ab8592a8": [
+"Macro/ETF",
+"likely",
+"XLP",
+"2026-11-02"
+],
+"e8f8f10c-2151-4cc2-8a29-78fb0341cff9": [
+"R&D",
+"proven",
+"MNDY",
+"2026-11-02"
+],
+"6ff7c4c2-2f9f-4877-b00b-c618e55cfc5c": [
+"Unknown",
+"unknown",
+"VRTX",
+"2026-11-04"
+],
+"d963fd45-1823-44e4-9181-cc2295b28491": [
+"Macro/ETF",
+"likely",
+"XLP",
+"2026-11-04"
+],
+"203a7975-56e2-4b22-ab07-96ec90829268": [
+"Momentum shorts",
+"likely",
+"QCOM",
+"2026-11-05"
+],
+"3bdf95be-ff70-4f5f-a3a8-c152cfc39415": [
+"Macro/ETF",
+"likely",
+"XLY",
+"2026-11-05"
+],
+"4f08d43a-9e97-482a-bd8e-7f9c79026bb4": [
+"Macro/ETF",
+"likely",
+"XLF",
+"2026-11-05"
+],
+"5096ab3b-6f68-46d1-9b01-57a6c27bc84a": [
+"Momentum shorts",
+"likely",
+"QCOM",
+"2026-11-05"
+],
+"6f6ffe36-910a-430c-89dc-26124b10909a": [
+"Momentum shorts",
+"likely",
+"AVGO",
+"2026-11-05"
+],
+"99dbba50-1bc6-4e74-a72a-c9122792e037": [
+"Momentum shorts",
+"likely",
+"ORCL",
+"2026-11-05"
+],
+"a670f696-cc7a-478d-a015-17d93f15d6c2": [
+"Macro/ETF",
+"likely",
+"XLP",
+"2026-11-06"
+],
+"bd180955-1360-4176-a32b-84584eb7b020": [
+"Macro/ETF",
+"likely",
+"XLV",
+"2026-11-06"
+],
+"dff86b8b-362c-459b-8962-268e20772b4a": [
+"Macro/ETF",
+"likely",
+"XLU",
+"2026-11-06"
+],
+"1ac72e91-7e2b-4d82-a9ae-2b1c1314230d": [
+"Macro/ETF",
+"likely",
+"XLV",
+"2026-11-09"
+],
+"86be9a52-bd5a-4172-9d99-2f04aba92092": [
+"Macro/ETF",
+"likely",
+"TLT",
+"2026-11-09"
+],
+"d69c9c9c-f76f-4de5-a0aa-1a3143c06cb8": [
+"Macro/ETF",
+"likely",
+"XLP",
+"2026-11-09"
+],
+"f144674e-9844-4b43-a179-65a12fa3fe41": [
+"Momentum shorts",
+"likely",
+"KLAC",
+"2026-11-09"
+],
+"f43a1043-639e-4aa6-b280-a64d7556bea7": [
+"Momentum shorts",
+"likely",
+"SMCI",
+"2026-11-09"
+],
+"352ad97f-5687-4b54-a57a-72d0846147d1": [
+"R&D",
+"proven",
+"RL",
+"2026-11-11"
+],
+"5ad23041-ad30-4481-8780-ea765d2251b3": [
+"R&D",
+"likely",
+"AXP",
+"2026-11-11"
+],
+"5f0a64c0-b090-40b5-a6be-ea42bcca7fd5": [
+"R&D",
+"likely",
+"ECL",
+"2026-11-11"
+],
+"6fafa1d7-21d9-426d-87de-d7a20dd77278": [
+"R&D",
+"likely",
+"TXN",
+"2026-11-11"
+],
+"7a818a8a-1968-40aa-8d75-304cca08cfa6": [
+"Unknown",
+"unknown",
+"MSFT",
+"2026-11-11"
+],
+"7e10dac7-6848-4fa0-9784-7654c2d229f0": [
+"R&D",
+"likely",
+"ZION",
+"2026-11-11"
+],
+"87ee0584-d28b-4cce-99f1-8e504171736f": [
+"R&D",
+"likely",
+"FITB",
+"2026-11-11"
+],
+"883a9b09-99d9-4f6f-b595-18594e24d352": [
+"Unknown",
+"unknown",
+"JPM",
+"2026-11-11"
+],
+"92119402-9f5e-4642-b81e-bf379e1d14ff": [
+"R&D",
+"likely",
+"INCY",
+"2026-11-11"
+],
+"929f9706-76d3-43ac-92ff-c702375297f1": [
+"R&D",
+"likely",
+"VRTX",
+"2026-11-11"
+],
+"943a3a8b-ff52-4abc-9691-95def502cb59": [
+"R&D",
+"proven",
+"LMT",
+"2026-11-11"
+],
+"97c751e5-19b2-4e30-b24e-eff95145f5a1": [
+"R&D",
+"likely",
+"ROST",
+"2026-11-11"
+],
+"9cd75375-04a9-40c2-92d7-f3c5151d0b40": [
+"R&D",
+"likely",
+"NEM",
+"2026-11-11"
+],
+"bb2cd6d7-7188-4186-8742-8c8d677c3441": [
+"Momentum shorts",
+"likely",
+"KLAC",
+"2026-11-11"
+],
+"c4375394-a1d2-4d4c-9289-186ee75c5150": [
+"Unknown",
+"unknown",
+"AAPL",
+"2026-11-11"
+],
+"c536bafa-0d9a-47b9-83fd-cd1cd8292a29": [
+"R&D",
+"likely",
+"ABNB",
+"2026-11-11"
+],
+"c60a72a7-419d-402b-a9cf-be1077edddfc": [
+"R&D",
+"proven",
+"RTX",
+"2026-11-11"
+],
+"ecf59ae4-84e3-4afb-b456-a8816d92afca": [
+"Momentum shorts",
+"likely",
+"AMAT",
+"2026-11-11"
+],
+"f8dc6429-ff32-4315-b9d9-818cbec62545": [
+"R&D",
+"likely",
+"KEY",
+"2026-11-11"
+],
+"57f7ce21-0d0f-4420-b6e7-07340bc64fe2": [
+"R&D",
+"likely",
+"ABT",
+"2026-11-12"
+],
+"968288a3-11bb-4b09-8d63-2e71322f2b27": [
+"Unknown",
+"unknown",
+"TMO",
+"2026-11-12"
+],
+"e6fb4a3e-7da3-4faa-b2c8-53d66ea83666": [
+"Momentum shorts",
+"likely",
+"ARM",
+"2026-11-12"
+],
+"357a207b-3bb5-4c94-8d03-83c3a1d4f690": [
+"R&D",
+"proven",
+"AMZN",
+"2026-11-16"
+],
+"77804baf-648d-4874-ac39-729554189090": [
+"R&D",
+"proven",
+"ANET",
+"2026-11-16"
+],
+"d4b76f26-4160-4ca6-b636-d92fd8f9321f": [
+"R&D",
+"proven",
+"ABBV",
+"2026-11-18"
+],
+"5027f959-aa1d-4b00-9d17-a22be2cc2c18": [
+"SH hedge",
+"proven",
+"SH",
+"2026-11-19"
+],
+"a514f491-d12b-448e-a011-c0634097cbfd": [
+"SH hedge",
+"proven",
+"SH",
+"2026-11-20"
+],
+"dde80e42-5469-4803-9e57-eba391c3aa06": [
+"SH hedge",
+"proven",
+"SH",
+"2026-11-20"
+],
+"145456b3-5924-4410-a9a1-f91c6b11cb8d": [
+"SH hedge",
+"proven",
+"SH",
+"2026-11-23"
+],
+"17cf68c2-5f2a-4371-9d54-00c3f09a63e7": [
+"SH hedge",
+"proven",
+"SH",
+"2026-11-23"
+],
+"1fe32e04-fe78-4a9d-ab42-d50b8165103d": [
+"SH hedge",
+"proven",
+"SH",
+"2026-11-23"
+],
+"31ca5fe1-c998-42e5-916d-59427a6fdaea": [
+"SH hedge",
+"proven",
+"SH",
+"2026-11-23"
+],
+"379a5e78-9e2b-4ec8-a23b-c77688fd510b": [
+"SH hedge",
+"proven",
+"SH",
+"2026-11-23"
+],
+"44cf5231-6480-4a80-adbc-c9a0fbd98bbc": [
+"SH hedge",
+"proven",
+"SH",
+"2026-11-23"
+],
+"44d0d7c8-04a9-4aa2-94da-9d7d794eaabe": [
+"SH hedge",
+"proven",
+"SH",
+"2026-11-23"
+],
+"47035528-a2ca-4efd-93c0-9b1b08810ea1": [
+"SH hedge",
+"proven",
+"SH",
+"2026-11-23"
+],
+"59f0a0f3-2d39-4ef6-81cf-c9eb05f0eb1c": [
+"SH hedge",
+"proven",
+"SH",
+"2026-11-23"
+],
+"5f4874a8-9cdf-4c39-bdb8-f0f566eae8d3": [
+"SH hedge",
+"proven",
+"SH",
+"2026-11-23"
+],
+"6978b45e-0f05-4091-b537-5466bf768474": [
+"SH hedge",
+"proven",
+"SH",
+"2026-11-23"
+],
+"6de6aeef-d205-4ca1-8a98-f8bb1cdd8369": [
+"SH hedge",
+"proven",
+"SH",
+"2026-11-23"
+],
+"7ad3f859-c6a2-4abf-a9d0-d0738416ab38": [
+"SH hedge",
+"proven",
+"SH",
+"2026-11-23"
+],
+"881057eb-63b7-481c-bb90-016498774fed": [
+"SH hedge",
+"proven",
+"SH",
+"2026-11-23"
+],
+"9268e549-bc3d-464a-a3f0-da242e180560": [
+"SH hedge",
+"proven",
+"SH",
+"2026-11-23"
+],
+"99af212b-587d-498d-8791-b96cf92b64db": [
+"SH hedge",
+"proven",
+"SH",
+"2026-11-23"
+],
+"9b227086-9b86-4e7f-aa34-773def426d86": [
+"SH hedge",
+"proven",
+"SH",
+"2026-11-23"
+],
+"b121790b-6a5b-458c-91d0-6692493e2347": [
+"SH hedge",
+"proven",
+"SH",
+"2026-11-23"
+],
+"b60a9fe0-9fc8-4efb-b207-db3e967c1712": [
+"SH hedge",
+"proven",
+"SH",
+"2026-11-23"
+],
+"b9c116bc-e4e3-44ea-8856-f197f4597827": [
+"SH hedge",
+"proven",
+"SH",
+"2026-11-23"
+],
+"c8f41b89-c28d-4cee-b63f-59dc30097e7c": [
+"SH hedge",
+"proven",
+"SH",
+"2026-11-23"
+],
+"ce2a0deb-42ef-45ca-ad05-6e8c3b283ce5": [
+"SH hedge",
+"proven",
+"SH",
+"2026-11-23"
+],
+"cf4cbfc1-9d2f-4599-bb2e-385990aeea7e": [
+"SH hedge",
+"proven",
+"SH",
+"2026-11-23"
+],
+"d0ba7522-1bb1-46d5-af20-ad22f0514543": [
+"SH hedge",
+"proven",
+"SH",
+"2026-11-23"
+],
+"d31be463-ab24-4ed0-a9ae-95c9b49e706d": [
+"SH hedge",
+"proven",
+"SH",
+"2026-11-23"
+],
+"d513fc15-8c59-42ce-a585-bd348a3f1284": [
+"SH hedge",
+"proven",
+"SH",
+"2026-11-23"
+],
+"f84813d3-4515-4f4e-ba6b-574c870a61c3": [
+"SH hedge",
+"proven",
+"SH",
+"2026-11-23"
+],
+"fb3ae654-d3bd-422b-8f11-6c74e63b259b": [
+"SH hedge",
+"proven",
+"SH",
+"2026-11-23"
+],
+"21883b46-9b61-4078-887f-5a2c4f2d75cd": [
+"R&D",
+"proven",
+"SNAP",
+"2026-12-02"
+],
+"37812f4c-7918-49f8-87c1-f994232da15c": [
+"R&D",
+"proven",
+"LOW",
+"2026-12-02"
+],
+"59cdd997-b893-442c-955c-11c114803cc4": [
+"R&D",
+"proven",
+"ICE",
+"2026-12-02"
+],
+"7f8acafb-cca1-4c39-be7e-bc2f601feda0": [
+"R&D",
+"proven",
+"ANET",
+"2026-12-02"
+],
+"89c5fffa-4165-4d38-8a75-fd14ff3788d9": [
+"Macro/ETF",
+"likely",
+"XLP",
+"2026-12-02"
+],
+"8e6f99b5-f711-4956-af67-729b01eb79d9": [
+"R&D",
+"proven",
+"FDX",
+"2026-12-02"
+],
+"9ed64f1c-8acf-4a66-8ea7-203303382907": [
+"R&D",
+"proven",
+"NUE",
+"2026-12-02"
+],
+"a389b379-db1d-4dee-8f78-cd81e4f2e53c": [
+"Momentum shorts",
+"likely",
+"INTC",
+"2026-12-02"
+],
+"b0ff5612-04e4-44a1-aa15-5577e288604d": [
+"R&D",
+"proven",
+"ABNB",
+"2026-12-02"
+],
+"b22d10f6-91f3-4d36-8d6e-b36059bbc40d": [
+"R&D",
+"proven",
+"CLX",
+"2026-12-02"
+],
+"dd7b90d4-7139-4256-94f9-c80523fd9fc3": [
+"R&D",
+"proven",
+"RL",
+"2026-12-02"
+],
+"eccaeeff-8931-4915-813b-de92fc0c1ad2": [
+"R&D",
+"proven",
+"DXCM",
+"2026-12-02"
+],
+"1398b947-3948-419c-ba5c-121821014301": [
+"SH hedge",
+"proven",
+"SH",
+"2026-12-07"
+],
+"818d3235-a5b3-4720-9ca9-db31a28d698a": [
+"SH hedge",
+"proven",
+"SH",
+"2026-12-07"
+],
+"90f643a3-e482-49b8-9e5f-e810928c8638": [
+"SH hedge",
+"proven",
+"SH",
+"2026-12-07"
+],
+"54f56e1f-69bb-426e-bca1-f140d4ddf414": [
+"SH hedge",
+"proven",
+"SH",
+"2026-12-08"
+],
+"6e2a8cde-d505-4fce-9f9d-81f412467838": [
+"SH hedge",
+"proven",
+"SH",
+"2026-12-08"
+],
+"88262cee-6ee2-49e5-a4ab-4b8dd80c28c9": [
+"SH hedge",
+"proven",
+"SH",
+"2026-12-09"
+],
+"8d816b43-d14a-44ee-aee0-3e631f6d44f0": [
+"SH hedge",
+"proven",
+"SH",
+"2026-12-10"
+],
+"c2065ce5-52e9-4940-9da7-a38431972684": [
+"SH hedge",
+"proven",
+"SH",
+"2026-12-10"
+],
+"f4f5ec38-8d16-475e-830f-b3a02c77f85f": [
+"SH hedge",
+"proven",
+"SH",
+"2026-12-10"
+],
+"2b3d5150-04ee-461b-97d6-88cdb0e8c99c": [
+"SH hedge",
+"proven",
+"SH",
+"2026-12-11"
+],
+"6797c3ec-113e-4130-99b8-33ea8e6ea101": [
+"SH hedge",
+"proven",
+"SH",
+"2026-12-11"
+],
+"c5143f84-d7f5-42fa-8a56-5481e699ad20": [
+"SH hedge",
+"proven",
+"SH",
+"2026-12-11"
+],
+"ef4a8aa1-1a7c-47ba-baf3-349e193e8b7b": [
+"SH hedge",
+"proven",
+"SH",
+"2026-12-11"
+],
+"13155cc3-fa05-4e4d-8ef0-b7d45aeec813": [
+"R&D",
+"proven",
+"MAR",
+"2026-12-14"
+],
+"296d64e2-b15f-454b-9afc-53648345a647": [
+"SH hedge",
+"proven",
+"SH",
+"2026-12-14"
+],
+"4c10dc93-9911-4552-be34-bb858c0216f9": [
+"R&D",
+"proven",
+"APPN",
+"2026-12-14"
+],
+"c2d222d4-aea4-4a62-af9a-81154006accf": [
+"SH hedge",
+"proven",
+"SH",
+"2026-12-14"
+],
+"cefd5868-6748-4f97-9eb5-0cd7ffe6a0b2": [
+"R&D",
+"proven",
+"CME",
+"2026-12-14"
+],
+"d7de3661-8ede-470f-a0d2-41972a5aebf2": [
+"R&D",
+"proven",
+"DLTR",
+"2026-12-14"
+],
+"e8ca69bd-17b8-4a16-8369-2a9781960203": [
+"SH hedge",
+"proven",
+"SH",
+"2026-12-14"
+],
+"1c3f0ef7-06cf-4a41-a28d-e123e5721399": [
+"SH hedge",
+"proven",
+"SH",
+"2026-12-15"
+],
+"41fa3e66-1a36-4621-8782-a958c9877f7a": [
+"SH hedge",
+"proven",
+"SH",
+"2026-12-15"
+],
+"b43a64a1-540a-4ff3-9b29-6251960e4154": [
+"SH hedge",
+"proven",
+"SH",
+"2026-12-15"
+],
+"d10b49a8-b761-4c7b-b947-b69e2ed2a1ac": [
+"SH hedge",
+"proven",
+"SH",
+"2026-12-15"
+],
+"3756d80d-b8a0-4d2e-a78a-849c8739d553": [
+"SH hedge",
+"proven",
+"SH",
+"2026-12-16"
+],
+"4178593b-2157-41c1-9d99-019f9e76bfba": [
+"SH hedge",
+"proven",
+"SH",
+"2026-12-16"
+],
+"bd636788-9cba-454f-a190-e3df9292a2b0": [
+"SH hedge",
+"proven",
+"SH",
+"2026-12-16"
+],
+"f32f878d-58dd-4e20-92f6-0ac50f8a6194": [
+"SH hedge",
+"proven",
+"SH",
+"2026-12-16"
+],
+"42295c61-fd9f-468d-af89-12e38f7313fa": [
+"SH hedge",
+"proven",
+"SH",
+"2026-12-17"
+],
+"a3cac1cf-1bb8-4605-b5b8-8a0410b3930b": [
+"SH hedge",
+"proven",
+"SH",
+"2026-12-17"
+],
+"c1dec5b1-638e-4cda-beaa-0ae2613e2255": [
+"SH hedge",
+"proven",
+"SH",
+"2026-12-17"
+],
+"cd90303b-22a3-4f38-9c94-8f8808153d65": [
+"SH hedge",
+"proven",
+"SH",
+"2026-12-17"
+],
+"74a46d31-90df-4273-b481-c609a0db46b1": [
+"SH hedge",
+"proven",
+"SH",
+"2026-12-18"
+]
+}
+}

@@ -18,6 +18,15 @@ that matter are:
                   stop-loss / take-profit / max-hold exits
     Account       broker equity against the $100,000 start
 
+Team rows (2026-12-26, Jack approved): the same lots split a second way, by the
+team whose idea each trade was: Macro/ETF, R&D, ML, FI, First Eagle, the
+Manager's own (ReviewAgent) picks, the SH hedge, the momentum-short rule, the
+board, and Unknown as a row of its own. Lots opened before 2026-12-25 take the
+team found by the 12-26 trade trace (trade_team_history.json, with its
+proven / likely / unknown confidence); newer lots take the order ledger's
+team, then the order stamp, else Unknown. The team rows must add up to the
+books' total, or the board does not reconcile.
+
 For each book: trades, closed lots, win %, realized $, open $, total $, peak
 capital, return on peak capital, and **SPY on the same money**: what each lot's
 cost would have made in SPY over the same dates (entry fill -> exit fill, or
@@ -62,6 +71,27 @@ FE = "First Eagle"
 LEGACY = "Legacy"
 FE_LANE_SOURCE = "Chairman manual conviction (FE lane)"
 FE_TEAMS = frozenset({"pod_fe", "fe", "first eagle", "first_eagle"})
+# ── teams (2026-12-26) ───────────────────────────────────────────────────────
+# Jack approved a row per team on the daily board (12-26). The two books above
+# stay as they are (the freeze and the 5-day reconcile streak read them); the
+# team rows split the SAME lots a second way, so they add up to the same total
+# and therefore to the broker. Unknown is a row of its own, never folded into a
+# team: a lot nobody can trace is shown as unknown, not guessed.
+TEAM_ROWS = ("Macro/ETF", "R&D", "ML", "FI", "First Eagle", "Manager's own picks",
+             "SH hedge", "Momentum shorts", "Board", "Unknown")
+UNKNOWN = "Unknown"
+# order_ledger "team" values (pod_ledger.attributing) -> row. Writers on main:
+# main.py/pod_ledger pod3_macro, fi_executor fi, fe_executor pod_fe, manager_agent
+# hedge + _resolve_pod_id (pod1_rd/pod2_ml/pod3_macro; "manager_review" for the
+# Manager's own ReviewAgent picks once the G13/H4 fix lands), board_meeting board.
+# A value not listed here goes to Unknown AND is named in team_warnings, so a
+# new writer shows up instead of silently landing in R&D (G13's failure).
+LEDGER_TEAM_ROWS = {"pod3_macro": "Macro/ETF", "pod1_rd": "R&D", "pod2_ml": "ML",
+                    "fi": "FI", "hedge": "SH hedge", "board": "Board",
+                    "manager_review": "Manager's own picks",
+                    **{t: "First Eagle" for t in FE_TEAMS}}
+TEAM_PREFIX = "team:"     # history CSV "book" value for a team row
+TEAM_HISTORY_PATH = BASE / "trade_team_history.json"   # tracked, deployed (not data/)
 HISTORY_COLS = ("date", "book", "trades", "closed", "realized_usd", "open_usd",
                 "total_usd", "spy_same_money_usd", "vs_spy_usd", "equity",
                 "reconcile_gap_usd", "status")
@@ -101,12 +131,54 @@ def book_of(order_id, client_order_id, symbol, ledger_team=None, buy_log_source=
     return LEGACY
 
 
+def team_of(fill, history=None, ledger_team=None, buy_log_source=None,
+            fe_manual_symbols=frozenset()):
+    """(row, confidence, warning) for an OPENING fill. First match wins:
+      1 the 12-26 trade trace (trade_team_history.json) for lots opened before
+        2026-12-25; its confidence is kept (proven / likely / unknown)
+      2 the order ledger's team, recorded at submission -> proven
+        ("unattributed" falls through; an unmapped value -> Unknown + warning)
+      3 First Eagle by the book rules (stamp fe*, FE-lane buy_log) -> proven
+      4 an SH buy -> SH hedge (the regime/tail hedge is the only SH buyer) -> proven
+      5 stamp "main": a buy is ETF Pod 3 (Step 4d), a short is the momentum-short
+        rule (the only short opener) -> likely
+      6 Unknown"""
+    oid, coid, sym = str(fill["id"]), fill.get("client_order_id") or "", fill["symbol"]
+    h = (history or {}).get(oid)
+    if h:
+        if h[2] == sym:
+            return h[0], h[1], None
+        warn = f"trace says {oid} opened {h[2]}, broker says {sym}: ignored"
+    else:
+        warn = None
+    team = str(ledger_team or "").strip().lower()
+    if team and team != "unattributed":
+        if team in LEDGER_TEAM_ROWS:
+            return LEDGER_TEAM_ROWS[team], "proven", warn
+        return UNKNOWN, "unknown", f"order ledger team {team!r} maps to no row ({sym} {oid})"
+    if book_of(oid, coid, sym, buy_log_source=buy_log_source,
+               fe_manual_symbols=fe_manual_symbols) == FE:
+        return "First Eagle", "proven", warn
+    buy = str(fill.get("side", "")).lower().endswith("buy")
+    if buy and sym == "SH":
+        return "SH hedge", "proven", warn
+    if _stamp_source(coid).lower() == "main":
+        return ("Macro/ETF" if buy else "Momentum shorts"), "likely", warn
+    return UNKNOWN, "unknown", warn
+
+
+def load_team_history(path=None):
+    d = _load_json(path or TEAM_HISTORY_PATH, {})
+    return d.get("orders", {}) if isinstance(d, dict) else {}
+
+
 # ── lots ─────────────────────────────────────────────────────────────────────
-def build_lots(fills, book_fn):
+def build_lots(fills, book_fn, team_fn=None):
     """FIFO lots from fills sorted by time. A fill is a dict with id, client_order_id,
     symbol, side ('buy'/'sell'), qty, price, date ('YYYY-MM-DD').
     Closing fills match the oldest opposite lot of the same symbol; the P&L
-    belongs to the book that opened the lot. Returns (lots, open_qty_by_symbol)."""
+    belongs to the book that opened the lot. team_fn(fill) -> (team, confidence,
+    warning) tags each lot with a team the same way. Returns (lots, open_qty_by_symbol)."""
     lots = {}
     book_q = defaultdict(deque)
     for f in sorted(fills, key=lambda x: (x["date"], x.get("ts", ""))):
@@ -129,6 +201,9 @@ def build_lots(fills, book_fn):
             lots[lid] = dict(book=book_fn(f), symbol=s, qty=rest, price=px, side=sgn,
                              entry_date=f["date"], exit_date=None, realized=0.0,
                              closed=False, open_qty=0.0, open_pl=0.0)
+            if team_fn is not None:
+                t, conf, warn = team_fn(f)
+                lots[lid].update(team=t, team_conf=conf, team_warning=warn)
             book_q[s].append([rest * sgn, px, lid])
     open_qty = defaultdict(float)
     for s, dq in book_q.items():
@@ -171,41 +246,45 @@ def spy_same_money(info, spy, today):
 
 
 # ── the table ────────────────────────────────────────────────────────────────
-def score(lots, equity, spy, today, broker_qty=None, open_qty=None, unmarked=()):
-    rows = {}
-    for b in BOOKS:
-        mine = [i for i in lots.values() if i["book"] == b]
-        closed = [i for i in mine if i["closed"]]
-        realized = sum(i["realized"] for i in mine)
-        open_pl = sum(i["open_pl"] for i in mine)
-        spy_pl = [spy_same_money(i, spy, today) for i in mine]
-        spy_known = all(x is not None for x in spy_pl)
-        # peak capital: the most this book had in open lots at any one moment
-        events = []
-        for i in mine:
-            cost = i["qty"] * i["price"]
-            events.append((i["entry_date"], 1, cost))
-            if i["closed"]:
-                events.append((i["exit_date"], 0, -cost))
-        dep = peak = 0.0
-        for _d, _o, c in sorted(events):
-            dep += c
-            peak = max(peak, dep)
-        total = realized + open_pl
-        rows[b] = dict(
-            trades=len(mine), closed=len(closed),
-            win_pct=round(100.0 * sum(i["realized"] > 0 for i in closed) / len(closed), 1)
-            if closed else None,
-            realized_usd=round(realized, 2), open_usd=round(open_pl, 2),
-            total_usd=round(total, 2), peak_capital_usd=round(peak, 2),
-            return_on_peak_pct=round(100.0 * total / peak, 2) if peak else None,
-            spy_same_money_usd=round(sum(spy_pl), 2) if spy_known and mine else
-            (0.0 if not mine else None),
-            open_positions=len({i["symbol"] for i in mine if abs(i["open_qty"]) > 1e-9}),
-        )
-        sm = rows[b]["spy_same_money_usd"]
-        rows[b]["vs_spy_usd"] = round(total - sm, 2) if sm is not None else None
+def _row(mine, spy, today):
+    """One table row (a book or a team) from its lots."""
+    closed = [i for i in mine if i["closed"]]
+    realized = sum(i["realized"] for i in mine)
+    open_pl = sum(i["open_pl"] for i in mine)
+    spy_pl = [spy_same_money(i, spy, today) for i in mine]
+    spy_known = all(x is not None for x in spy_pl)
+    # peak capital: the most this book had in open lots at any one moment
+    events = []
+    for i in mine:
+        cost = i["qty"] * i["price"]
+        events.append((i["entry_date"], 1, cost))
+        if i["closed"]:
+            events.append((i["exit_date"], 0, -cost))
+    dep = peak = 0.0
+    for _d, _o, c in sorted(events):
+        dep += c
+        peak = max(peak, dep)
+    total = realized + open_pl
+    row = dict(
+        trades=len(mine), closed=len(closed),
+        win_pct=round(100.0 * sum(i["realized"] > 0 for i in closed) / len(closed), 1)
+        if closed else None,
+        realized_usd=round(realized, 2), open_usd=round(open_pl, 2),
+        total_usd=round(total, 2), peak_capital_usd=round(peak, 2),
+        return_on_peak_pct=round(100.0 * total / peak, 2) if peak else None,
+        spy_same_money_usd=round(sum(spy_pl), 2) if spy_known and mine else
+        (0.0 if not mine else None),
+        open_positions=len({i["symbol"] for i in mine if abs(i["open_qty"]) > 1e-9}),
+    )
+    sm = row["spy_same_money_usd"]
+    row["vs_spy_usd"] = round(total - sm, 2) if sm is not None else None
 
+    return row
+
+
+def score(lots, equity, spy, today, broker_qty=None, open_qty=None, unmarked=()):
+    rows = {b: _row([i for i in lots.values() if i["book"] == b], spy, today)
+            for b in BOOKS}
     lot_total = sum(r["total_usd"] for r in rows.values())
     acct_pnl = (equity - START_EQUITY) if equity is not None else None
     gap = round(acct_pnl - lot_total, 2) if acct_pnl is not None else None
@@ -228,6 +307,25 @@ def score(lots, equity, spy, today, broker_qty=None, open_qty=None, unmarked=())
         problems.append(f"open lots with no broker price: {list(unmarked)}")
     if not spy:
         problems.append("no SPY prices")
+    teams, team_warnings = None, []
+    if any("team" in i for i in lots.values()):
+        teams = {}
+        for t in TEAM_ROWS:
+            mine = [i for i in lots.values() if i.get("team") == t]
+            teams[t] = _row(mine, spy, today)
+            for c in ("proven", "likely", "unknown"):
+                teams[t][c] = sum(i.get("team_conf") == c for i in mine)
+        stray = sorted({i.get("team") for i in lots.values()} - set(TEAM_ROWS))
+        if stray:
+            problems.append(f"lots with a team that has no row: {stray}")
+        team_total = round(sum(r["total_usd"] for r in teams.values()), 2)
+        if abs(team_total - lot_total) > 0.05:
+            problems.append(f"team rows add to ${team_total:,.2f}, books to ${lot_total:,.2f}")
+        team_warnings = sorted({i["team_warning"] for i in lots.values() if i.get("team_warning")})
+        if abs(teams["First Eagle"]["total_usd"] - rows[FE]["total_usd"]) > 0.05:
+            team_warnings.append(
+                f"First Eagle team row ${teams['First Eagle']['total_usd']:,.2f} != "
+                f"First Eagle book ${rows[FE]['total_usd']:,.2f}")
     account = dict(
         equity=round(equity, 2) if equity is not None else None,
         pnl_usd=round(acct_pnl, 2) if acct_pnl is not None else None,
@@ -243,6 +341,7 @@ def score(lots, equity, spy, today, broker_qty=None, open_qty=None, unmarked=())
         date=today, status="RECONCILED" if not problems else "DOES_NOT_RECONCILE",
         problems=problems, books=rows, account=account, inception=INCEPTION,
         tolerance_usd=RECONCILE_TOL_USD, qty_mismatch=qty_mismatch,
+        **({"teams": teams, "team_warnings": team_warnings} if teams is not None else {}),
     )
 
 
@@ -254,7 +353,9 @@ def month_to_date(history_rows, board):
         if r["date"][:7] < month:
             base[r["book"]] = float(r["total_usd"])
     out = {}
-    for b, row in board["books"].items():
+    named = list(board["books"].items()) + [
+        (TEAM_PREFIX + t, r) for t, r in (board.get("teams") or {}).items()]
+    for b, row in named:
         out[b] = round(row["total_usd"] - base[b], 2) if b in base else None
     return out
 
@@ -325,9 +426,10 @@ def attribution_inputs():
     return team_by_id, src_by_id, fe_manual
 
 
-def compute(today=None, broker=None, attribution=None):
+def compute(today=None, broker=None, attribution=None, team_history=None):
     fills, prices, broker_qty, equity, spy = broker or fetch_broker()
     team_by_id, src_by_id, fe_manual = attribution or attribution_inputs()
+    history = load_team_history() if team_history is None else team_history
     today = today or datetime.now(timezone.utc).date().isoformat()
 
     def book_fn(f):
@@ -335,7 +437,12 @@ def compute(today=None, broker=None, attribution=None):
                        ledger_team=team_by_id.get(f["id"]) or team_by_id.get(f["client_order_id"]),
                        buy_log_source=src_by_id.get(f["id"]), fe_manual_symbols=fe_manual)
 
-    lots, open_qty = build_lots(fills, book_fn)
+    def team_fn(f):
+        return team_of(f, history,
+                       ledger_team=team_by_id.get(f["id"]) or team_by_id.get(f["client_order_id"]),
+                       buy_log_source=src_by_id.get(f["id"]), fe_manual_symbols=fe_manual)
+
+    lots, open_qty = build_lots(fills, book_fn, team_fn)
     unmarked = mark(lots, prices)
     board = score(lots, equity, spy, today, broker_qty, open_qty, unmarked)
     board["fills"] = len(fills)
@@ -354,7 +461,9 @@ def read_history(path=HISTORY_PATH):
 
 def history_rows(board):
     out = []
-    for b, r in board["books"].items():
+    named = list(board["books"].items()) + [
+        (TEAM_PREFIX + t, r) for t, r in (board.get("teams") or {}).items()]
+    for b, r in named:
         out.append(dict(date=board["date"], book=b, trades=r["trades"], closed=r["closed"],
                         realized_usd=r["realized_usd"], open_usd=r["open_usd"],
                         total_usd=r["total_usd"], spy_same_money_usd=r["spy_same_money_usd"],
@@ -416,6 +525,20 @@ def render(board):
                      f"{_usd(r['realized_usd']):>9} {_usd(r['open_usd']):>8} "
                      f"{_usd(r['total_usd']):>8} {_usd(r['spy_same_money_usd']):>10} "
                      f"{_usd(r['vs_spy_usd']):>8} {_usd(mtd.get(b)):>7} {r['open_positions']:>4}")
+    if board.get("teams"):
+        lines.append("By team (same lots, split by the team whose idea it was; "
+                     "proven/likely/unknown = how sure the attribution is)")
+        lines.append(f"{'team':20} {'trades':>6} {'prov':>4} {'lkly':>4} {'unk':>4} {'win%':>5} "
+                     f"{'total':>8} {'SPY same $':>10} {'vs SPY':>8} {'MTD':>7} {'held':>4}")
+        for t, r in board["teams"].items():
+            win = "-" if r["win_pct"] is None else f"{r['win_pct']:.0f}"
+            lines.append(f"{t:20} {r['trades']:>6} {r['proven']:>4} {r['likely']:>4} "
+                         f"{r['unknown']:>4} {win:>5} {_usd(r['total_usd']):>8} "
+                         f"{_usd(r['spy_same_money_usd']):>10} {_usd(r['vs_spy_usd']):>8} "
+                         f"{_usd(mtd.get(TEAM_PREFIX + t)):>7} {r['open_positions']:>4}")
+        lines.append(f"Teams total {_usd(sum(r['total_usd'] for r in board['teams'].values()))} "
+                     f"(= lots total)")
+        lines += [f"  team note: {w}" for w in board.get("team_warnings") or []]
     lines.append(f"Lots total {_usd(a['lots_total_usd'])} vs broker {_usd(a['pnl_usd'])}: "
                  f"gap {_usd(a['reconcile_gap_usd'])} (dividends/interest; "
                  f"tolerance ${board['tolerance_usd']:,.0f})")

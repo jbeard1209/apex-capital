@@ -35,6 +35,11 @@ from datetime import datetime
 from pathlib import Path
 from typing import Optional
 
+
+def _fmt_rsi(rsi) -> str:
+    """Width-5 RSI; 'n/a' when research_team had no price history (rsi None)."""
+    return f"{rsi:>5.1f}" if isinstance(rsi, (int, float)) else f"{'n/a':>5}"
+
 import numpy as np
 import pandas as pd
 import yfinance as yf
@@ -440,6 +445,33 @@ def _build_intl_html_section() -> str:
 # R&D TEAM LEADER
 # =============================================================================
 
+def sector_breadth(assignments: list) -> tuple:
+    """Per-sector rows, breadth (share of sectors scoring >= 6/12) and the
+    regime signal (1 if breadth > 0.6, -1 if < 0.3, else 0) for the ML snapshot.
+
+    F18 (2026-12-26): this read ``score_data``, but ``scan_and_assign`` stores
+    each assignment's score under ``momentum_data`` (``score_data`` only exists
+    on ``all_scored`` rows). Every sector read as 0, so breadth was 0% and
+    ``rd_macro_regime`` was -1 (BEAR) on every run, the label
+    ml_regime_trainer learns from. Accept both keys.
+    """
+    rows = []
+    for a in assignments or []:
+        sd = a.get("momentum_data") or a.get("score_data") or {}
+        rows.append({
+            "sector":    a.get("sector_name", "?"),
+            "score":     sd.get("score", 0),
+            "trend":     sd.get("trend", "NEUTRAL"),
+            "rsi":       round(float(sd.get("rsi_14", 50)), 1),
+            "ret_1m":    round(float(sd.get("ret_1m_pct", 0)), 2),
+            "ret_3m":    round(float(sd.get("ret_3m_pct", 0)), 2),
+        })
+    n_strong = sum(1 for r in rows if (r["score"] or 0) >= 6)
+    breadth = round(n_strong / max(len(rows), 1), 3)
+    regime = 1 if breadth > 0.6 else (-1 if breadth < 0.3 else 0)
+    return rows, breadth, regime
+
+
 class RDTeamLeader:
     """
     Director of the Research & Development Team.
@@ -810,7 +842,7 @@ class RDTeamLeader:
                     lines.append(
                         f"    • {pick['ticker']:<7} {conv:<5}  "
                         f"Trend:{mom.get('trend','?'):<9}  "
-                        f"RSI:{mom.get('rsi_14', 0):>5.1f}  "
+                        f"RSI:{_fmt_rsi(mom.get('rsi_14'))}  "
                         f"1M vs 50MA:{mom.get('pct_from_50ma', 0):>+6.1f}%"
                     )
                     reasons = pick.get("reasons", [])
@@ -834,7 +866,7 @@ class RDTeamLeader:
                 lines.append(
                     f"  {p['ticker']:<7} {p.get('specialty','?'):<26} "
                     f"{conv:<5} {p.get('investment_horizon','?'):<12} "
-                    f"{mom.get('trend','?'):<10} {mom.get('rsi_14',0):>5.1f}"
+                    f"{mom.get('trend','?'):<10} {_fmt_rsi(mom.get('rsi_14'))}"
                 )
                 if p.get("reasons"):
                     lines.append(f"    → {p['reasons'][0][:70]}")
@@ -1078,7 +1110,7 @@ class RDTeamLeader:
               <td style="padding:9px 8px;color:#f0c000;">{conv}</td>
               <td style="padding:9px 8px;">{horizon_badge}</td>
               <td style="padding:9px 8px;color:{trend_c};">{mom.get('trend','—')}</td>
-              <td style="padding:9px 8px;color:#c9d1d9;">{mom.get('rsi_14',0):.0f}</td>
+              <td style="padding:9px 8px;color:#c9d1d9;">{_fmt_rsi(mom.get('rsi_14')).strip()}</td>
             </tr>
             <tr>
               <td colspan="6" style="padding:0 8px 9px 8px;color:#8b949e;font-size:12px;
@@ -1455,21 +1487,7 @@ class RDTeamLeader:
             _avg_conv    = round(sum(_convictions) / max(len(_convictions), 1) / 5.0, 4) \
                            if _convictions else 0.5
 
-            _scored = assignments  # already computed above
-            _sector_scores = []
-            for _s in _scored:
-                _sd = _s.get("score_data", {})
-                _sector_scores.append({
-                    "sector":    _s.get("sector_name", "?"),
-                    "score":     _sd.get("score", 0),
-                    "trend":     _sd.get("trend", "NEUTRAL"),
-                    "rsi":       round(float(_sd.get("rsi_14", 50)), 1),
-                    "ret_1m":    round(float(_sd.get("ret_1m_pct", 0)), 2),
-                    "ret_3m":    round(float(_sd.get("ret_3m_pct", 0)), 2),
-                })
-            _n_strong  = sum(1 for s in _sector_scores if s["score"] >= 6)
-            _breadth   = round(_n_strong / max(len(_sector_scores), 1), 3)
-            _regime    = 1 if _breadth > 0.6 else (-1 if _breadth < 0.3 else 0)
+            _sector_scores, _breadth, _regime = sector_breadth(assignments)
 
             _cro_risk_str = assignment_payload.get("cro_risk_level", "MEDIUM")
             _risk_map     = {"LOW": 0, "MEDIUM": 1, "HIGH": 2, "CRITICAL": 3, "CRISIS": 3}
