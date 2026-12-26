@@ -38394,6 +38394,52 @@ class TestKalshiCopytradeManagerCatchesWhatWentWrong(unittest.TestCase):
             self.assertIn("ARMED_BUT_PAPER", kinds)
             self.assertNotIn("COPIER_NOT_RUNNING", kinds)
 
+    def test_a_halt_jack_chose_does_not_page_him(self):
+        """2026-12-22 Jack chose "Stop Kalshi trading" and removed the arm
+        files; the manager then emailed CRITICAL "halted, delete the halt file
+        to resume" every 6 h (G5, >=24 in a week). Halted and not armed is
+        reported to the digest without resume advice; armed and halted still
+        pages."""
+        with tempfile.TemporaryDirectory() as td:
+            ct, km = self._sandbox(td)
+            ct.HALT_FILE.write_text(json.dumps({"reason": "3 order errors"}))
+            f, _, _ = km.check_health(now=datetime.now(timezone.utc), rows=[],
+                                      balance=10.0, market=lambda t: None,
+                                      fetch=lambda n: {"trades": []})
+            hit = [x for x in f if x["kind"].startswith("HALTED")]
+            self.assertEqual([(x["kind"], x["severity"]) for x in hit],
+                             [("HALTED_NOT_ARMED", "MEDIUM")])
+            self.assertNotIn("Delete", hit[0]["detail"])
+            ct.ARM_FILE.write_text(json.dumps({"env": "live", "armed": True}))
+            with patch.dict(os.environ, {"KALSHI_ENV": "shadow"}), \
+                 patch.object(kc_mod(), "_ensure_env_loaded", lambda: None):
+                f, _, _ = km.check_health(now=datetime.now(timezone.utc), rows=[],
+                                          balance=10.0, market=lambda t: None,
+                                          fetch=lambda n: {"trades": []})
+            self.assertIn(("HALTED", "CRITICAL"),
+                          [(x["kind"], x["severity"]) for x in f])
+
+    def test_weather_paper_under_the_chairman_stop_does_not_page(self):
+        import kalshi_weather_edge as wx
+        with tempfile.TemporaryDirectory() as td:
+            ct, km = self._sandbox(td)
+            saved = (wx.ARM_FILE, wx.AUTO_ARM_FILE, wx.STATE_FILE)
+            wx.ARM_FILE, wx.AUTO_ARM_FILE, wx.STATE_FILE = (Path(td) / "wa", Path(td) / "wauto",
+                                                            Path(td) / "ws")
+            self.addCleanup(lambda: setattr(wx, "ARM_FILE", saved[0]) or
+                            setattr(wx, "AUTO_ARM_FILE", saved[1]) or
+                            setattr(wx, "STATE_FILE", saved[2]))
+            wx.AUTO_ARM_FILE.write_text(json.dumps({"decision": "armed"}))
+            wx.STATE_FILE.write_text(json.dumps({"last_run": datetime.now(timezone.utc).isoformat()}))
+            with patch.object(wx, "load_config", return_value={"auto_arm_enabled": True}):
+                ct.HALT_FILE.write_text(json.dumps({"reason": "loss breaker"}))
+                stopped = [x for x in wx.health() if x["kind"] == "WEATHER_ARMED_BUT_PAPER"]
+                ct.HALT_FILE.unlink()
+                with patch.object(ct, "armed", return_value=(False, "KALSHI_ENV not live")):
+                    armed = [x for x in wx.health() if x["kind"] == "WEATHER_ARMED_BUT_PAPER"]
+            self.assertEqual([x["severity"] for x in stopped], ["MEDIUM"])
+            self.assertEqual([x["severity"] for x in armed], ["CRITICAL"])
+
     def test_following_nobody_is_reported_but_does_not_page(self):
         """2026-11-20: the scout now follows only proven, consistent records,
         and none may exist. Nobody to copy spends nothing; it is reported,
