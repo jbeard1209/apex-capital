@@ -25931,6 +25931,57 @@ class TestStalenessIsPricedInFires(unittest.TestCase):
                       "argv must be whitelisted, not blacklisted: an unknown "
                       "flag has to land in DRY_RUN, not in live trading")
 
+    def test_a_dry_run_starts_no_recovery_job(self):
+        """2026-12-23: `deputy_monitor.py --help` (an unknown flag, so a dry run)
+        on the VM found capital_efficiency_report.json stale and RAN
+        capital_efficiency_agent.py, which rewrote the report. The dry run
+        silenced the monitor's own post and report but not the job it started.
+        The hand-kept list above never named _check_stale_agents, so the test
+        passed while the gap stood."""
+        import deputy_monitor as D
+        from unittest import mock
+        data_file = next(f for f in D._STALE_THRESHOLDS_H
+                         if D._RECOVERY_SCRIPTS.get(f))
+        calls = []
+        with mock.patch.object(D, "DRY_RUN", True), \
+             mock.patch.object(D, "_STALE_THRESHOLDS_H", {data_file: 1}), \
+             mock.patch.object(D, "_output_age_h", return_value=float("inf")), \
+             mock.patch.object(D, "_schedule_verdict", return_value={}), \
+             mock.patch.object(D.subprocess, "run",
+                               side_effect=lambda *a, **k: calls.append(a)):
+            actions, errors = [], []
+            D._check_stale_agents(actions, errors)
+        self.assertEqual(calls, [], "a dry run launched a recovery script")
+        self.assertTrue(any(a.get("status") == "DRY_RUN" for a in actions),
+                        "the dry run should still say what it would have run")
+
+    def test_every_function_that_acts_checks_dry_run(self):
+        """Derived from the side effects, not from a list someone remembers:
+        any function here that starts a process, writes a shared queue, or
+        sends an order must read DRY_RUN."""
+        import ast
+        src = open(os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                                "deputy_monitor.py")).read()
+        tree = ast.parse(src)
+        acts = {"run", "Popen", "submit_order", "submit_sell", "write",
+                "_upsert_chairman_row", "_save_alert_state"}
+        funcs = {f.name: f for f in ast.walk(tree)
+                 if isinstance(f, ast.FunctionDef)}
+        # Primitives that are only called from guarded sites.
+        primitives = {"_save_alert_state", "_upsert_chairman_row"}
+        offenders = []
+        for name, f in funcs.items():
+            if name in primitives or name == "run_deputy_monitor":
+                continue
+            called = {getattr(c.func, "attr", getattr(c.func, "id", None))
+                      for c in ast.walk(f) if isinstance(c, ast.Call)}
+            reads = any(isinstance(n, ast.Name) and n.id == "DRY_RUN"
+                        for n in ast.walk(f))
+            if called & acts and not reads:
+                offenders.append(f"{name} calls {sorted(called & acts)}")
+        self.assertEqual(offenders, [],
+                         "these act on the world without checking DRY_RUN")
+
 
 class TestAWakeIsNotAPipelineRun(unittest.TestCase):
     """wake_agent's --inbox-only contract, enforced instead of documented.
