@@ -1034,9 +1034,21 @@ def _declared_team_for(decision: dict):
                 return held[0]
         except Exception:
             pass
-    if not (decision.get("source_agent") or "").strip():
+    source = (decision.get("source_agent") or "").strip().lower()
+    if not source:
         return None
-    return _resolve_pod_id(decision)
+    # H4 (trade trace, 2026-12-26): _resolve_pod_id is a BUDGET choice and
+    # sends "review" and every unknown source to pod1_rd, so the Manager's own
+    # ReviewAgent buys (-$2,655) and untraceable picks were recorded as R&D.
+    # The order record names only what the source says.
+    if "review" in source:
+        return "manager_review"
+    pod = _resolve_pod_id(decision)
+    known = (("ml" in source and pod == "pod2_ml")
+             or ("pod3" in source and pod == "pod3_macro")
+             or (pod == "pod1_rd" and any(k in source for k in
+                                          ("rd", "research", "institutional"))))
+    return pod if known else None
 
 
 def execute_decision(decision: dict, trader, dry_run: bool = False) -> dict:
