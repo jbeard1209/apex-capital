@@ -415,8 +415,18 @@ def run_reconciliation() -> dict:
     logger.info("  [6/10] Position size compliance...")
     if positions is not None and not positions.empty:
         evaluated, unevaluable = 0, []
+        try:
+            import fe_holdings as _feh
+            _fe_own = _feh.own_exits_symbols(
+                {str(t).upper(): float(q) for t, q in zip(positions["ticker"], positions["qty"])})
+        except Exception:
+            _feh, _fe_own = None, set()
         for _, pos in positions.iterrows():
             ticker  = pos.get("ticker", "?")
+            # First Eagle names are judged against FE's own 25% stop and 10% cap.
+            _s, _c = _feh.limits_for(ticker, _fe_own) if _feh else (None, None)
+            stop_t = _s if _s is not None else stop_pct
+            size_t = _c if _c is not None else max_size
             try:
                 # Column is `unrealized_pct`, already in percent — see
                 # deputy_monitor. STOP_LOSS_BREACH could never be raised.
@@ -437,16 +447,16 @@ def run_reconciliation() -> dict:
                     raise ValueError("unrealized_pct or market_value is NaN — "
                                      "the broker did not price this position")
 
-                if pnl_pct <= -(stop_pct * 100):
+                if pnl_pct <= -(stop_t * 100):
                     _flag(flags, "CRITICAL", "STOP_LOSS_BREACH",
                           f"{ticker} is at {pnl_pct:+.1f}% — breaches "
-                          f"-{stop_pct*100:.0f}% stop-loss and is still held. "
+                          f"-{stop_t*100:.0f}% stop-loss and is still held. "
                           f"Stop-loss enforcement missed this position.")
 
-                if weight > max_size * 1.10:   # 10% grace for intraday drift
+                if weight > size_t * 1.10:   # 10% grace for intraday drift
                     _flag(flags, "MEDIUM", "POSITION_SIZE_BREACH",
                           f"{ticker} is {weight*100:.1f}% of portfolio (${mv:,.0f}) — "
-                          f"exceeds {max_size*100:.0f}% limit.")
+                          f"exceeds {size_t*100:.0f}% limit.")
                 evaluated += 1
             except Exception as _pe:
                 unevaluable.append(f"{ticker} ({_pe})")

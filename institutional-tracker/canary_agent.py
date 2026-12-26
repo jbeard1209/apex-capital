@@ -692,6 +692,12 @@ def _enforce_canary_exits(assessment: dict):
 
         trader        = AlpacaTrader()
         open_positions = {p.symbol: p for p in trader.client.get_all_positions()}
+        try:
+            import fe_holdings
+            fe_own = fe_holdings.own_exits_symbols(
+                {str(k).upper(): float(v.qty) for k, v in open_positions.items()})
+        except Exception:
+            fe_own = set()
 
         for pos in positions:
             ticker  = pos.get("ticker", "")
@@ -706,6 +712,9 @@ def _enforce_canary_exits(assessment: dict):
             alpaca_pos = open_positions.get(ticker)
             if not alpaca_pos:
                 logger.info(f"  [Canary] {ticker}: already closed — no force-exit needed")
+                continue
+            if str(ticker).upper() in fe_own:
+                logger.info(f"  [Canary] {ticker}: First Eagle holding, its own exits apply")
                 continue
 
             qty     = int(float(alpaca_pos.qty))
