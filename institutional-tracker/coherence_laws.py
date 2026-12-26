@@ -332,31 +332,79 @@ def _ladder_fault(rungs: dict, direction: str):
 def arbitraged_events(rows: List[dict]) -> set:
     """Event tickers whose quoted ladder admits no set of probabilities."""
     out = set()
-    for (ev, direction), rungs in _ladders(rows).items():
+    for (ev, direction, _subject), rungs in _ladders(rows).items():
         if _ladder_fault(rungs, direction)[3] is not None:
             out.add(ev)
     return out
 
 
-def _ladders(rows: List[dict]) -> dict:
-    """Group rows into (event_ticker, direction) ladders of >= 2 distinct rungs.
+# Words that change along ONE ladder ("$500 billion", "$1 trillion"; "1 inch",
+# "2 inches") and so say nothing about whose ladder it is.
+_UNIT_WORDS = frozenset(
+    "k m b t thousand million billion trillion inch inches hour hours day days "
+    "week weeks month months year years point points percent".split())
 
-    A ladder is the unit of comparison: the legs of ONE event, which the
-    exchange quotes independently but arithmetic binds together.
+
+def _ticker_subject(row: dict) -> str:
+    """The leg of the ticker without its strike: LBALL1-3P8 -> LBALL1, KC2 -> KC."""
+    ev, ticker = str(row.get("event_ticker") or ""), str(row.get("ticker") or "")
+    if not ticker.startswith(ev + "-"):
+        return ""
+    leg = ticker[len(ev) + 1:]
+    head, sep, _strike = leg.rpartition("-")
+    return head if sep else re.sub(r"\d[\d.]*(P\d+)?$", "", leg)
+
+
+def _text_subject(row: dict) -> str:
+    """The rung's own label without numbers or units: "lamelo ball pg"."""
+    text = re.sub(r"\d[\d.,]*", " ", str(row.get("yes_sub_title") or "").lower())
+    return " ".join(w for w in re.findall(r"[^\W\d_]+", text)
+                    if w not in _UNIT_WORDS)
+
+
+def _subjects(rows: List[dict]) -> List[str]:
+    """Whose ladder each row is on; all "" when the event has one subject.
+
+    One Kalshi event can hold many players or teams, and nothing nests "LaMelo
+    Ball: 3.8+ 3PG" inside "Kon Knueppel: 3.5+ 3PG". Until 2026-12-26 they were
+    one ladder, and all 7 "impossible" ladders in that day's scan were this.
+
+    Neither signal is safe alone: over the 1,292 (event, direction) groups of
+    that scan the ticker rule splits 244 real ladders (5.0M, TN0.2) and the text
+    rule 44 (before units are ignored). So a group is split only when BOTH name
+    several subjects and map one-to-one. Any doubt leaves it whole, as before:
+    splitting wrongly would hide a real arbitrage.
     """
-    grouped = defaultdict(dict)
+    pairs = [(_ticker_subject(r), _text_subject(r)) for r in rows]
+    by_ticker, by_text = {t for t, _ in pairs}, {x for _, x in pairs}
+    if (len(by_ticker) < 2 or "" in by_ticker or "" in by_text
+            or not len(by_ticker) == len(by_text) == len(set(pairs))):
+        return [""] * len(rows)
+    return [t for t, _ in pairs]
+
+
+def _ladders(rows: List[dict]) -> dict:
+    """Group rows into (event_ticker, direction, subject) ladders of >= 2 rungs.
+
+    A ladder is the unit of comparison: the legs of ONE event about ONE subject,
+    which the exchange quotes independently but arithmetic binds together.
+    """
+    legs = defaultdict(list)
     for r in rows:
-        price = r.get("market_price")
         ev = r.get("event_ticker")
-        if price is None or not ev:
+        if r.get("market_price") is None or not ev:
             continue
         parsed = market_threshold(r)
         if parsed is None:
             continue
         threshold, direction = parsed
-        # Keep one row per rung; duplicate scans of the same rung are not
-        # independent observations and must not be compared against each other.
-        grouped[(ev, direction)][threshold] = r
+        legs[(ev, direction)].append((threshold, r))
+    grouped = defaultdict(dict)
+    for (ev, direction), items in legs.items():
+        for (threshold, r), subject in zip(items, _subjects([r for _, r in items])):
+            # Keep one row per rung; duplicate scans of the same rung are not
+            # independent observations and must not be compared to each other.
+            grouped[(ev, direction, subject)][threshold] = r
     return {k: v for k, v in grouped.items() if len(v) >= 2}
 
 
@@ -540,7 +588,7 @@ def law_nested_probabilities_are_monotone(rows: Optional[List[dict]] = None) -> 
                          f"compare ({provenance}). Owner: Kalshi sector.", src)
 
     bad, unprovable, untestable = [], 0, 0
-    for (ev, direction), rungs in sorted(ladders.items()):
+    for (ev, direction, subject), rungs in sorted(ladders.items()):
         ordered, asks, bids, hit, pairs = _ladder_fault(rungs, direction)
         if not pairs:
             untestable += 1
@@ -556,6 +604,7 @@ def law_nested_probabilities_are_monotone(rows: Optional[List[dict]] = None) -> 
         bad.append({
             "event_ticker": ev,
             "direction": direction,
+            "subject": subject,
             "fault": "provable arbitrage",
             "detail": (f"ask {asks[i]:.2f} on the {ordered[i][0]:g} rung is BELOW "
                        f"bid {bids[j]:.2f} on the {ordered[j][0]:g} rung — buy the "
