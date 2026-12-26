@@ -280,6 +280,33 @@ class TestTheScoringSuiteSeesYears(unittest.TestCase):
         self.assertEqual(a.get("da", []), [None, None, None])
         self.assertIsNone(aligned({"source": "YFINANCE", "revenue": [1.0]}).get("years"))
 
+    def test_yfinance_path_gets_years_too(self):
+        # B12: the yfinance fallback wrote no by_year, so aligned() gave no
+        # years and every score on that path failed closed.
+        import sys, types
+        import pandas as pd
+        import fe_edgar_fundamentals as E
+        cols = [pd.Timestamp("2025-12-31"), pd.Timestamp("2024-12-31")]
+        def df(rows):
+            return pd.DataFrame({c: [v[i] for v in rows.values()] for i, c in enumerate(cols)},
+                                index=list(rows))
+        tk = types.SimpleNamespace(
+            financials=df({"Total Revenue": [110.0, 100.0], "Net Income": [12.0, 10.0],
+                           "Gross Profit": [45.0, 40.0], "EBIT": [17.0, 15.0]}),
+            cashflow=df({"Operating Cash Flow": [16.0, 14.0], "Capital Expenditure": [-3.0, -2.0]}),
+            balance_sheet=df({"Total Assets": [210.0, 205.0], "Current Assets": [66.0, 60.0],
+                              "Current Liabilities": [40.0, 40.0],
+                              "Total Liabilities Net Minority Interest": [98.0, 100.0]}),
+            info={"marketCap": 980.0, "currentPrice": 100.0})
+        fake = types.SimpleNamespace(Ticker=lambda t: tk)
+        with mock.patch.dict(sys.modules, {"yfinance": fake}):
+            d = E._fetch_yfinance_fundamentals("X")
+        a = E.aligned(d)
+        self.assertEqual(a["years"], [2024, 2025])
+        self.assertEqual(a["revenue"], [100.0, 110.0])
+        self.assertEqual(a["capex"], [2.0, 3.0])
+        self.assertEqual(a["current_assets"], [60.0, 66.0])
+
     def test_liabilities_from_assets_minus_equity_when_not_filed(self):
         # GD and CRUS file no "Liabilities" total: the moat researcher's ROIC
         # read "0/0 years above 10%". Derive it; never overwrite a filed one.
