@@ -2136,6 +2136,44 @@ class TestARepeatAlarmUpdatesItsOpenRow(unittest.TestCase):
             self.assertEqual(added, 1)
 
 
+class TestCitInlineBackupsArePruned(unittest.TestCase):
+    """G6 (2026-12-26): data/backups/cit_inline held 12,928 .bak copies
+    (365 MB) on the VM's 9.7 GB disk and nothing ever pruned it."""
+
+    def test_old_copies_go_the_newest_of_each_file_stays(self):
+        import backup_data as bd
+        with tempfile.TemporaryDirectory() as td:
+            d = Path(td) / "cit_inline"; d.mkdir()
+            names = ["a.py.20261001_120000.bak", "a.py.20261002_120000.bak",
+                     "b.py.20261001_120000.bak",            # only copy: kept
+                     "a.py.20261220_120000.bak",            # recent: kept
+                     "notes.txt"]                           # not ours: kept
+            for n in names:
+                (d / n).write_text("x")
+            with patch.object(bd, "BACKUP_DIR", d.parent):
+                gone = bd.prune_cit_inline(now=datetime(2026, 12, 26))
+            self.assertEqual(sorted(gone), ["a.py.20261001_120000.bak",
+                                            "a.py.20261002_120000.bak"])
+            self.assertEqual(sorted(p.name for p in d.iterdir()),
+                             ["a.py.20261220_120000.bak", "b.py.20261001_120000.bak",
+                              "notes.txt"])
+
+    def test_age_comes_from_the_name_not_the_mtime(self):
+        """copy2 keeps the source's mtime, so mtime is when code was edited."""
+        import backup_data as bd
+        with tempfile.TemporaryDirectory() as td:
+            d = Path(td) / "cit_inline"; d.mkdir()
+            for n in ("c.py.20261225_000000.bak", "c.py.20261226_000000.bak"):
+                (d / n).write_text("x")
+                os.utime(d / n, (0, 0))                     # 1970 mtime
+            with patch.object(bd, "BACKUP_DIR", d.parent):
+                self.assertEqual(bd.prune_cit_inline(now=datetime(2026, 12, 26)), [])
+
+    def test_the_daily_backup_runs_it(self):
+        import inspect, backup_data as bd
+        self.assertIn("prune_cit_inline()", inspect.getsource(bd.run_backup))
+
+
 class TestChairmanQueueDedup(unittest.TestCase):
     """Chronic findings (CRO paralysis, stale-chairman-actions, ...) render a
     growing cycle/day count into their title every run. Dedup that compares

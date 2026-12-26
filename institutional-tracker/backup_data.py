@@ -21,7 +21,7 @@ import logging
 import os
 import re
 import shutil
-from datetime import datetime
+from datetime import datetime, timedelta
 from pathlib import Path
 
 logging.basicConfig(
@@ -86,6 +86,49 @@ GZIP_MIN_BYTES = 8 * 1024 * 1024
 # (scoreboard_history.csv), the firm/pod/Kalshi P&L histories, and the Kalshi
 # copy-trade ledger of real-money orders (kalshi_copytrade_ledger.jsonl).
 BACKUP_SUFFIXES = (".json", ".jsonl", ".csv")
+
+
+CIT_INLINE_KEEP_DAYS = 30
+_CIT_BAK_RE = re.compile(r"^(?P<src>.+)\.(?P<ts>\d{8}_\d{6})\.bak$")
+
+
+def prune_cit_inline(now=None, keep_days: int = CIT_INLINE_KEEP_DAYS) -> list:
+    """Delete cit_director's per-file .bak copies older than `keep_days`,
+    always keeping the newest copy of each source file.
+
+    G6 (2026-12-26): data/backups/cit_inline held 12,928 files / 365 MB on the
+    VM's 9.7 GB disk, growing ~100 MB a month, and nothing ever pruned it. The
+    copies are of .py source that git also holds. Age is read from the
+    timestamp in the NAME: shutil.copy2 keeps the source's mtime, so a file's
+    mtime says when the code was last edited, not when it was backed up."""
+    now = now or datetime.now()
+    cutoff = now - timedelta(days=keep_days)
+    # Resolved at call time from BACKUP_DIR, so anything that sandboxes
+    # BACKUP_DIR (the suite's backup tests) can never reach the live folder.
+    cit_dir = BACKUP_DIR / "cit_inline"
+    if not cit_dir.is_dir():
+        return []
+    newest, old = {}, []
+    for f in cit_dir.iterdir():
+        m = _CIT_BAK_RE.match(f.name)
+        if not (m and f.is_file()):
+            continue
+        try:
+            ts = datetime.strptime(m.group("ts"), "%Y%m%d_%H%M%S")
+        except ValueError:
+            continue
+        src = m.group("src")
+        if src not in newest or ts > newest[src][0]:
+            newest[src] = (ts, f)
+        if ts < cutoff:
+            old.append(f)
+    keep = {f for _ts, f in newest.values()}
+    removed = []
+    for f in old:
+        if f not in keep:
+            f.unlink()
+            removed.append(f.name)
+    return removed
 
 
 def run_backup(quiet: bool = False) -> dict:
@@ -164,6 +207,14 @@ def run_backup(quiet: bool = False) -> dict:
         if not quiet:
             logger.info(f"  🗑  Pruned old backup: {old.name}")
 
+    try:
+        _cit = prune_cit_inline()
+        if _cit and not quiet:
+            logger.info(f"  🗑  Pruned {len(_cit)} cit_inline .bak file(s) older than "
+                        f"{CIT_INLINE_KEEP_DAYS} days")
+        manifest["cit_inline_pruned"] = len(_cit)
+    except Exception as e:
+        logger.warning(f"  cit_inline prune failed: {e}")
     manifest["pruned"] = pruned
     # Re-write the manifest: pruning is the one DESTRUCTIVE thing this function
     # does (shutil.rmtree above), and it happens after the manifest was written,
