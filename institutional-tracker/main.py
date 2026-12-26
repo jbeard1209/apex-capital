@@ -374,10 +374,20 @@ def run_daily(send_email: bool = True, include_backtest: bool = False):
                 from alpaca.trading.enums import OrderSide as _OS, TimeInForce as _TIF
                 _trader_stale = _AT()
                 _open_pos = {p.symbol: p for p in _trader_stale.client.get_all_positions()}
+                try:
+                    import fe_holdings as _feh
+                    _fe_own = _feh.own_exits_symbols(
+                        {str(k).upper(): float(v.qty) for k, v in _open_pos.items()})
+                except Exception:
+                    _fe_own = set()
                 for _sr in _stale_sells:
                     _tk = _sr.get("ticker", "")
                     _ap = _open_pos.get(_tk)
                     if not _ap:
+                        continue
+                    if str(_tk).upper() in _fe_own:
+                        logger.info(f"  Stale-exit skipped for {_tk}: First Eagle holding, "
+                                    f"its own exits apply")
                         continue
                     from alpaca_trader import stale_exit_still_due as _due
                     if not _due(getattr(_ap, "unrealized_plpc", None)):
@@ -1373,7 +1383,7 @@ def run_daily(send_email: bool = True, include_backtest: bool = False):
                                 agents    = [_src] if _src else [],
                             )
                         except Exception as _ple:
-                            logger.debug("  [Ledger] record_outcome failed: %s", _ple)
+                            logger.warning("  [Ledger] record_outcome failed: %s", _ple)
                     elif d["manager_action"] in ("ADD", "BUY_NEW"):
                         state["entry_dates"][d["ticker"]] = datetime.now().strftime("%Y-%m-%d")
                         # Compute Kelly multiplier for attribution (CIT-2026-204)

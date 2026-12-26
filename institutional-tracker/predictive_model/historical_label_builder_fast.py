@@ -262,8 +262,25 @@ def phase2_prewarm_prices(all_tickers: set, filings) -> None:
             logger.warning(f"  Phase 2: disk cache load failed ({e}) — re-downloading")
             _price_cache = {}
 
-    # Find what's missing
-    missing = [t for t in all_tickers if t not in _price_cache]
+    # Find what's missing — or present but ending before the window we need.
+    # 2026-12-23: `t not in _price_cache` alone trusted series that stopped in
+    # June (PEP, CB and 403 others), so new quarters were labelled from stale
+    # prices or not at all. See price_features.needs_refresh.
+    from predictive_model.price_features import needs_refresh
+    _need = None
+    _fd = []
+    for f in filings:
+        try:
+            if f["filing_date"]:
+                _fd.append(date.fromisoformat(str(f["filing_date"])[:10]))
+        except Exception:
+            pass
+    if _fd:
+        # forward-return labels need ~40 days past the newest filing, capped at today
+        _need = min(max(_fd) + timedelta(days=40), date.today())
+    missing = [t for t in all_tickers
+               if t not in _price_cache
+               or (_need is not None and needs_refresh(_price_cache[t], _need))]
     if not missing:
         logger.info(f"  Phase 2: all {len(all_tickers):,} tickers already cached ✓")
         return
