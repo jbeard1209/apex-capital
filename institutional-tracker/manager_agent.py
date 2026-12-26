@@ -1042,14 +1042,21 @@ def _declared_team_for(decision: dict):
 def execute_decision(decision: dict, trader, dry_run: bool = False) -> dict:
     """Execute one decision with its team declared to the order ledger."""
     team = _declared_team_for(decision)
-    if team:
-        try:
-            import pod_ledger as _pl
-            with _pl.attributing(team):
-                return _execute_decision(decision, trader, dry_run)
-        except ImportError:
-            pass
-    return _execute_decision(decision, trader, dry_run)
+    try:
+        import order_ledger as _ol
+        _who = _ol.proposed_by(decision.get("source_agent") or "manager_agent")
+    except ImportError:
+        from contextlib import nullcontext as _nc
+        _who = _nc()
+    with _who:
+        if team:
+            try:
+                import pod_ledger as _pl
+                with _pl.attributing(team):
+                    return _execute_decision(decision, trader, dry_run)
+            except ImportError:
+                pass
+        return _execute_decision(decision, trader, dry_run)
 
 
 def _execute_decision(decision: dict, trader, dry_run: bool = False) -> dict:

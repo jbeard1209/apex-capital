@@ -69,6 +69,7 @@ _LIVE_STATE = (
     ("signoff_ledger", "LEDGER_PATH", "signoff_ledger.json"),
     ("signoff_ledger", "SHADOW_LOG_PATH", "signoff_shadow_log.json"),
     ("fi_credit_monitor", "CACHE_PATH", "fi_credit_conditions.json"),
+    ("order_ledger", "HISTORY", "order_history.jsonl"),
 )
 _REAL_LIVE_STATE = []
 
@@ -1992,6 +1993,55 @@ class TestBigBackupsAreCompressedAndRestorable(unittest.TestCase):
         import backup_data as bd
         self.assertIn("slow_gate_logs", bd.EXCLUDE_PATTERNS)
         self.assertGreaterEqual(bd.GZIP_MIN_BYTES, 1 << 20)
+
+
+class TestEveryOrderKeepsWhoProposedItForever(unittest.TestCase):
+    """H1 (trade trace, 2026-12-26): decision evidence was pruned within days,
+    so 70 of 587 positions can never be traced to whoever proposed them."""
+
+    def setUp(self):
+        import order_ledger as ol
+        self.ol = ol
+        self.td = tempfile.TemporaryDirectory()
+        self.addCleanup(self.td.cleanup)
+        for n in ("LEDGER", "HISTORY"):
+            p = patch.object(ol, n, Path(self.td.name) / n.lower())
+            p.start(); self.addCleanup(p.stop)
+
+    def test_the_proposer_and_team_reach_the_record_and_the_history(self):
+        import pod_ledger
+        with self.ol.proposed_by("ReviewAgent"), pod_ledger.attributing("manager_review"):
+            self.ol.record("o1", "apex-x-manager-1", "abbv", "buy", 3)
+        row = json.loads(self.ol._load_ledger()[-1] and self.ol.HISTORY.read_text().splitlines()[-1])
+        self.assertEqual((row["order_id"], row["symbol"], row["agent"], row["team"]),
+                         ("o1", "ABBV", "ReviewAgent", "manager_review"))
+        self.assertEqual(self.ol._load_ledger()[-1]["agent"], "ReviewAgent")
+        self.ol.record("o2", "apex-x-y-2", "abbv", "sell", 3)
+        self.assertEqual(json.loads(self.ol.HISTORY.read_text().splitlines()[-1])["agent"], "")
+
+    def test_the_history_is_never_trimmed_with_the_ledger(self):
+        with patch.object(self.ol, "MAX_LEDGER_ENTRIES", 2):
+            for i in range(5):
+                self.ol.record("o%d" % i, "c%d" % i, "X", "buy", 1)
+        self.assertEqual(len(self.ol._load_ledger()), 2)
+        self.assertEqual(len(self.ol.HISTORY.read_text().splitlines()), 5)
+
+    def test_the_manager_names_the_proposer_of_each_order(self):
+        import manager_agent as M
+        seen = {}
+
+        class T:
+            last_buy_skip = "t"
+            def submit_buy(self, *a, **k):
+                seen["agent"] = self_ol._PROPOSER.get()
+                return None
+        self_ol = self.ol
+        with patch.object(M, "_POD_LEDGER_AVAILABLE", False):
+            M.execute_decision({"manager_action": "BUY_NEW", "ticker": "NVDA",
+                                "conviction": 3, "current_price": 100.0,
+                                "source_agent": "rd_team_leader"}, T())
+        self.assertEqual(seen["agent"], "rd_team_leader")
+        self.assertEqual(self.ol._PROPOSER.get(), "", "reset after the decision")
 
 
 class TestChairmanQueueDedup(unittest.TestCase):

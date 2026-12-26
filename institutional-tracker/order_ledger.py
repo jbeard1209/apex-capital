@@ -44,6 +44,8 @@ import os
 import re
 import socket
 import uuid
+from contextlib import contextmanager
+from contextvars import ContextVar
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -64,6 +66,23 @@ PAUSE_FILE = DATA / "buy_pause.json"
 STRICT_FROM = "2026-07-30T16:30:00+00:00"
 
 MAX_LEDGER_ENTRIES = 5000
+
+# H1 (trade trace, 2026-12-26): who proposed each order was kept only in logs
+# pruned after ~6 days, a 50-run manager file and this capped ledger, so 70 of
+# 587 positions can never be traced. HISTORY is append-only, one JSON line per
+# order (~300 bytes; ~1,100 orders in 9 months), and is never trimmed.
+HISTORY = DATA / "order_history.jsonl"
+_PROPOSER: ContextVar = ContextVar("apex_order_proposer", default="")
+
+
+@contextmanager
+def proposed_by(agent):
+    """Name the agent that proposed the orders placed inside this block."""
+    tok = _PROPOSER.set(str(agent or ""))
+    try:
+        yield
+    finally:
+        _PROPOSER.reset(tok)
 _PREFIX = "apex"
 _INSTALLED = False
 
@@ -232,6 +251,7 @@ def record(order_id, client_order_id, symbol, side, qty, source=""):
             # The team that CHOSE the order (pod_ledger.attributing), not the
             # program that placed it. 81% of trades had no team on 2026-12-23.
             "team": _declared_team(),
+            "agent": _PROPOSER.get(),
             "host": _host_tag(),
             "ts": datetime.now(timezone.utc).isoformat(),
         })
@@ -239,6 +259,12 @@ def record(order_id, client_order_id, symbol, side, qty, source=""):
         LEDGER.write_text(json.dumps(led[-MAX_LEDGER_ENTRIES:], indent=2))
     except Exception as e:
         logger.warning(f"  [order_ledger] could not record order: {e}")
+        return
+    try:
+        with open(HISTORY, "a") as f:
+            f.write(json.dumps(led[-1], sort_keys=True) + "\n")
+    except Exception as e:
+        logger.warning(f"  [order_ledger] could not append order history: {e}")
 
 
 def known_order_ids() -> set:
