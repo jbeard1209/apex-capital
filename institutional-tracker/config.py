@@ -161,7 +161,7 @@ STOCK_UNIVERSE = [
     "BAC",  "AVGO", "MRK",   "CVX",  "LLY",  "ABBV", "COST", "PEP",
     "KO",   "TMO",  "CSCO",  "MCD",  "WMT",  "DIS",  "CRM",  "ADBE",
     "NFLX", "AMD",  "INTC",  "QCOM", "TXN",  "HON",  "UPS",  "CAT",
-    "GS",   "MS",   "BLK",   "SPGI", "CB",   "MMC",  "AXP",  "C",
+    "GS",   "MS",   "BLK",   "SPGI", "CB",   "MRSH", "AXP",  "C",
 ]
 
 # --- LONG-SHORT STRATEGY SETTINGS ---
