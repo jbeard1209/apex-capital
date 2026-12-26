@@ -258,7 +258,8 @@ class TestPipeline(unittest.TestCase):
                         mock.patch.object(ft, "WRITEUP_DIR", d / "w"),
                         mock.patch.object(ft, "FE_APPROVED_PATH", d / "fe.json"),
                         mock.patch.object(ft, "FUNNEL_PATH", d / "funnel.json"),
-                        mock.patch.object(ft, "board_checks", lambda c: [])]
+                        mock.patch.object(ft, "board_checks", lambda c: []),
+                        mock.patch.object(ft, "THESES_PATH", d / "theses.json")]
         for p in self.patches:
             p.start()
         self.today = date(2026, 12, 23)
@@ -307,17 +308,37 @@ class TestPipeline(unittest.TestCase):
         # 0.13 FCF/share at $2: about 15-20% cheap without assuming decline
         fs = {"PG": {"date": "2026-12-23", "fy2": "2027", "fcf_per_share_fy2": 0.13,
                      "page": "p/PG-US"}}
-        out = ft.run_batch(["PG", "KO", "PEP", "CL", "KMB"], today=self.today,
-                           facts_fn=lambda t: make_facts(), closes_fn=closes_stub(cheap),
-                           factset_entries=fs)
-        pg = next(c for c in out if c["ticker"] == "PG")
-        self.assertEqual(pg["screen_verdict"], "BUY")
+        run = lambda: ft.run_batch(["PG", "KO", "PEP", "CL", "KMB"], today=self.today,
+                                   facts_fn=lambda t: make_facts(), closes_fn=closes_stub(cheap),
+                                   factset_entries=fs)
+        # Jack, 2026-12-26: no BUY without a written case and kill criteria,
+        # even when FactSet confirms.
+        pg = next(c for c in run() if c["ticker"] == "PG")
         self.assertEqual(pg["factset"]["status"], "CONFIRMED", pg["factset"])
+        self.assertEqual(pg["verdict"], "PASS")
+        self.assertEqual(json.loads(ft.PROPOSALS_PATH.read_text() or "[]"), [])
+        ft.THESES_PATH.write_text(json.dumps({"PG": {**TestContrarianThesis.T,
+                                                     "date": self.today.isoformat()}}))
+        pg = next(c for c in run() if c["ticker"] == "PG")
+        self.assertEqual(pg["screen_verdict"], "BUY")
         self.assertEqual(pg["verdict"], "BUY")
         props = json.loads(ft.PROPOSALS_PATH.read_text())
         self.assertEqual([p["ticker"] for p in props], ["PG"])
         self.assertEqual(props[0]["status"], "awaiting_jack")
         self.assertEqual(props[0]["team"], "first_eagle")
+        self.assertEqual(props[0]["kill_criteria"][0]["metric"], "Free cash flow (TTM)")
+
+    def test_one_company_first_then_five(self):
+        self.assertEqual(ft.monthly_n([]), 1)
+        self.assertEqual(ft.monthly_n([{"status": "awaiting_jack"}]), 1)
+        self.assertEqual(ft.monthly_n([{"status": "rejected_by_jack"}]), 5)
+
+    def test_kill_hits(self):
+        kc = TestContrarianThesis.T["kill_criteria"]
+        hits, un = ft.kill_hits(kc, {"metrics": {"Free cash flow (TTM)": 3e8}})
+        self.assertEqual(len(hits), 1)
+        hits, un = ft.kill_hits(kc, {"date": "d", "metrics": {}})
+        self.assertEqual((hits, len(un)), ([], 1))
 
     def _funnel(self):
         ft.FUNNEL_PATH.write_text(json.dumps({"survivors": [
@@ -381,7 +402,9 @@ class TestContrarianThesis(unittest.TestCase):
     deep-value name ended PASS (2026-12-23 dry run)."""
     T = {"date": "2026-12-20", "written_by": "reviewer",
          "why_market_wrong": "x" * 250, "evidence": "10-K p.40",
-         "what_proves_it_wrong": "FCF below $5/share"}
+         "what_proves_it_wrong": "FCF below $5/share",
+         "kill_criteria": [{"metric": "Free cash flow (TTM)", "op": "<", "value": 4e8,
+                            "why": "margin thesis failed"}]}
 
     def test_usable_thesis(self):
         th, why = ft.thesis_for("CRUS", date(2026, 12, 23), {"CRUS": self.T})
@@ -392,7 +415,10 @@ class TestContrarianThesis(unittest.TestCase):
         for bad, expect in [({}, "no written thesis"),
                             ({**self.T, "evidence": ""}, "missing evidence"),
                             ({**self.T, "date": "2026-10-01"}, "days old"),
-                            ({**self.T, "why_market_wrong": "short"}, "under")]:
+                            ({**self.T, "why_market_wrong": "short"}, "under"),
+                            ({**self.T, "kill_criteria": []}, "kill criteria"),
+                            ({**self.T, "kill_criteria": [{"metric": "x", "op": "~",
+                                                           "value": 1, "why": "y"}]}, "needs metric")]:
             th, why = ft.thesis_for("CRUS", d, {"CRUS": bad} if bad else {})
             self.assertIsNone(th)
             self.assertIn(expect, why)
