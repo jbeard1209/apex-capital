@@ -1994,6 +1994,17 @@ class TestBigBackupsAreCompressedAndRestorable(unittest.TestCase):
         self.assertGreaterEqual(bd.GZIP_MIN_BYTES, 1 << 20)
 
 
+class TestBuyLogNamesTheProposingAgent(unittest.TestCase):
+    """H2 (trade trace, 2026-12-26): every Manager buy's buy_log row said
+    source "Manager"; the agent that proposed it was not kept."""
+
+    def test_the_manager_buy_log_row_keeps_source_agent(self):
+        src = (Path(__file__).parent / "main.py").read_text()
+        body = src.split("SECOND buy_log writer")[1].split("})")[0]
+        self.assertIn('"source_agent":            d.get("source_agent", "")', body)
+        self.assertIn('"source":', body, "the category stays for its readers")
+
+
 class TestChairmanQueueDedup(unittest.TestCase):
     """Chronic findings (CRO paralysis, stale-chairman-actions, ...) render a
     growing cycle/day count into their title every run. Dedup that compares
