@@ -226,10 +226,22 @@ class TestVerdicts(unittest.TestCase):
     def _call(self, price, growth_hist=0.04, sector="defense"):
         return {"ticker": "GD", "sector": sector, "price": price, "growth_hist": growth_hist}
 
+    def test_factset_values_cash_after_stock_pay(self):
+        today = date(2026, 12, 23)
+        base = {"date": "2026-12-23", "fy2": "2027", "fcf_per_share_fy2": 18.07, "page": "p"}
+        r = ft.factset_confirm(self._call(375.0, 0.05), {"GD": base}, today)
+        self.assertEqual(r["status"], "NEEDS_FACTSET")
+        self.assertIn("sbc_per_share_fy2", r["why"])
+        v0 = ft.factset_confirm(self._call(375.0, 0.05),
+                                {"GD": dict(base, sbc_per_share_fy2=0)}, today)["value_per_share"]
+        v2 = ft.factset_confirm(self._call(375.0, 0.05),
+                                {"GD": dict(base, sbc_per_share_fy2=2.0)}, today)["value_per_share"]
+        self.assertAlmostEqual(v2 / v0, (18.07 - 2.0) / 18.07, places=6)
+
     def test_factset_statuses(self):
         today = date(2026, 12, 23)
         e = {"GD": {"date": "2026-12-23", "fy2": "2027", "fcf_per_share_fy2": 18.07,
-                    "page": "p/GD-US"}}
+                    "sbc_per_share_fy2": 0, "page": "p/GD-US"}}
         self.assertEqual(ft.factset_confirm(self._call(375.0), {}, today)["status"], "NEEDS_FACTSET")
         stale = {"GD": dict(e["GD"], date="2026-11-01")}
         self.assertEqual(ft.factset_confirm(self._call(375.0), stale, today)["status"],
@@ -307,7 +319,7 @@ class TestPipeline(unittest.TestCase):
             cheap[t] = {d: 60.0 for d in self.prices[t]}
         # 0.13 FCF/share at $2: about 15-20% cheap without assuming decline
         fs = {"PG": {"date": "2026-12-23", "fy2": "2027", "fcf_per_share_fy2": 0.13,
-                     "page": "p/PG-US"}}
+                     "sbc_per_share_fy2": 0, "page": "p/PG-US"}}
         run = lambda: ft.run_batch(["PG", "KO", "PEP", "CL", "KMB"], today=self.today,
                                    facts_fn=lambda t: make_facts(), closes_fn=closes_stub(cheap),
                                    factset_entries=fs)
