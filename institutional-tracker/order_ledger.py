@@ -409,6 +409,16 @@ def install():
                 # verdict names the rule that fired (BLOCK_CASH_FLOOR, …), so
                 # one prefix classifies the whole family.
                 raise RiskLimitBlocked(f"{verdict}: {reason}")
+            if verdict == "ALLOW_EXIT" and src != _clean("broker_stops", 24):
+                # A resting broker stop (broker_stops.py) reserves the shares,
+                # so this exit would be rejected "insufficient qty available".
+                # Free them first; broker_stops.refresh() re-places a stop for
+                # whatever is still held afterwards. Never blocks the exit.
+                try:
+                    import broker_stops
+                    broker_stops.release(self, getattr(req, "symbol", ""))
+                except Exception as _bse:
+                    logger.warning(f"  [order_ledger] broker stop release failed: {_bse}")
             if allowed and verdict not in ("ALLOW_EXIT", "ALLOW_UNVERIFIED"):
                 # Single-name cap by type, ENFORCED (Jack, 2026-12-23). Was
                 # shadow-only from 2026-12-19; see _position_cap_gate.

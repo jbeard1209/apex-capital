@@ -438,6 +438,18 @@ def broker_trading_day(day=None):
         return None
 
 
+def _frozen_team_scorecard():
+    """Score the frozen teams' would-be buys on paper (frozen_team_scorecard.py,
+    2026-12-26) on the same daily run, so it needs no cron line of its own. Its
+    failure is printed and never changes the scoreboard's exit code: the
+    reconciliation verdict is what the cron/liveness watchers read."""
+    try:
+        import frozen_team_scorecard as fts
+        print(fts.render(fts.record()), end="")
+    except Exception as e:
+        print(f"frozen-team scorecard FAILED: {type(e).__name__}: {e}")
+
+
 def main(argv=None):
     argv = sys.argv[1:] if argv is None else argv
     if "--record" in argv:
@@ -448,6 +460,7 @@ def main(argv=None):
             return 0
         board = record(compute())
         print(render(board), end="")
+        _frozen_team_scorecard()
         return 0 if board["status"] == "RECONCILED" else 1
     if "--history-csv" in argv:
         print(history_csv_text(read_history()), end="")
