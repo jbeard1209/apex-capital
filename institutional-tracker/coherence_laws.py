@@ -904,12 +904,16 @@ def law_runs_match_schedule(now: Optional[datetime] = None) -> LawResult:
                              f"correct since it was narrowed to exit-only. The pipeline "
                              f"cadence belongs to '{designated}' and there is no state "
                              f"sync between hosts. Owner: {designated}.", src)
-        return LawResult(name, VIOLATED,
-                         f"this host ({_this_host()}) is the designated pipeline writer "
-                         f"and its crontab schedules main.py ZERO times. The pipeline is "
-                         f"not scheduled anywhere.", src,
-                         [{"host": _this_host(), "intended": 0}],
-                         n_examined=1)
+        # Zero TODAY is not zero EVER. All four main.py lines are `* * 1-5`, so
+        # until 2026-12-26 this accused a healthy crontab every weekend. A rest
+        # day falls through: 0 starts is right, and any start is an overrun.
+        if not _pipeline_cron_entries():
+            return LawResult(name, VIOLATED,
+                             f"this host ({_this_host()}) is the designated pipeline "
+                             f"writer and its crontab schedules main.py ZERO times. The "
+                             f"pipeline is not scheduled anywhere.", src,
+                             [{"host": _this_host(), "intended": 0}],
+                             n_examined=1)
 
     hb_path = DATA_DIR / "pipeline_heartbeat.json"
     if not hb_path.exists():
@@ -976,53 +980,24 @@ def _scheduled_pipeline_runs_today(now: datetime) -> Optional[int]:
     0 is only safe because the caller acts on it: on the DESIGNATED host, zero
     scheduled runs is a violation, not an excuse.
     """
-    import subprocess
-    try:
-        out = subprocess.run(["crontab", "-l"], capture_output=True,
-                             text=True, timeout=20)
-    except (OSError, subprocess.SubprocessError):
+    import schedule_expectations as se
+    entries = _pipeline_cron_entries()
+    if entries is None:
         return None
-    if out.returncode != 0:
-        return None
-    weekday = now.weekday() < 5
-    count = 0
-    saw_any = False
-    for line in out.stdout.splitlines():
-        line = line.strip()
-        if not line or line.startswith("#") or "main.py" not in line:
-            continue
-        saw_any = True
-        parts = line.split()
-        if len(parts) < 5:
-            continue
-        minute, hour, _dom, _mon, dow = parts[:5]
-        if not weekday and dow not in ("*", "0-6", "*/1"):
-            continue
-        # An hour field of "9,13,17" or "*/4" expands to that many fires.
-        count += _expand_field(hour, 24) * _expand_field(minute, 60)
-    return count if saw_any else 0
+    return sum(len(se._expand(minute, 0, 59)) * len(se._expand(hour, 0, 23))
+               for minute, hour, dom, mon, dow in entries
+               if se._day_matches(dom, mon, dow, now))
 
 
-def _expand_field(field: str, span: int) -> int:
-    """How many values a single cron field covers. 1 for a literal, N for a list."""
-    if field == "*":
-        return span
-    total = 0
-    for part in field.split(","):
-        if part.startswith("*/"):
-            try:
-                total += span // int(part[2:])
-            except ValueError:
-                total += 1
-        elif "-" in part:
-            try:
-                lo, hi = part.split("-")[:2]
-                total += max(int(hi) - int(lo) + 1, 1)
-            except ValueError:
-                total += 1
-        else:
-            total += 1
-    return total
+def _pipeline_cron_entries() -> Optional[list]:
+    """Every live main.py cron entry, whatever day it fires. None = unreadable.
+
+    Parsed by `schedule_expectations`, the firm's one cron reader. The private
+    parser this replaces knew only "weekday or not", so `0,6` counted on every
+    weekday and on no weekend.
+    """
+    import schedule_expectations as se
+    return se.entries_for("main.py")
 
 
 # =============================================================================

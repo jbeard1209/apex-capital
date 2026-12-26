@@ -91,3 +91,11 @@ Backup before claim: VM `data/cit_implementation_queue.before-fixer-claim.<UTC s
 The PT-collision row's second half ("PROCESS_IMPROVEMENT unrouted") is not fixed: PT proposals go to
 `rd_pod_pending.json` → `rd_pod_board` → `rd_pod_approved.json`, and no executor reads
 `rd_pod_approved.json`. Whether R&D pod approvals should reach `board_dispatch` is a design call.
+
+## specialist-fixer-run 2026-12-26, second run (read-only checks on the VM, ~14:45Z; VM at 428e86a = origin/main)
+
+| Row(s) | Premise | Check | Verdict |
+|---|---|---|---|
+| `loop-sig-8501052b501e` | designated host schedules main.py ZERO times | `crontab -l` has four main.py lines, all `1-5` (13:45, 16:00, 18:00, 20:15 UTC); heartbeat shows 4 starts every weekday through 12-25. The law read "not today" (Saturday) as "not anywhere" | alarm false, law defect TRUE: fixed on `claude/fixer-ops-20261226`. Earlier "HOLDS, supersede" checks were made on weekdays, so it came back each weekend |
+| `loop-sig-996d0af1cda0` | nested Kalshi ladders quote impossible prices | all 7 flagged ladders are events with one rung per player or team, judged as one ladder | alarm false, law defect TRUE: fixed on `claude/fixer-kalshi-20261226`. Corrects the earlier note calling it "a fact about quoted markets, not a code defect" |
+| 9 `PHM-*-PROD` deploy-drift rows | VM runs old code | `deploy_stamp.json` sha 428e86a, deployed 2026-12-23T23:48Z, equals origin/main | false, supersede |
