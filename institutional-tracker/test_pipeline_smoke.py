@@ -14277,6 +14277,118 @@ class TestReentrySlateCannotLieByOmission(unittest.TestCase):
 
 
 
+class TestALadderIsAboutOneSubject(unittest.TestCase):
+    """2026-12-26: seven "impossible" ladders, and none of them was a ladder.
+
+    `coherence_laws._ladders` grouped by (event, direction) only. Kalshi puts
+    many players or teams in ONE event, so "LaMelo Ball: 3.8+ 3PG" was judged
+    as a narrower case of "Kon Knueppel: 3.5+ 3PG". Nothing nests one man's
+    average inside another's. The scanner drops candidates on the same rule, so
+    every candidate on those events was thrown away under a false reason.
+    """
+
+    @staticmethod
+    def _m(ev, leg, sub, strike, ask, bid, st="greater"):
+        k = "cap_strike" if st == "less" else "floor_strike"
+        return {"ticker": f"{ev}-{leg}", "event_ticker": ev, "title": sub,
+                "yes_sub_title": sub, "strike_type": st, k: strike,
+                "yes_ask_dollars": f"{ask:.4f}", "yes_bid_dollars": f"{bid:.4f}"}
+
+    def _rows(self, markets):
+        import kalshi_scanner as ks
+        built = ks._ladder_rows_from_markets(markets)
+        # What the law reads is the PERSISTED row, which carries no title.
+        return ks._persistable_ladder_universe(
+            built, {m["event_ticker"] for m in markets})
+
+    def _players(self):
+        ev = "KXNBASTATAVG-273PG"
+        # Knueppel 3.5+ asks 0.20 while Ball 3.8+ bids 0.60: two people.
+        return ev, [
+            self._m(ev, "KKNUEPPEL7-3P5", "Kon Knueppel: 3.5+ 3PG", 3.5, .20, .18),
+            self._m(ev, "LBALL1-3P8", "LaMelo Ball: 3.8+ 3PG", 3.8, .62, .60)]
+
+    def test_two_players_in_one_event_are_not_one_ladder(self):
+        import coherence_laws as cl
+        import kalshi_scanner as ks
+        ev, markets = self._players()
+        r = cl.law_nested_probabilities_are_monotone(self._rows(markets))
+        self.assertEqual(r.verdict, cl.CANNOT_TELL, r.detail)
+        cands = [{"ticker": m["ticker"], "event_ticker": ev} for m in markets]
+        kept, dropped, unchecked = ks.drop_incoherent(cands, markets=markets)
+        self.assertEqual((len(kept), len(dropped), len(unchecked)), (0, 0, 2),
+                         "one rung per player: uncheckable, neither bad nor coherent")
+
+    def test_team_seed_events_where_the_strike_abuts_the_team_code(self):
+        import coherence_laws as cl
+        ev = "KXNFLSEEDOU-27"
+        rows = self._rows([
+            self._m(ev, "KC2", "Kansas City: #2 seed or better", 2.5, .70, .68, "less"),
+            self._m(ev, "NE5", "New England: #5 seed or better", 5.5, .40, .38, "less")])
+        self.assertEqual(cl.law_nested_probabilities_are_monotone(rows).verdict,
+                         cl.CANNOT_TELL)
+
+    def test_a_real_arbitrage_inside_one_subject_is_still_caught(self):
+        """The split must not become an amnesty for multi-subject events."""
+        import coherence_laws as cl
+        import kalshi_scanner as ks
+        ev, markets = self._players()
+        markets += [self._m(ev, "LBALL1-3P0", "LaMelo Ball: 3.0+ 3PG", 3.0, .40, .38)]
+        r = cl.law_nested_probabilities_are_monotone(self._rows(markets))
+        self.assertEqual(r.verdict, cl.VIOLATED, r.detail)
+        self.assertEqual([e["event_ticker"] for e in r.evidence], [ev])
+        self.assertEqual(len(r.evidence[0]["rungs"]), 2, "Ball's rungs only")
+        # The scanner still drops the whole event: stricter than needed, and
+        # what `law_surfaced_rungs_clear_their_ladder` compares by event.
+        cands = [{"ticker": m["ticker"], "event_ticker": ev} for m in markets]
+        self.assertEqual(len(ks.drop_incoherent(cands, markets=markets)[1]), 3)
+
+    def test_subjects_sharing_a_threshold_do_not_overwrite_each_other(self):
+        """Keyed by threshold alone, B's 3.0 rung replaced A's, hiding A's fault."""
+        import coherence_laws as cl
+        ev = "KXNBASTATAVG-27APG"
+        rows = self._rows([
+            self._m(ev, "AAA1-3P0", "Player Aa: 3.0+ APG", 3.0, .40, .38),
+            self._m(ev, "AAA1-3P8", "Player Aa: 3.8+ APG", 3.8, .62, .60),
+            self._m(ev, "BBB2-3P0", "Player Bb: 3.0+ APG", 3.0, .90, .88),
+            self._m(ev, "BBB2-3P8", "Player Bb: 3.8+ APG", 3.8, .70, .68)])
+        r = cl.law_nested_probabilities_are_monotone(rows)
+        self.assertEqual((r.verdict, r.n_examined, len(r.evidence)),
+                         (cl.VIOLATED, 2, 1), r.detail)
+
+    def test_a_checked_subject_does_not_vouch_for_an_unchecked_one(self):
+        import kalshi_scanner as ks
+        ev, markets = self._players()
+        markets += [self._m(ev, "LBALL1-3P0", "LaMelo Ball: 3.0+ 3PG", 3.0, .80, .78)]
+        cands = [{"ticker": m["ticker"], "event_ticker": ev} for m in markets]
+        kept, dropped, unchecked = ks.drop_incoherent(cands, markets=markets)
+        self.assertEqual({r["ticker"] for r in kept},
+                         {f"{ev}-LBALL1-3P8", f"{ev}-LBALL1-3P0"})
+        self.assertEqual([r["rungs_checked"] for r in kept], [2, 2])
+        self.assertEqual([r["ticker"] for r in unchecked], [f"{ev}-KKNUEPPEL7-3P5"])
+        self.assertEqual(dropped, [])
+
+    def test_a_ladder_that_changes_units_is_still_one_ladder(self):
+        """Either signal alone splits real ladders: the ticker rule 244 of them
+        and the text rule 44, on the 41,727 rungs scanned 2026-12-26."""
+        import coherence_laws as cl
+        shapes = {
+            "KXDASHGUIDEBITDA-26": [("900M", "Above 900M", 9e8), ("1B", "Above 1B", 1e9)],
+            "KXGOVTSPEND-26": [("500B", "Above $500 billion", 5e11),
+                               ("1T", "Above $1 trillion", 1e12)],
+            "KXSNOW-26": [("T1", "Above 1 inch", 1.0), ("T2", "Above 2 inches", 2.0)],
+            "KXCPI-26": [("TN0.2", "Above -0.2%", -0.2), ("T0.1", "Above 0.1%", 0.1)],
+        }
+        for ev, legs in shapes.items():
+            with self.subTest(ev=ev):
+                (l1, s1, t1), (l2, s2, t2) = legs
+                rows = self._rows([self._m(ev, l1, s1, t1, .20, .18),
+                                   self._m(ev, l2, s2, t2, .62, .60)])
+                self.assertEqual(
+                    cl.law_nested_probabilities_are_monotone(rows).verdict,
+                    cl.VIOLATED, "a real inverted ladder must still be caught")
+
+
 class TestCoherenceLaws(unittest.TestCase):
     """The conservation layer: two independent sources per law.
 
@@ -37805,6 +37917,7 @@ class TestKalshiReportNeverReachesAPublicRepo(unittest.TestCase):
                     patch.object(kp, "fetch_report", fetch or (lambda **k: "report")), \
                     patch.object(kp, "fetch_history", lambda **k: None), \
                     patch.object(kp, "fetch_pod_history", lambda **k: None), \
+                    patch.object(kp, "fetch_scoreboard", lambda **k: {}), \
                     patch.object(kp, "push", lambda r, t, e=None, k=None: pushed.append(t) or True), \
                     patch("sys.stdout", new_callable=io.StringIO):
                 return kp.main([]), pushed
@@ -37979,6 +38092,7 @@ class TestKalshiPnlIsRecordedLikeEveryOtherDesk(unittest.TestCase):
                     patch.object(kp, "fetch_report", lambda **k: "report"), \
                     patch.object(kp, "fetch_history", lambda **k: doc), \
                     patch.object(kp, "fetch_pod_history", lambda **k: None), \
+                    patch.object(kp, "fetch_scoreboard", lambda **k: {}), \
                     patch.object(kp, "push", lambda r, t, e=None, k=None: pushed.append(e) or True), \
                     patch("sys.stdout", new_callable=io.StringIO):
                 self.assertEqual(kp.main([]), 0)
@@ -38121,6 +38235,7 @@ class TestEveryPodPnlIsRecordedDaily(unittest.TestCase):
                     patch.object(kp, "fetch_report", lambda **k: calls.append(k) or "r"), \
                     patch.object(kp, "fetch_history", lambda **k: None), \
                     patch.object(kp, "fetch_pod_history", lambda **k: pods), \
+                    patch.object(kp, "fetch_scoreboard", lambda **k: {}), \
                     patch.object(kp, "push",
                                  lambda r, t, e=None, k=None: calls.append((set(e), k)) or True), \
                     patch("sys.stdout", new_callable=io.StringIO):
