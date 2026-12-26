@@ -90,6 +90,13 @@ def setUpModule():
         fake = Path(_DISPATCH_SANDBOX.name) / "live_state" / fname
         fake.parent.mkdir(exist_ok=True)
         setattr(mod, attr, fake if isinstance(real, Path) else str(fake))
+    # F19: the credit monitor reads spreads from FRED. No test may measure the
+    # real market, so the module default is a dead feed; a test that needs
+    # readings patches _fred_latest itself.
+    import fi_credit_monitor
+    _REAL_LIVE_STATE.append((fi_credit_monitor, "_fred_latest",
+                             fi_credit_monitor._fred_latest))
+    fi_credit_monitor._fred_latest = lambda series_id: (None, None)
 
 
 def tearDownModule():
@@ -41850,6 +41857,22 @@ class TestBackupsKeepHistoriesAndGoodSnapshots(unittest.TestCase):
         self.assertTrue(all((b / d / "_manifest.json").exists() for d in left))
 
 
+    def test_same_day_reruns_do_not_evict_older_days(self):
+        """G7. Three hand runs on Dec 25 evicted the dailies, so the oldest
+        backup was 25 h old. Keep the newest snapshot of each of the last
+        MAX_BACKUPS days, not the last MAX_BACKUPS runs."""
+        b = self.data / "backups"
+        b.mkdir()
+        for d in ("2026-12-23_030000", "2026-12-24_030000", "2026-12-25_030000",
+                  "2026-12-25_180000", "2026-12-25_190000"):
+            (b / d).mkdir(); (b / d / "_manifest.json").write_text("{}")
+        r = self.bd.run_backup(quiet=True)
+        left = sorted(d.name for d in b.iterdir())
+        self.assertEqual(len(left), 3, left)
+        self.assertIn("2026-12-24_030000", left)   # the older day survives
+        self.assertIn("2026-12-25_190000", left)   # newest of its day
+        self.assertIn(r["backup_timestamp"], left)
+
 class TestACrashedGateStillHoldsTheFreeze(unittest.TestCase):
     """F5. risk_gate.check catches every exception and returned
     ALLOW_UNVERIFIED, and its try covers the exit test and the pause test. So
@@ -42076,6 +42099,42 @@ class TestTheErrorFloodCountsErrorsNotVerdicts(unittest.TestCase):
         self.assertEqual(self._count(["12:00:00  ERROR  x -- boom"] * 60), 60)
 
 
+
+class TestAStopLossBreachEmailIsUrgent(unittest.TestCase):
+    """Reconciliation's CRITICAL email subject was a bare count, so the
+    STOP_LOSS_BREACH it reported missed email_buffer's "stop-loss breach"
+    urgent pattern and waited for the evening digest."""
+
+    def test_breach_goes_now_other_criticals_wait(self):
+        import reconciliation_check as rc
+        from email_buffer import _is_urgent
+        sl = {"severity": "CRITICAL", "check": "STOP_LOSS_BREACH"}
+        cro = {"severity": "CRITICAL", "check": "CRO_CRITICAL_BUY_VIOLATION"}
+        self.assertTrue(_is_urgent(rc.critical_alert_subject([sl, cro])))
+        self.assertFalse(_is_urgent(rc.critical_alert_subject([cro])))
+        self.assertIn("2 flag(s)", rc.critical_alert_subject([sl, cro]))
+
+    def test_premarket_breach_goes_before_the_open(self):
+        import premarket_check as pm
+        from email_buffer import _is_urgent
+        seen = []
+        rep = {"alerts": [{"severity": "CRITICAL", "category": "STOP_LOSS",
+                           "ticker": "CLX", "message": "x"}],
+               "overall_status": "CRITICAL",
+               "severity_counts": {"CRITICAL": 1, "HIGH": 0},
+               "vix": {"data_available": False}, "spy_proxy": {"data_available": False},
+               "portfolio_value": 94000.0, "n_positions": 14,
+               "generated_at": "2026-12-28T12:30:00"}
+        with patch("creative_agent.polish_email", side_effect=lambda h, *a, **k: h), \
+             patch("email_sender.send_daily_report",
+                   side_effect=lambda **k: seen.append(k["subject"]) or True):
+            pm._email_premarket_alerts(rep)
+        self.assertTrue(seen and _is_urgent(seen[0]), seen)
+
+    def test_the_email_uses_it(self):
+        src = (Path(__file__).parent / "reconciliation_check.py").read_text()
+        self.assertIn("subject = critical_alert_subject(flags)", src)
+
 if __name__ == "__main__":
     os.chdir(Path(__file__).parent)  # ensure relative paths resolve correctly
     # Load EVERY TestCase in this module.
@@ -42099,6 +42158,201 @@ if __name__ == "__main__":
     result = runner.run(suite)
     sys.exit(0 if result.wasSuccessful() else 1)
 
+
+class TestRDBreadthReadsTheScoresItWasGiven(unittest.TestCase):
+    """F18 (2026-12-26): the R&D ML snapshot read each assignment's
+    ``score_data``, but ``scan_and_assign`` stores the score under
+    ``momentum_data`` (``score_data`` only exists in ``all_scored``). Every
+    sector scored 0, so breadth was 0% and ``rd_macro_regime`` was -1 (BEAR)
+    on every run, and ml_regime_trainer learned from an all-BEAR label."""
+
+    def _assignment(self, score):
+        return {"sector_name": "S%d" % score, "sector_etf": "X",
+                "momentum_data": {"score": score, "trend": "bullish",
+                                  "rsi_14": 55.0, "ret_1m_pct": 2.0,
+                                  "ret_3m_pct": 4.0}}
+
+    def test_strong_sectors_count(self):
+        import rd_team_leader as rtl
+        rows, breadth, regime = rtl.sector_breadth([self._assignment(s)
+                                                    for s in (12, 11, 10, 9)])
+        self.assertEqual([r["score"] for r in rows], [12, 11, 10, 9])
+        self.assertEqual(breadth, 1.0)
+        self.assertEqual(regime, 1)
+
+    def test_weak_sectors_are_bear(self):
+        import rd_team_leader as rtl
+        _, breadth, regime = rtl.sector_breadth([self._assignment(s)
+                                                 for s in (1, 2, 3, 9)])
+        self.assertEqual(breadth, 0.25)
+        self.assertEqual(regime, -1)
+
+    def test_the_snapshot_uses_it(self):
+        src = open(os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                                "rd_team_leader.py")).read()
+        self.assertIn("sector_breadth(assignments)", src)
+
+
+class TestFICreditReadsRealSpreads(unittest.TestCase):
+    """F19 (2026-12-26): the FI credit monitor guessed spreads from ETF price
+    levels (HY = 350 + (79 - HYG) * 50bps) and the curve slope from a constant
+    (10yr - 5.3). On Dec 26 it said HY 481bps / IG 219bps / curve inverted
+    -0.27, regime WIDE with BUY signals; the published ICE BofA OAS (FRED) was
+    HY 355bps / IG 96bps and 10y-2y +0.17: NORMAL, no inversion. HYG is a
+    distributing ETF whose price drifts with rates and payouts, so its level is
+    not a spread. Spreads and slope now come from FRED; no reading is None."""
+
+    REAL = {"HYG": 76.55, "LQD": 108.4, "TLT": 86.0,
+            "IEF": 95.1, "SHY": 82.5, "^TNX": 5.03}
+
+    def _run(self, fred):
+        import fi_credit_monitor as m
+        patch_yfinance(self, dict(self.REAL))
+        saved = m._fred_latest
+        m._fred_latest = lambda sid: fred.get(sid, (None, None))
+        self.addCleanup(lambda: setattr(m, "_fred_latest", saved))
+        return m.run_credit_monitor(force_refresh=True)
+
+    def test_spreads_come_from_published_oas(self):
+        r = self._run({"BAMLH0A0HYM2": (3.55, "2026-12-23"),
+                       "BAMLC0A0CM": (0.96, "2026-12-23"),
+                       "T10Y2Y": (0.17, "2026-12-23")})
+        s = r["spreads"]
+        self.assertEqual(s["hy_spread_bps"], 355)
+        self.assertEqual(s["ig_spread_bps"], 96)
+        self.assertAlmostEqual(s["yield_curve_slope"], 0.17)
+        self.assertEqual(s["spread_regime"], "NORMAL")
+        types = {x["type"] for x in r["signals"]}
+        self.assertNotIn("INVERTED_CURVE", types)
+        self.assertNotIn("IG_OPPORTUNITY", types)
+        self.assertEqual(r["data_quality"], "LIVE")
+
+    def test_no_oas_is_unknown_not_an_etf_guess(self):
+        r = self._run({})
+        s = r["spreads"]
+        self.assertIsNone(s["hy_spread_bps"])
+        self.assertIsNone(s["ig_spread_bps"])
+        self.assertIsNone(s["yield_curve_slope"])
+        self.assertEqual(s["spread_regime"], "UNKNOWN")
+        self.assertEqual(r["data_quality"], "DEGRADED")
+
+    def test_a_stale_or_absurd_series_is_rejected(self):
+        import fi_credit_monitor as m
+        self.assertFalse(m._oas_plausible("BAMLH0A0HYM2", 0.0))
+        self.assertFalse(m._oas_plausible("BAMLH0A0HYM2", 99.0))
+        self.assertTrue(m._oas_plausible("BAMLH0A0HYM2", 3.55))
+        self.assertTrue(m._oas_plausible("T10Y2Y", -0.5))
+        self.assertTrue(m._fred_row_fresh("2026-12-23", today="2026-12-26"))
+        self.assertFalse(m._fred_row_fresh("2026-11-01", today="2026-12-26"))
+
+
+class TestTheMacGuardTrustsARunningVM(unittest.TestCase):
+    """G2 (2026-12-26). writer_silence_verdict returns HIGH when the writer
+    has been quiet and no other host traded after it: "a market closure cannot
+    be told apart from an outage from here. Verify the host directly." The Mac
+    guard treated that HIGH as CERTAIN and ran canary every 20 minutes as a
+    second exit path, because the freeze plus the holiday meant 51 h with no
+    orders, while GCP said the VM was RUNNING. GCP is the direct check the
+    verdict asks for: HIGH with the VM RUNNING stands down; CRITICAL (the
+    market was open and a buy would have been allowed) or a stopped VM still
+    arm."""
+
+    def _guard(self, state):
+        import catch_up, tempfile, json as _json
+        ran = []
+        with tempfile.TemporaryDirectory() as d:
+            f = Path(d) / "vm_state_monitor.json"
+            f.write_text(_json.dumps(state))
+            with patch.object(catch_up, "VM_STATE_FILE", f), \
+                    patch.object(catch_up, "EXIT_GUARD_STAMP", Path(d) / "stamp"), \
+                    patch.object(catch_up, "_run",
+                                 lambda job: ran.append(job["script"]) or (True, "")):
+                armed = catch_up._mac_exit_guard()
+        return armed, ran
+
+    def test_quiet_writer_on_a_running_vm_stands_down(self):
+        armed, ran = self._guard({"power": "PASS", "gcp_status": "RUNNING",
+                                  "writer": "HIGH",
+                                  "writer_msg": "silent 51h, no other host traded"})
+        self.assertFalse(armed)
+        self.assertEqual(ran, [])
+
+    def test_a_critical_writer_still_arms(self):
+        armed, ran = self._guard({"power": "PASS", "gcp_status": "RUNNING",
+                                  "writer": "CRITICAL", "writer_msg": "absent"})
+        self.assertTrue(armed)
+        self.assertEqual(ran, ["canary_agent.py"])
+
+    def test_a_stopped_vm_still_arms(self):
+        armed, ran = self._guard({"power": "CRITICAL", "gcp_status": "TERMINATED",
+                                  "writer": "HIGH", "writer_msg": "silent"})
+        self.assertTrue(armed)
+
+    def test_quiet_writer_with_power_unknown_is_uncertain(self):
+        armed, ran = self._guard({"power": "UNKNOWN", "gcp_status": None,
+                                  "writer": "HIGH", "writer_msg": "silent",
+                                  "detail": "no creds"})
+        self.assertTrue(armed)   # first time: no cooldown stamp yet
+
+
+class TestCITDoesNotPauseBuysOverItsOwnLogs(unittest.TestCase):
+    """G3 (2026-12-26). CIT's stale-issue audit called an emergency board for
+    any HIGH/CRITICAL issue escalated 3+ times. Its own "N ERROR lines —
+    dominant: unclassified" finding (a CODE_BUG about log volume) qualified
+    almost daily: the board scored it Risk 9/10 and paused buys for 24 h (498
+    BLOCK_BOARD_PAUSE refusals in 30 days). A buy pause cannot fix code or
+    logs, so engineering issues no longer call one."""
+
+    def _iss(self, cat, title="x"):
+        return {"issue_id": "ISS-1", "severity": "HIGH", "escalation_count": 5,
+                "category": cat, "title": title, "description": ""}
+
+    def test_code_and_pipeline_issues_do_not_call_a_board(self):
+        import cit_director as cd
+        self.assertEqual(cd.emergency_board_issues([
+            self._iss("CODE_BUG", "142 ERROR lines — dominant: `unclassified`"),
+            self._iss("PIPELINE")]), [])
+
+    def test_a_risk_issue_still_does(self):
+        import cit_director as cd
+        got = cd.emergency_board_issues([self._iss("RISK"),
+                                         dict(self._iss("RISK"), escalation_count=1),
+                                         dict(self._iss("RISK"), severity="MEDIUM")])
+        self.assertEqual(len(got), 1)
+
+    def test_phase_d_uses_it(self):
+        src = open(os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                                "cit_director.py")).read()
+        self.assertIn("emergency_board_issues(_stale_now)", src)
+
+
+class TestTheBoardOnlyCallsARealStopBreach(unittest.TestCase):
+    """G9 (2026-12-26). Three board position papers (Chief of Staff, CRO,
+    IRM) proposed "SELL <worst position> — stop-loss breach" for whatever the
+    worst holding was, at any P&L. Every main.py run's automatic board
+    proposed selling MAR/CLX at -4% and then vetoed it, 4x a day since Dec 21;
+    had it passed, a stock nowhere near its stop would have been sold. Only the
+    Manager's paper checked the -7% stop."""
+
+    PAPERS = ("_position_manager_agent", "_position_chief_of_staff",
+              "_position_risk_manager", "_position_independent_risk_manager")
+
+    def _closes(self, pnl):
+        import board_meeting as bm
+        with patch("board_rememberer.main", return_value={"reminders": []}):
+            b = bm._build_anonymous_briefing({})
+        b["report_a"]["performance"]["worst_position"] = {"ticker": "MAR",
+                                                          "pnl_pct": pnl}
+        return {n: [a["id"] for a in getattr(bm, n)(b).get("actions", [])
+                    if a["id"].startswith("CLOSE_")] for n in self.PAPERS}
+
+    def test_a_holding_above_the_stop_is_not_sold(self):
+        for paper, closes in self._closes(-4.0).items():
+            self.assertEqual(closes, [], paper)
+
+    def test_a_real_breach_is_still_closed_by_every_paper(self):
+        for paper, closes in self._closes(-9.0).items():
+            self.assertEqual(closes, ["CLOSE_MAR"], paper)
 
 class TestFrozenTeamsEarnTheirWayBack(unittest.TestCase):
     """frozen_team_scorecard.py (2026-12-26). Jack: freeze every team but First

@@ -209,6 +209,26 @@ def freeze_violations(orders, broker_qty, book_fn) -> list:
     return out
 
 
+def critical_alert_subject(flags) -> str:
+    """Subject for the CRITICAL email, naming what fired.
+
+    email_sender buffers any subject not on email_buffer.URGENT_PATTERNS into
+    the 22:00 UTC digest, and "stop-loss breach" is on that list precisely so a
+    position held past its stop reaches Jack at once. The old subject was a
+    bare count ("Reconciliation CRITICAL: 1 flag(s)"), so this file's own
+    STOP_LOSS_BREACH waited for the evening digest despite the header promising
+    an immediate email (2026-12-26). Naming the check restores the route; the
+    other CRITICALs stay in the digest, as the 2026-07-09 directive wants."""
+    crit = [f for f in flags or [] if f.get("severity") == "CRITICAL"]
+    names = []
+    for f in crit:
+        n = "stop-loss breach" if f.get("check") == "STOP_LOSS_BREACH" else str(f.get("check", ""))
+        if n not in names:
+            names.append(n)
+    return (f"🚨 Apex Capital — Reconciliation CRITICAL: {len(crit)} flag(s): "
+            + ", ".join(names))
+
+
 def run_reconciliation() -> dict:
     flags: list[dict] = []
     # Checks that raised and were swallowed by a section-level handler. An entry
@@ -744,7 +764,7 @@ def run_reconciliation() -> dict:
     if n_critical > 0:
         try:
             from email_sender import send_alert_email
-            subject = f"🚨 Apex Capital — Reconciliation CRITICAL: {n_critical} flag(s)"
+            subject = critical_alert_subject(flags)
             body_lines = [
                 f"Reconciliation Engine found {n_critical} CRITICAL flag(s) at {now.strftime('%H:%M ET')}.",
                 f"Portfolio: ${portfolio_value:,.2f} | Cash: {cash_pct*100:.1f}% | Positions: {n_positions}",
