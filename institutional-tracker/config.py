@@ -69,9 +69,10 @@ STOP_LOSS_PCT          = 0.07         # 7% stop loss per position
 # "Yes, at 15% below cost" 2026-12-26 (open-bugs A5). False = rollback.
 BROKER_STOPS_ENABLED   = True
 BROKER_STOP_PCT        = 0.15
-# Pods whose holdings get NO broker stop: First Eagle's own exits (25% hard
-# stop + thesis breaks) must win; its backstop level is pending Jack.
-BROKER_STOP_EXEMPT_PODS = ("pod_fe",)
+# Pods whose holdings get NO broker stop, so First Eagle's own exits (25% hard
+# stop + thesis breaks) can win. EMPTY until Jack approves FE skipping the
+# account-wide stops (asked 2026-12-26, unanswered): every holding gets a stop.
+BROKER_STOP_EXEMPT_PODS = ()
 TAKE_PROFIT_PCT        = 0.20         # 20% take profit per position
 MAX_OPEN_POSITIONS     = 20           # Max simultaneous open positions
                                       # TRIAL 2026-07-27 → review 2026-08-17: raised 15→20.

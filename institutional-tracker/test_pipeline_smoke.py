@@ -40664,12 +40664,21 @@ class TestHeldStocksKeepAStopAtTheBroker(unittest.TestCase):
             self.assertIsNone(t.submit_sell("CLOV"))
         t.client.submit_order.assert_not_called()
 
-    def test_a_first_eagle_holding_gets_no_15pct_stop(self):
-        """First Eagle holds for years with its own 25% stop; a 15% broker stop
-        would sell its names first. An existing stop of ours on one is removed."""
+    def test_no_holding_is_exempt_until_jack_approves(self):
+        """FE skipping the account-wide stops is not approved (2026-12-26), so
+        a First Eagle name gets the 15% stop like any other."""
         import broker_stops as B, config, pod_ledger
-        self.assertIn("pod_fe", config.BROKER_STOP_EXEMPT_PODS)
+        self.assertEqual(tuple(config.BROKER_STOP_EXEMPT_PODS), ())
         with patch.object(pod_ledger, "attribution_map",
+                          return_value={"MSCI": "pod_fe", "ABBV": "pod1_rd"}):
+            self.assertEqual(B.exempt_symbols(), set())
+
+    def test_an_exempt_pod_holding_gets_no_15pct_stop(self):
+        """Once a pod is exempted, its names get no stop and an existing stop
+        of ours on one is removed; other teams' names keep theirs."""
+        import broker_stops as B, config, pod_ledger
+        with patch.object(config, "BROKER_STOP_EXEMPT_PODS", ("pod_fe",)), \
+             patch.object(pod_ledger, "attribution_map",
                           return_value={"MSCI": "pod_fe", "ABBV": "pod1_rd"}):
             ex = B.exempt_symbols()
         self.assertEqual(ex, {"MSCI"})
