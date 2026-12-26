@@ -69,6 +69,9 @@ _LIVE_STATE = (
     ("signoff_ledger", "LEDGER_PATH", "signoff_ledger.json"),
     ("signoff_ledger", "SHADOW_LOG_PATH", "signoff_shadow_log.json"),
     ("fi_credit_monitor", "CACHE_PATH", "fi_credit_conditions.json"),
+    # H8 (2026-12-26): execute_decision logs every fill, so a buy-path test
+    # wrote ZZFAKE rows into the VM's live execution_quality.json.
+    ("manager_agent", "EXECUTION_QUALITY_LOG", "execution_quality.json"),
 )
 _REAL_LIVE_STATE = []
 
@@ -2003,6 +2006,77 @@ class TestBuyLogNamesTheProposingAgent(unittest.TestCase):
         body = src.split("SECOND buy_log writer")[1].split("})")[0]
         self.assertIn('"source_agent":            d.get("source_agent", "")', body)
         self.assertIn('"source":', body, "the category stays for its readers")
+
+
+class TestTheSuiteNeverWritesLiveExecutionQuality(unittest.TestCase):
+    """H8 (2026-12-26): the VM's execution_quality.json held ZZFAKE /
+    zz-fake-order-1 rows from Nov 14 to Dec 26: the buy-path test ran in the
+    live tree and execute_decision logged its fill there."""
+
+    def test_the_log_path_points_into_the_sandbox(self):
+        import manager_agent
+        self.assertIn(_DISPATCH_SANDBOX.name, str(manager_agent.EXECUTION_QUALITY_LOG))
+
+
+class TestARepeatAlarmUpdatesItsOpenRow(unittest.TestCase):
+    """2026-12-26 (VM read): liveness:pod_orders was STALE every hour from Thu
+    12-24 21:07Z ("last outcome 73 h ago") to Fri 23:07Z, and every one was
+    dropped by submit()'s bare `continue` because a November row with the same
+    key ("ran but did 0 of 1") was still open. The Chairman's row described a
+    different failure, said times_seen=1, and had no date. A repeat must leave
+    a trace on the open row: count, last seen, and the latest wording."""
+
+    def _q(self, d):
+        return os.path.join(d, "chairman_action_required.json")
+
+    def test_a_repeat_bumps_count_date_and_latest_text(self):
+        import chairman_queue
+        with tempfile.TemporaryDirectory() as d:
+            p = self._q(d)
+            chairman_queue.submit([{"severity": "HIGH", "status": "awaiting_chairman",
+                                    "dedup_key": "liveness:pod_orders",
+                                    "description": "LIVENESS: pod_orders -- ran but did 0 of 1"}],
+                                  "liveness", path=p)
+            added, sup = chairman_queue.submit(
+                [{"severity": "HIGH", "status": "awaiting_chairman",
+                  "dedup_key": "liveness:pod_orders",
+                  "description": "LIVENESS: pod_orders -- last outcome 73.0 h ago (limit 72 h)"}],
+                "liveness", path=p)
+            self.assertEqual((added, sup), (0, 1))
+            rows = json.load(open(p))
+            self.assertEqual(len(rows), 1)
+            r = rows[0]
+            self.assertEqual(r["description"], "LIVENESS: pod_orders -- ran but did 0 of 1",
+                             "first text kept: other tools key on it")
+            self.assertEqual(r["times_seen"], 2)
+            self.assertIn("73.0 h ago", r["latest_description"])
+            self.assertTrue(r["last_seen"])
+
+    def test_the_count_stops_below_the_sync_sanitiser_ceiling(self):
+        import chairman_queue, chairman_queue_sync as cqs
+        with tempfile.TemporaryDirectory() as d:
+            p = self._q(d)
+            row = {"severity": "HIGH", "status": "awaiting_chairman", "source": "liveness",
+                   "dedup_key": "liveness:x", "description": "x",
+                   "times_seen": cqs.TIMES_SEEN_CEILING}
+            json.dump([row], open(p, "w"))
+            chairman_queue.submit([dict(row, times_seen=1)], "liveness", path=p)
+            self.assertEqual(json.load(open(p))[0]["times_seen"], cqs.TIMES_SEEN_CEILING)
+
+    def test_the_two_ceilings_agree(self):
+        import chairman_queue, chairman_queue_sync as cqs
+        self.assertEqual(chairman_queue._TIMES_SEEN_CEILING, cqs.TIMES_SEEN_CEILING)
+
+    def test_a_closed_row_does_not_swallow_a_new_alarm(self):
+        import chairman_queue
+        with tempfile.TemporaryDirectory() as d:
+            p = self._q(d)
+            json.dump([{"severity": "HIGH", "status": "resolved", "source": "liveness",
+                        "dedup_key": "liveness:x", "description": "old"}], open(p, "w"))
+            added, _ = chairman_queue.submit(
+                [{"severity": "HIGH", "status": "awaiting_chairman",
+                  "dedup_key": "liveness:x", "description": "new"}], "liveness", path=p)
+            self.assertEqual(added, 1)
 
 
 class TestChairmanQueueDedup(unittest.TestCase):
@@ -6370,6 +6444,181 @@ class TestAnUnfilledOrderIsNotAnAbsentPosition(unittest.TestCase):
         i = src.index("[CANARY RED] Checking SH")
         self.assertIn("open_buys", src[i:i + 2500],
                       "the SH hedge still checks only filled positions")
+
+
+class TestAStalePriceCacheIsNotACachedPrice(unittest.TestCase):
+    """2026-12-23: after the real price backfill, PEP and CB still had no
+    December features. data/price_cache.pkl held PEP only to 2026-06-09 and CB
+    to 2026-06-11, and both price_feature_backfill.py and
+    historical_label_builder_fast.py downloaded only tickers ABSENT from the
+    cache, so a present-but-old series was trusted and every later row was
+    skipped without a log line. 405 of 4,050 cached tickers ended before
+    December. "In the cache" has to mean "in the cache through the date we
+    need", not "in the cache at all"."""
+
+    def _series(self, last):
+        import pandas as pd
+        idx = pd.bdate_range(end=last, periods=300)
+        return pd.Series(range(300), index=idx, dtype=float)
+
+    def test_an_old_series_needs_a_refresh(self):
+        from predictive_model.price_features import needs_refresh
+        import pandas as pd
+        need = pd.Timestamp("2026-12-22")
+        self.assertTrue(needs_refresh(self._series("2026-06-09"), need),
+                        "a series ending in June cannot price a December row")
+        self.assertFalse(needs_refresh(self._series("2026-12-21"), need),
+                         "one day behind is within slop (yesterday's close)")
+        self.assertTrue(needs_refresh(None, need))
+        self.assertTrue(needs_refresh(self._series("2026-12-21").iloc[:0], need))
+
+    def test_a_tz_aware_series_compares_cleanly(self):
+        """yfinance returns America/New_York-stamped indexes."""
+        from predictive_model.price_features import needs_refresh
+        import pandas as pd
+        s = self._series("2026-12-21")
+        s.index = s.index.tz_localize("America/New_York")
+        self.assertFalse(needs_refresh(s, pd.Timestamp("2026-12-22")))
+
+    def test_the_backfill_redownloads_a_stale_ticker(self):
+        import price_feature_backfill as B
+        cache = {"PEP": self._series("2026-06-09"),
+                 "AAPL": self._series("2026-12-21")}
+        rows = {"PEP": [(1, "2026-12-22")], "AAPL": [(2, "2026-12-22")],
+                "NEW": [(3, "2026-12-22")]}
+        self.assertEqual(sorted(B.tickers_to_download(["PEP", "AAPL", "NEW"],
+                                                      cache, rows)),
+                         ["NEW", "PEP"])
+
+    def test_the_label_builder_uses_the_same_rule(self):
+        """Same cache file, same trap (historical_label_builder_fast.py:266).
+        AST, not grep: the call must exist in the function that decides what
+        to download."""
+        import ast
+        src = (Path(__file__).parent / "predictive_model" /
+               "historical_label_builder_fast.py").read_text()
+        calls = {getattr(n.func, "id", getattr(n.func, "attr", None))
+                 for n in ast.walk(ast.parse(src)) if isinstance(n, ast.Call)}
+        self.assertIn("needs_refresh", calls,
+                      "the label builder still trusts any cached series")
+
+
+class TestAMissingQuarterOfSnapshotsAlarms(unittest.TestCase):
+    """2026-12-23: the broad ~4,000-ticker snapshots for the Aug-2026 and
+    Nov-2026 13F quarters were never written (historical_label_builder_fast is
+    scheduled nowhere; last hand run May 13-17), and nothing alarmed.
+    date_continuity looked only 180 days back and the new 34-ticker daily rows
+    made every gap look like 3 days; it never counted tickers per date.
+    label_count_trend asked for 20-day labels on rows under 7 days old, which
+    cannot exist, so it was a WARNING every day that everyone learned to skip."""
+
+    def _db(self, rows):
+        conn = sqlite3.connect(":memory:")
+        conn.execute("CREATE TABLE pipeline_snapshots (snapshot_date TEXT, "
+                     "ticker TEXT, outcome_20d REAL)")
+        conn.executemany("INSERT INTO pipeline_snapshots VALUES (?,?,?)", rows)
+        return conn
+
+    def _broad(self, d, n=1500, label=None):
+        return [(d, f"T{i}", label) for i in range(n)]
+
+    def test_a_missing_broad_quarter_is_critical(self):
+        import ml_data_watchdog as W
+        from datetime import date as _d
+        rows = (self._broad("2026-02-14") + self._broad("2026-05-15")
+                + [(f"2026-12-{x:02d}", f"S{i}", None)
+                   for x in range(1, 23) for i in range(34)])
+        r = W.check_quarterly_universe(self._db(rows), today=_d(2026, 12, 23))
+        self.assertEqual(r["status"], "CRITICAL", r["detail"])
+        self.assertIn("2026-08", r["detail"])
+        self.assertIn("2026-11", r["detail"])
+
+    def test_every_quarter_present_is_ok_and_says_how_many(self):
+        import ml_data_watchdog as W
+        from datetime import date as _d
+        rows = sum((self._broad(d) for d in
+                    ("2026-02-14", "2026-05-15", "2026-08-14", "2026-11-16")), [])
+        r = W.check_quarterly_universe(self._db(rows), today=_d(2026, 12, 23))
+        self.assertEqual(r["status"], "OK", r["detail"])
+        self.assertRegex(r["detail"], r"\b[1-9]\d* quarter", "a pass must carry n_examined")
+
+    def test_a_thin_daily_universe_does_not_count_as_a_quarter(self):
+        import ml_data_watchdog as W
+        from datetime import date as _d
+        rows = (self._broad("2026-08-14", n=34) + self._broad("2026-02-14")
+                + self._broad("2026-05-15") + self._broad("2026-11-16"))
+        r = W.check_quarterly_universe(self._db(rows), today=_d(2026, 12, 23))
+        self.assertEqual(r["status"], "CRITICAL")
+        self.assertIn("2026-08", r["detail"])
+
+    def test_label_trend_judges_rows_old_enough_to_have_a_label(self):
+        import ml_data_watchdog as W
+        from datetime import date as _d, timedelta as _td
+        today = _d.today()
+        fresh  = (today - _td(days=3)).isoformat()
+        mature = (today - _td(days=40)).isoformat()
+        # Fresh rows unlabelled is normal: must not warn on that alone.
+        ok = W.check_label_count_trend(self._db(
+            [(fresh, "A", None), (mature, "A", 0.01)]))
+        self.assertEqual(ok["status"], "OK", ok["detail"])
+        # Matured rows with no label at all: the labeller has stopped.
+        bad = W.check_label_count_trend(self._db(
+            [(fresh, "A", None), (mature, "A", None), (mature, "B", None)]))
+        self.assertEqual(bad["status"], "CRITICAL", bad["detail"])
+
+
+class TestMissingPriceHistoryIsNotABuyReason(unittest.TestCase):
+    """2026-12-23 (found by the Skeena-process test): the Dec 22 research
+    report gave picks such as AMGN "RSI 50 — momentum sweet spot" with empty
+    50/200-day figures; 58 of 586 December picks. When the price download
+    failed, _momentum returned a placeholder RSI of 50.0 and trend "unknown",
+    _conviction scored that 50 as a sweet-spot point, the thesis printed it as
+    a reason, and the tie-break sort put a missing RSI FIRST (it ranked 99
+    under reverse=True). PR 107 did not touch this path."""
+
+    def _agent(self):
+        import research_team as R
+        a = R.SectorResearchAgent({"agent_id": "t", "sector_name": "Health",
+                                   "description": "", "watchlist": ["AMGN"]})
+        a._fundamentals = lambda t: {"short_name": t, "current_price": 300.0}
+        a._fetch = lambda t: None            # the price download failed
+        return a
+
+    def test_no_history_earns_no_momentum_point_and_no_sweet_spot(self):
+        a = self._agent()
+        mom = a._momentum(None)
+        self.assertIsNone(mom["rsi_14"], "a missing RSI is not a neutral 50")
+        self.assertEqual(a._conviction(mom, {}), 1, "nothing measured, minimum score")
+        pick = a._analyse_ticker("AMGN")
+        if pick:
+            text = " ".join(pick.get("reasons", [])) + pick.get("thesis", "")
+            self.assertNotIn("sweet spot", text)
+            self.assertIn("no price history", text.lower())
+
+    def test_a_missing_rsi_sorts_last_not_first(self):
+        import research_team as R
+        a = self._agent()
+        known = {"ticker": "X", "conviction": 1,
+                 "momentum": {"rsi_14": 80.0}}
+        unknown = {"ticker": "Y", "conviction": 1, "momentum": {"rsi_14": None}}
+        ranked = sorted([unknown, known], key=R._pick_sort_key, reverse=True)
+        self.assertEqual(ranked[0]["ticker"], "X")
+
+    def test_reports_print_a_missing_rsi(self):
+        import research_team as R
+        self.assertEqual(R.fmt_rsi(None).strip(), "n/a")
+        self.assertEqual(R.fmt_rsi(55.04).strip(), "55.0")
+
+
+class TestMarshMcLennanIsMRSH(unittest.TestCase):
+    """Marsh & McLennan now trades as MRSH; Yahoo returns nothing for MMC
+    ("possibly delisted"), so every daily MMC row lost its price features."""
+
+    def test_no_universe_names_the_dead_ticker(self):
+        import config, signal_engine
+        self.assertNotIn("MMC", config.STOCK_UNIVERSE)
+        self.assertIn("MRSH", config.STOCK_UNIVERSE)
+        self.assertEqual(signal_engine.CUSIP_TO_TICKER.get("571748102"), "MRSH")
 
 
 class TestLiveSnapshotsCarryPriceFeatures(unittest.TestCase):
@@ -40692,6 +40941,365 @@ class TestKalshiWeatherEdgeIsSafeAndShared(unittest.TestCase):
                                "reduce_only": False})
         perf = self.wx.paper_performance(market=lambda t: {"result": "yes"}, now=self.NOW)
         self.assertGreater(perf["all_time"]["total_usd"], 1.9)
+
+
+class TestTheEtfBoardSurvivesMissingPrices(unittest.TestCase):
+    """2026-12-23 VM, logs/etf_board_20261223.log: the 05:45Z run approved
+    XLK/XLE/XLF, then _generate_orders crashed on math.floor(size / NaN)
+    because `NaN <= 0` is False, so the "no valid price" guard let it through.
+    The 08:45Z run crashed one step earlier: _momentum_score multiplied a
+    None 1-month return. Both runs produced no orders and no summary, every
+    run. A board with a missing input must skip that ETF and say so."""
+
+    def _brief(self, **etfs):
+        return {"etfs": etfs}
+
+    def test_a_none_return_gives_no_score_instead_of_a_crash(self):
+        import etf_pod_board as b
+        self.assertIsNone(b._momentum_score({"price_return_1m": None,
+                                             "price_return_3m": 2.0}))
+        self.assertIsNone(b._momentum_score({"price_return_1m": float("nan")}))
+        self.assertEqual(b._momentum_score({"price_return_1m": 1.0, "price_return_3m": 1.0,
+                                            "pct_from_50ma": 1.0, "volatility_20d": 1.0}), 0.8)
+
+    def test_the_director_skips_an_etf_it_cannot_score(self):
+        import etf_pod_board as b
+        etfs = {e: {"price_return_1m": 1.0, "price_return_3m": 1.0, "pct_from_50ma": 1.0,
+                    "volatility_20d": 1.0} for e in b.ETF_UNIVERSE[:4]}
+        etfs[b.ETF_UNIVERSE[0]]["price_return_1m"] = None
+        with patch.object(b, "_etf_llm_vote", return_value=("", "")):
+            out = b._etf_investment_director({"etfs": etfs, "market": {}})
+        self.assertNotIn(b.ETF_UNIVERSE[0], out.get("etfs", out.get("recommended", [])))
+
+    def test_a_nan_price_is_skipped_not_floored(self):
+        import etf_pod_board as b
+        brief = self._brief(XLK={"current_price": float("nan")},
+                            XLE={"current_price": None},
+                            XLF={"current_price": 50.0, "price_return_1m": None, "rsi_14": None})
+        with patch.object(b, "_pod_unspent", return_value=5091.0), \
+             patch.object(b, "_pod_budget", return_value=5091.0):
+            orders = b._generate_orders(["XLK", "XLE", "XLF"], {"positions": {}}, brief)
+        by = {o["ticker"]: o for o in orders}
+        self.assertTrue(by["XLK"].get("skipped"))
+        self.assertTrue(by["XLE"].get("skipped"))
+        self.assertEqual(by["XLF"]["qty"], 33)
+
+
+class TestTheVixCheckReadsTheColumnTheCacheWrites(unittest.TestCase):
+    """2026-12-23 VM data_quality_report.json: vix_sanity CRITICAL "vix_level
+    column not found in macro_cache.parquet" (and a CRITICAL email). The cache
+    is written by predictive_model/macro_features.py with one column per raw
+    ticker ("^VIX", "SPY", ...); "vix_level" is a derived feature name that
+    the cache has never held, so the check could only ever cry wolf."""
+
+    def _run(self, df):
+        import tempfile, ml_data_watchdog as w
+        with tempfile.TemporaryDirectory() as d:
+            p = Path(d) / "macro_cache.parquet"
+            df.to_parquet(p)
+            with patch.object(w, "MACRO_CACHE_PATH", p):
+                return w.check_vix_sanity()
+
+    def test_a_cache_in_the_producers_shape_passes(self):
+        import pandas as pd
+        r = self._run(pd.DataFrame({"^VIX": [14.2, 16.8, 15.1], "SPY": [600.0, 601.0, 602.0]}))
+        self.assertEqual(r["status"], "OK", r.get("detail"))
+
+    def test_an_absurd_vix_still_alarms(self):
+        import pandas as pd
+        r = self._run(pd.DataFrame({"^VIX": [14.2, 900.0]}))
+        self.assertEqual(r["status"], "CRITICAL")
+
+    def test_a_cache_with_no_vix_at_all_still_alarms(self):
+        import pandas as pd
+        r = self._run(pd.DataFrame({"SPY": [600.0]}))
+        self.assertEqual(r["status"], "CRITICAL")
+
+
+class TestAClosedTradeReachesThePerformanceLedger(unittest.TestCase):
+    """2026-12-23 mass-fix audit: main.py's manager-exit path calls
+    record_outcome(ticker=, outcome=, pnl_pct=, exit_reason=, agents=), but
+    record_outcome took only (ticker, outcome, pnl_pct). Every call raised
+    TypeError, swallowed at DEBUG, so data/performance_ledger.json had 0
+    outcomes ever and every agent's win rate read as no data."""
+
+    def test_the_call_main_py_makes_is_accepted_and_recorded(self):
+        import tempfile, performance_ledger as pl
+        with tempfile.TemporaryDirectory() as d:
+            path = os.path.join(d, "ledger.json")
+            with patch.object(pl, "LEDGER_PATH", path):
+                pl.record_pick("TechSectorAnalyst", "NVDA", 4.0, "BUY")
+                ok = pl.record_outcome(ticker="NVDA", outcome="WIN", pnl_pct=6.5,
+                                       exit_reason="SELL", agents=["rd_team"])
+                self.assertTrue(ok)
+                out = pl.get_recent_outcomes(5)
+        self.assertEqual(len(out), 1)
+        self.assertEqual(out[0]["exit_reason"], "SELL")
+        self.assertIn("TechSectorAnalyst", out[0]["agents"])
+        self.assertIn("rd_team", out[0]["agents"])
+
+    def test_the_source_still_gets_credit_when_its_pick_aged_out(self):
+        import tempfile, performance_ledger as pl
+        with tempfile.TemporaryDirectory() as d:
+            path = os.path.join(d, "ledger.json")
+            with patch.object(pl, "LEDGER_PATH", path):
+                pl.record_outcome(ticker="ABBV", outcome="LOSS", pnl_pct=-3.0,
+                                  exit_reason="SELL", agents=["pod1_rd"])
+                out = pl.get_recent_outcomes(5)
+        self.assertEqual(out[0]["agents"], ["pod1_rd"])
+        self.assertEqual(out[0]["picks_attributed"], 0)
+
+    def test_main_py_calls_it_with_keywords_it_accepts(self):
+        import ast, inspect, performance_ledger as pl
+        params = set(inspect.signature(pl.record_outcome).parameters)
+        tree = ast.parse(Path(__file__).with_name("main.py").read_text())
+        calls = [n for n in ast.walk(tree) if isinstance(n, ast.Call)
+                 and getattr(n.func, "id", "") == "_rec_outcome"]
+        self.assertTrue(calls)
+        for c in calls:
+            self.assertLessEqual({k.arg for k in c.keywords}, params)
+
+
+class TestHeldStocksKeepAStopAtTheBroker(unittest.TestCase):
+    """2026-12-24, open-bugs A5: every exit (the -7% stop, take-profit, the
+    60-day sale, canary's -8%) is code on the VM, so a VM outage means nothing
+    sells however far a stock falls. broker_stops.py keeps one GTC stop per
+    holding resting at Alpaca, wider than the code's stop so the code still
+    exits first. A resting stop reserves the shares, so order_ledger must free
+    them before any other exit or that exit is rejected."""
+
+    def _pos(self, sym, qty, entry, price):
+        return type("P", (), {"symbol": sym, "qty": str(qty),
+                              "avg_entry_price": str(entry), "current_price": str(price)})()
+
+    def _order(self, sym, qty, stop, side="sell", source="broker_stops", oid="o1"):
+        # A REAL stamp, as order_ledger writes it (F14: _clean strips "_", so a
+        # hand-built "apex-vm-broker_stops-..." fixture hid that no real stop matched).
+        import order_ledger
+        return type("O", (), {"id": oid, "symbol": sym, "qty": str(qty), "stop_price": str(stop),
+                              "side": side,
+                              "client_order_id": order_ledger.make_stamp(source)})()
+
+    def test_a_long_gets_a_sell_stop_below_entry_and_a_short_a_buy_stop_above(self):
+        import broker_stops as B
+        rows = {r["symbol"]: r for r in B.plan(
+            [self._pos("ABBV", 21, 200.0, 210.0), self._pos("INTC", -50, 20.0, 19.0)], [], 0.15)}
+        self.assertEqual((rows["ABBV"]["action"], rows["ABBV"]["side"], rows["ABBV"]["stop_price"],
+                          rows["ABBV"]["abs_qty"]), ("place", "sell", 170.0, 21.0))
+        self.assertEqual((rows["INTC"]["side"], rows["INTC"]["stop_price"], rows["INTC"]["abs_qty"]),
+                         ("buy", 23.0, 50.0))
+
+    def test_a_stop_already_through_the_market_is_not_placed(self):
+        import broker_stops as B
+        r = B.plan([self._pos("NEM", 10, 100.0, 80.0)], [], 0.15)[0]
+        self.assertEqual(r["action"], "skip")
+
+    def test_a_matching_stop_is_left_alone_and_a_stale_one_replaced(self):
+        import broker_stops as B
+        ok = B.plan([self._pos("ABBV", 21, 200.0, 210.0)], [self._order("ABBV", 21, 170.0)], 0.15)
+        self.assertEqual(ok[0]["action"], "ok")
+        trimmed = B.plan([self._pos("ABBV", 12, 200.0, 210.0)], [self._order("ABBV", 21, 170.0)], 0.15)
+        self.assertEqual(trimmed[0]["action"], "replace")
+        gone = B.plan([], [self._order("ABBV", 21, 170.0)], 0.15)
+        self.assertEqual(gone[0]["action"], "cancel")
+
+    def test_someone_elses_order_is_never_touched(self):
+        import broker_stops as B
+        rows = B.plan([], [self._order("ABBV", 21, 170.0, source="manager_agent")], 0.15)
+        self.assertEqual(rows, [])
+        c = MagicMock()
+        c.get_orders.return_value = [self._order("ABBV", 21, 170.0, source="manager_agent")]
+        self.assertEqual(B.release(c, "ABBV"), 0)
+        c.cancel_order_by_id.assert_not_called()
+
+    def test_release_cancels_only_our_stop(self):
+        import broker_stops as B
+        c = MagicMock()
+        c.get_orders.return_value = [self._order("ABBV", 21, 170.0, oid="mine"),
+                                     self._order("ABBV", 5, 1.0, source="canary_agent", oid="theirs")]
+        with patch("time.sleep"):
+            self.assertEqual(B.release(c, "ABBV"), 1)
+        c.cancel_order_by_id.assert_called_once_with("mine")
+
+    def _through_the_choke_point(self, side, src="main"):
+        import order_ledger as OL, risk_gate, single_writer, broker_stops
+        OL.install()
+        from alpaca.trading.client import TradingClient
+        req = type("R", (), {"symbol": "ABBV", "side": side, "qty": 21, "client_order_id": None})()
+        verdict = "ALLOW_EXIT" if side == "sell" else "ALLOW_WITHIN_LIMITS"
+        with patch.object(single_writer, "check", return_value=(True, "ALLOW_SHADOW", "")), \
+             patch.object(risk_gate, "snapshot", return_value={}), \
+             patch.object(risk_gate, "check", return_value=(True, verdict, "")), \
+             patch.object(risk_gate, "log"), patch.object(risk_gate, "reserve"), \
+             patch.object(risk_gate, "_order_cost", return_value=0.0), \
+             patch.object(OL, "_position_cap_gate"), \
+             patch.object(OL, "_caller_module", return_value=src), \
+             patch.object(broker_stops, "release") as rel:
+            try:
+                TradingClient.submit_order(object(), req)   # no real client: fails after the gate
+            except Exception:
+                pass
+        return rel
+
+    def test_an_exit_frees_the_reserved_shares_first(self):
+        self._through_the_choke_point("sell").assert_called_once()
+
+    def test_a_buy_or_the_stop_itself_releases_nothing(self):
+        self._through_the_choke_point("buy").assert_not_called()
+        import order_ledger
+        self._through_the_choke_point(
+            "sell", src=order_ledger._clean("broker_stops", 24)).assert_not_called()
+
+    def test_a_real_stamp_from_this_module_is_recognised(self):
+        """F14: make_stamp() from inside broker_stops.py must read as ours."""
+        import order_ledger, broker_stops as B
+        o = type("O", (), {"client_order_id": order_ledger.make_stamp("broker_stops")})()
+        self.assertTrue(B.is_ours(o))
+        self.assertEqual(order_ledger.parse_stamp(o.client_order_id)["source"], B.STAMP_SOURCE)
+
+    def test_a_replace_waits_for_the_cancel_before_placing(self):
+        import broker_stops as B
+        c = MagicMock()
+        c.get_all_positions.return_value = [self._pos("ABBV", 12, 200.0, 210.0)]
+        c.get_orders.return_value = [self._order("ABBV", 21, 170.0, oid="old")]
+        seq = []
+        c.cancel_order_by_id.side_effect = lambda oid: seq.append("cancel")
+        c.submit_order.side_effect = lambda r: seq.append("submit")
+        with patch.object(B, "_cfg", return_value=(True, 0.15)), \
+             patch.object(B, "exempt_symbols", return_value=set()), \
+             patch("time.sleep", side_effect=lambda s: seq.append("sleep")):
+            B.refresh(c, apply=True)
+        self.assertEqual(seq, ["cancel", "sleep", "submit"])
+
+    def test_a_code_exit_still_sells_when_our_stop_holds_the_shares(self):
+        """F1 (found by the unlisted-bugs thread): submit_sell sized from
+        qty_available, which a resting stop sets to 0, and returned None before
+        ever reaching order_ledger, so every code exit went silent."""
+        import pandas as pd, alpaca_trader, broker_stops
+        t = alpaca_trader.AlpacaTrader.__new__(alpaca_trader.AlpacaTrader)
+        t.client = MagicMock()
+        t._MarketOrderRequest = lambda **kw: type("R", (), kw)()
+        t._OrderSide = type("S", (), {"SELL": "sell", "BUY": "buy"})
+        t._TimeInForce = type("T", (), {"DAY": "day"})
+        held = pd.DataFrame([{"ticker": "CLOV", "qty": 100.0, "qty_available": 0.0}])
+        freed = pd.DataFrame([{"ticker": "CLOV", "qty": 100.0, "qty_available": 100.0}])
+        t.get_positions = MagicMock(side_effect=[held, freed])
+        t.client.submit_order.return_value = type("O", (), {"id": "x", "status": "new"})()
+        with patch.object(broker_stops, "release", return_value=1) as rel:
+            out = t.submit_sell("CLOV", reason="stop_loss")
+        rel.assert_called_once()
+        self.assertIsNotNone(out)
+        self.assertEqual(t.client.submit_order.call_args[0][0].qty, 100)
+
+    def test_shares_held_by_someone_elses_order_are_still_left_alone(self):
+        import pandas as pd, alpaca_trader, broker_stops
+        t = alpaca_trader.AlpacaTrader.__new__(alpaca_trader.AlpacaTrader)
+        t.client = MagicMock()
+        t.get_positions = MagicMock(return_value=pd.DataFrame(
+            [{"ticker": "CLOV", "qty": 100.0, "qty_available": 0.0}]))
+        with patch.object(broker_stops, "release", return_value=0):
+            self.assertIsNone(t.submit_sell("CLOV"))
+        t.client.submit_order.assert_not_called()
+
+    def test_no_holding_is_exempt_until_jack_approves(self):
+        """FE skipping the account-wide stops is not approved (2026-12-26), so
+        a First Eagle name gets the 15% stop like any other."""
+        import broker_stops as B, config, pod_ledger
+        self.assertEqual(tuple(config.BROKER_STOP_EXEMPT_PODS), ())
+        with patch.object(pod_ledger, "attribution_map",
+                          return_value={"MSCI": "pod_fe", "ABBV": "pod1_rd"}):
+            self.assertEqual(B.exempt_symbols(), set())
+
+    def test_an_exempt_pod_holding_gets_no_15pct_stop(self):
+        """Once a pod is exempted, its names get no stop and an existing stop
+        of ours on one is removed; other teams' names keep theirs."""
+        import broker_stops as B, config, pod_ledger
+        with patch.object(config, "BROKER_STOP_EXEMPT_PODS", ("pod_fe",)), \
+             patch.object(pod_ledger, "attribution_map",
+                          return_value={"MSCI": "pod_fe", "ABBV": "pod1_rd"}):
+            ex = B.exempt_symbols()
+        self.assertEqual(ex, {"MSCI"})
+        rows = {r["symbol"]: r for r in B.plan(
+            [self._pos("MSCI", 10, 500.0, 510.0), self._pos("ABBV", 21, 200.0, 210.0)],
+            [self._order("MSCI", 10, 425.0)], 0.15, exempt=ex)}
+        self.assertEqual(rows["MSCI"]["action"], "cancel")
+        self.assertEqual(rows["ABBV"]["action"], "place")
+
+    def test_it_runs_at_the_level_jack_chose(self):
+        """Jack, 2026-12-26: "Yes, at 15% below cost"."""
+        import config
+        self.assertTrue(config.BROKER_STOPS_ENABLED)
+        self.assertEqual(config.BROKER_STOP_PCT, 0.15)
+        self.assertGreater(config.BROKER_STOP_PCT, config.STOP_LOSS_PCT)
+
+    def test_a_stop_above_a_short_does_not_lock_up_cash(self):
+        import risk_gate
+        c = MagicMock()
+        ours = self._order("INTC", 77, 70.52, side="buy")
+        ours.filled_qty, ours.notional, ours.limit_price = "0", None, None
+        theirs = type("O", (), {"symbol": "SPY", "qty": "2", "side": "buy", "filled_qty": "0",
+                                "notional": None, "limit_price": "600",
+                                "client_order_id": "apex-vm-manager_agent-abc123abc123"})()
+        c.get_orders.return_value = [ours, theirs]
+        out = risk_gate._open_buys(c, {"INTC": {"price": 58.0}})
+        self.assertNotIn("INTC", out)
+        self.assertIn("SPY", out)
+
+
+class TestDailySnapshotsGetTheir20DayLabel(unittest.TestCase):
+    """2026-12-26, open-bugs D4/D5: data_collector._fill_price_outcomes marked a
+    snapshot outcome_filled=1 as soon as its 1-day price existed, with
+    outcome_20d still NULL (too young), and only ever revisits
+    outcome_filled=0 rows. So no daily snapshot ever got a 20-day label: the
+    VM watchdog saw 0 new labelled rows for 2+ weeks and ml_drift_monitor ran
+    on 0 rows. Its price fetch was also only the last 30 days."""
+
+    def _db(self, rows):
+        import sqlite3
+        from predictive_model.data_collector import _ensure_collector_tables
+        conn = sqlite3.connect(":memory:")
+        conn.row_factory = sqlite3.Row
+        _ensure_collector_tables(conn)
+        for d, filled, o20 in rows:
+            conn.execute("INSERT INTO pipeline_snapshots (snapshot_date, snapshot_ts, ticker, entry_price,"
+                         " outcome_filled, outcome_20d) VALUES (?,?,?,?,?,?)",
+                         (d, d, "AAA", 100.0, filled, o20))
+        return conn
+
+    def _prices(self, start):
+        import pandas as pd
+        idx = pd.date_range(start, periods=80, freq="D")
+        return pd.Series([100.0 + i for i in range(80)], index=idx)
+
+    def _run(self, conn, start):
+        from predictive_model import data_collector as dc
+        import yfinance as yf
+        series = self._prices(start)
+        def fake(t, **kw):
+            import pandas as pd
+            return pd.DataFrame({"Close": series})
+        with patch.object(yf, "download", side_effect=fake):
+            dc._fill_price_outcomes(conn)
+        return {r["snapshot_date"]: (r["outcome_filled"], r["outcome_20d"])
+                for r in conn.execute("SELECT snapshot_date, outcome_filled, outcome_20d FROM pipeline_snapshots")}
+
+    def test_a_young_snapshot_is_revisited_until_its_20_day_label_exists(self):
+        from datetime import date, timedelta
+        today = date.today()
+        young = (today - timedelta(days=3)).isoformat()
+        conn = self._db([(young, 0, None)])
+        out = self._run(conn, today - timedelta(days=70))
+        self.assertIsNone(out[young][1])
+        self.assertEqual(out[young][0], 0, "marked done with no 20-day label")
+
+    def test_a_row_stranded_by_the_old_rule_gets_its_label(self):
+        from datetime import date, timedelta
+        today = date.today()
+        old = (today - timedelta(days=45)).isoformat()
+        conn = self._db([(old, 1, None)])          # the state the old code left
+        out = self._run(conn, today - timedelta(days=70))
+        self.assertIsNotNone(out[old][1])
+        self.assertEqual(out[old][0], 1)
 
 
 class TestCatchUpNeverUnpacksItsOwnBoolean(unittest.TestCase):

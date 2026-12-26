@@ -115,6 +115,8 @@ def record_outcome(
     ticker: str,
     outcome: str,
     pnl_pct: float,
+    exit_reason: Optional[str] = None,
+    agents: Optional[list] = None,
 ) -> bool:
     """
     Record the outcome of a closed position and attribute it back to agents.
@@ -151,12 +153,22 @@ def record_outcome(
         pick["pnl_pct"]  = pnl_pct
         attributed_agents.append(pick.get("agent", "Unknown"))
 
+    # 2026-12-23: main.py has always passed exit_reason= and agents=, which this
+    # signature did not accept -> TypeError swallowed at DEBUG -> 0 outcomes ever.
+    # `agents` is the caller's own attribution (the buy's signal source). It
+    # matters because picks are capped at 2,000 (~4 days), so a position held
+    # longer usually has no matching pick left to credit.
+    for a in agents or []:
+        if a and a not in attributed_agents:
+            attributed_agents.append(a)
+
     ledger["outcomes"].append({
         "ticker":           ticker,
         "outcome":          outcome,
         "pnl_pct":          pnl_pct,
         "agents":           attributed_agents,
         "picks_attributed": len(ticker_picks),
+        "exit_reason":      exit_reason,
         "ts":               datetime.now().isoformat(),
     })
 
