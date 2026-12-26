@@ -69,6 +69,9 @@ _LIVE_STATE = (
     ("signoff_ledger", "LEDGER_PATH", "signoff_ledger.json"),
     ("signoff_ledger", "SHADOW_LOG_PATH", "signoff_shadow_log.json"),
     ("fi_credit_monitor", "CACHE_PATH", "fi_credit_conditions.json"),
+    # H8 (2026-12-26): execute_decision logs every fill, so a buy-path test
+    # wrote ZZFAKE rows into the VM's live execution_quality.json.
+    ("manager_agent", "EXECUTION_QUALITY_LOG", "execution_quality.json"),
 )
 _REAL_LIVE_STATE = []
 
@@ -1992,6 +1995,16 @@ class TestBigBackupsAreCompressedAndRestorable(unittest.TestCase):
         import backup_data as bd
         self.assertIn("slow_gate_logs", bd.EXCLUDE_PATTERNS)
         self.assertGreaterEqual(bd.GZIP_MIN_BYTES, 1 << 20)
+
+
+class TestTheSuiteNeverWritesLiveExecutionQuality(unittest.TestCase):
+    """H8 (2026-12-26): the VM's execution_quality.json held ZZFAKE /
+    zz-fake-order-1 rows from Nov 14 to Dec 26: the buy-path test ran in the
+    live tree and execute_decision logged its fill there."""
+
+    def test_the_log_path_points_into_the_sandbox(self):
+        import manager_agent
+        self.assertIn(_DISPATCH_SANDBOX.name, str(manager_agent.EXECUTION_QUALITY_LOG))
 
 
 class TestChairmanQueueDedup(unittest.TestCase):
