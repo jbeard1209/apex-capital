@@ -256,7 +256,17 @@ def check_health(now=None, rows=None, balance=None, market=None, fetch=None):
     if age is None or age > STALE_COPIER_S:
         add("COPIER_NOT_RUNNING", "the copier has not run for "
             f"{'ever' if age is None else f'{age / 60:.0f} min'}; check the VM crontab")
-    if ct.HALT_FILE.exists():
+    if ct.HALT_FILE.exists() and not armed_intent:
+        # Halted AND not armed is the Chairman's stop, not a fault (2026-12-22:
+        # "Stop Kalshi trading", arm files removed by Jack). It paged CRITICAL
+        # every 6 h from Dec 12, >=24 emails in a week, each telling him to
+        # delete the halt file he had chosen to keep. Digest only, and no
+        # advice to resume. Armed + halted still pages (below).
+        h = ct._read_json(ct.HALT_FILE, {})
+        add("HALTED_NOT_ARMED", "Kalshi trading is stopped: halted "
+            f"({h.get('reason') or h.get('last_error') or 'see ledger'}) and not armed. "
+            "Nothing is being spent.", "MEDIUM")
+    elif ct.HALT_FILE.exists():
         h = ct._read_json(ct.HALT_FILE, {})
         add("HALTED", f"copying is paused: {h.get('reason') or h.get('last_error') or 'see ledger'}."
             " Delete data/.kalshi_copytrade_halted to resume")

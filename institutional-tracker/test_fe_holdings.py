@@ -1,0 +1,193 @@
+#!/usr/bin/env python3
+"""First Eagle holdings follow only First Eagle's own exits, and only when
+every condition holds (fe_holdings.py, 2026-12-26). Anything missing or unclear
+keeps the firm's normal stops. Also: FE's 10% single-name cap applies to FE's
+own orders only."""
+import json
+import os
+import sys
+import tempfile
+import unittest
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+from types import SimpleNamespace as NS
+from unittest import mock
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import fe_holdings as H  # noqa: E402
+
+NOW = datetime(2026, 12, 26, 15, 0, tzinfo=timezone.utc)
+
+
+class Base(unittest.TestCase):
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp())
+        for k, v in {"ORDERS": self.tmp / "o.json", "HEARTBEAT": self.tmp / "hb.json"}.items():
+            p = mock.patch.object(H, k, v)
+            p.start()
+            self.addCleanup(p.stop)
+        self.cfg(True)
+        self.attrib = {"KO": "pod_fe"}
+        p = mock.patch.object(H, "_explicit_pod", lambda s: self.attrib.get(s))
+        p.start()
+        self.addCleanup(p.stop)
+        H.ORDERS.write_text(json.dumps([{"ticker": "KO", "filled_qty": 80,
+                                         "client_order_id": "c1"}]))
+        H.write_heartbeat(1, now=NOW - timedelta(hours=2))
+
+    def cfg(self, enabled, hours=26):
+        p = mock.patch.object(H, "_cfg", lambda: (enabled, hours))
+        p.start()
+        self.addCleanup(p.stop)
+
+    def own(self, held=None):
+        return H.own_exits_symbols({"KO": 80} if held is None else held, now=NOW)
+
+
+class TestExemptOnlyWhenEverythingAgrees(Base):
+    def test_all_conditions_met(self):
+        self.assertEqual(self.own(), {"KO"})
+
+    def test_off_by_default_switch(self):
+        self.cfg(False)
+        self.assertEqual(self.own(), set())
+
+    def test_stale_heartbeat_means_normal_stops(self):
+        # If FE's own exits job stops running, nothing must replace the
+        # generic stops for its names.
+        H.write_heartbeat(1, now=NOW - timedelta(hours=30))
+        self.assertEqual(self.own(), set())
+        H.HEARTBEAT.unlink()
+        self.assertEqual(self.own(), set())
+
+    def test_heartbeat_from_the_future_is_not_trusted(self):
+        H.write_heartbeat(1, now=NOW + timedelta(hours=3))
+        self.assertEqual(self.own(), set())
+
+    def test_attribution_missing_or_other_pod(self):
+        self.attrib = {}
+        self.assertEqual(self.own(), set())
+        self.attrib = {"KO": "pod1_rd"}
+        self.assertEqual(self.own(), set())
+        self.attrib = {"KO": "unattributed"}
+        self.assertEqual(self.own(), set())
+
+    def test_no_fe_order_record(self):
+        H.ORDERS.write_text("[]")
+        self.assertEqual(self.own(), set())
+
+    def test_exited_or_unfilled_order(self):
+        H.ORDERS.write_text(json.dumps([{"ticker": "KO", "filled_qty": 80, "exited": "x"}]))
+        self.assertEqual(self.own(), set())
+        H.ORDERS.write_text(json.dumps([{"ticker": "KO", "filled_qty": 0}]))
+        self.assertEqual(self.own(), set())
+
+    def test_account_holds_more_than_fe_bought(self):
+        # Another team's shares in the same name keep the normal stops.
+        self.assertEqual(self.own({"KO": 120}), set())
+
+    def test_no_position_data_means_no_exemption(self):
+        self.assertEqual(H.own_exits_symbols(None, now=NOW), set())
+
+    def test_corrupt_files_fail_to_normal_stops(self):
+        H.ORDERS.write_text("{not json")
+        self.assertEqual(self.own(), set())
+
+
+class TestUnreadableLedger(Base):
+    def test_unreadable_pod_ledger_means_no_exemption(self):
+        import pod_ledger
+        mock.patch.stopall()   # drop Base's _explicit_pod stub
+        self.cfg(True)
+        with mock.patch.object(pod_ledger, "_load", side_effect=RuntimeError("corrupt")):
+            self.assertEqual(self.own(), set())
+
+
+class TestEveryExitPathAsksTheSameRule(unittest.TestCase):
+    """Source check: each generic exit path consults fe_holdings, so none of
+    them can sell an FE name the others leave alone."""
+
+    def test_callers(self):
+        import inspect
+        import alpaca_trader
+        import canary_agent
+        import review_agent
+        for fn in (alpaca_trader.AlpacaTrader.enforce_risk_rules,
+                   canary_agent._enforce_canary_exits, review_agent.analyze_position):
+            self.assertIn("fe_holdings", inspect.getsource(fn), fn.__qualname__)
+        src = Path(__file__).with_name("main.py").read_text()
+        i = src.index("STALE EXIT ENFORCED")
+        self.assertIn("own_exits_symbols", src[i - 3000:i])
+
+
+class TestAlertsUseFEsOwnNumbers(Base):
+    def test_limits_for(self):
+        self.assertEqual(H.limits_for("KO", {"KO"}), (0.25, 0.10))
+        self.assertEqual(H.limits_for("XYZ", {"KO"}), (None, None))
+
+
+class TestExecutorWritesTheHeartbeat(unittest.TestCase):
+    def test_exits_run_writes_heartbeat_even_with_nothing_held(self):
+        import fe_executor as X
+        tmp = Path(tempfile.mkdtemp())
+        with mock.patch.object(X, "ORDERS", tmp / "o.json"), \
+                mock.patch.object(H, "HEARTBEAT", tmp / "hb.json"):
+            X.exits(client=None, live=False)
+            self.assertTrue(H.heartbeat_fresh())
+
+
+class TestCallersSkipOnlyExemptNames(unittest.TestCase):
+    """enforce_risk_rules must still stop out everything not exempt."""
+
+    def _trader(self, rows):
+        import pandas as pd
+        import alpaca_trader as A
+        t = A.AlpacaTrader.__new__(A.AlpacaTrader)
+        t.get_positions = lambda: pd.DataFrame(rows)
+        t.sold = []
+        t.submit_sell = lambda tk, reason="": t.sold.append((tk, reason)) or {"ticker": tk}
+        return t
+
+    def test_fe_name_skipped_other_name_still_stopped(self):
+        import fe_holdings
+        rows = [{"ticker": "KO", "qty": 80.0, "unrealized_pct": -12.0},
+                {"ticker": "XYZ", "qty": 10.0, "unrealized_pct": -12.0}]
+        t = self._trader(rows)
+        with mock.patch.object(fe_holdings, "own_exits_symbols", lambda held, now=None: {"KO"}):
+            t.enforce_risk_rules({})
+        self.assertEqual([s[0] for s in t.sold], ["XYZ"])
+
+    def test_exemption_check_crash_means_everyone_stopped(self):
+        import fe_holdings
+        rows = [{"ticker": "KO", "qty": 80.0, "unrealized_pct": -12.0}]
+        t = self._trader(rows)
+
+        def boom(*a, **k):
+            raise RuntimeError("x")
+        with mock.patch.object(fe_holdings, "own_exits_symbols", boom):
+            t.enforce_risk_rules({})
+        self.assertEqual([s[0] for s in t.sold], ["KO"])
+
+
+class TestFECapIsFEOnly(unittest.TestCase):
+    SNAP = {"portfolio_value": 100_000.0, "cash": 100_000.0, "positions": {}}
+
+    def test_fe_order_gets_ten_percent(self):
+        import pod_ledger
+        import risk_gate
+        with pod_ledger.attributing("pod_fe"):
+            self.assertAlmostEqual(risk_gate.position_cap_for("KO"), 0.10)
+            self.assertIsNone(risk_gate.position_pct_check("KO", "buy", 95, 100.0, self.SNAP))
+            self.assertIsNotNone(risk_gate.position_pct_check("KO", "buy", 105, 100.0, self.SNAP))
+
+    def test_every_other_team_keeps_seven(self):
+        import pod_ledger
+        import risk_gate
+        self.assertAlmostEqual(risk_gate.position_cap_for("KO"), 0.07)
+        with pod_ledger.attributing("pod1_rd"):
+            self.assertAlmostEqual(risk_gate.position_cap_for("KO"), 0.07)
+            self.assertIsNotNone(risk_gate.position_pct_check("KO", "buy", 95, 100.0, self.SNAP))
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=1)

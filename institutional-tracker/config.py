@@ -42,6 +42,14 @@ GMAIL_APP_PASSWORD = _require_env("GMAIL_APP_PASSWORD")
 # --- TRADING PARAMETERS ---
 STARTING_CAPITAL       = 100000.00    # USD — paper trading starting balance
 MAX_POSITION_SIZE_PCT  = 0.07         # Max 7% of portfolio per position (board directive: reduced from 12% — concentration risk)
+# First Eagle (2026-12-26). FE_POSITION_CAP_PCT: Jack's card "10% per company";
+# applies only to orders fe_executor places inside attributing("pod_fe").
+FE_POSITION_CAP_PCT    = 0.10
+FE_HARD_STOP           = 0.25         # First Eagle's own stop (fe_executor.HARD_STOP)
+# FE holdings follow only First Eagle's own exits (fe_holdings.py). Jack said
+# yes 2026-12-26; even then only while fe_executor --exits checks in this often.
+FE_OWN_EXITS_ENABLED   = True    # Jack, 2026-12-26 19:12Z: yes
+FE_EXITS_HEARTBEAT_HOURS = 26
 
 # Single-name cap BY TYPE, enforced at risk_gate (Jack, 2026-12-23: "Type caps:
 # 7 / 10 / 8%"). Stocks use MAX_POSITION_SIZE_PCT above (via the reconciler
