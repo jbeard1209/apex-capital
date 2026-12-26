@@ -33,8 +33,10 @@ it (see H6).
   28 still unknown (−$961).
 - The 12-23 script counted every `pod1_rd` claim as R&D. But `pod1_rd` claims also hold ReviewAgent's buys
   (manager_agent `_resolve_pod_id` sends "review" to pod1_rd). ReviewAgent's 23 lots (−$2,655) are now their own line.
-- R&D's record splits in two. **Before order stamps (Mar–Sep, mostly the Mac): +$5,629 on 19 proven lots**
-  (plus 11 likely, −$1,285). **Manager-stamped (Aug–Dec, mostly the VM): −$5,591 on 96 lots** (40 proven, −$4,293).
+- R&D's record splits in two by order stamp (not by date, so the months overlap in Aug–Sep).
+  **Unstamped orders (Mar–Sep, mostly the Mac): +$4,344 on 30 lots** (19 proven +$5,629, 11 likely −$1,285).
+  **Manager-stamped orders (Aug–Dec, mostly the VM): −$5,515 on 103 lots** (40 proven −$4,293, 56 likely −$1,298,
+  7 lane unclear +$76). +$4,344 − $5,515 = −$1,172 (R&D's total, rounded).
   The worst names (CLOV, JCI, PCG, AMGN, NUE, SNAP, HASI, HOOD) are all Aug–Nov.
 - Macro/ETF rises from +$585 to +$945: 19 more ETF Pod 3 buys (stamp `main`, Step 4d) that had no claim.
 - The 31 `main` shorts are main.py's momentum-short rule (`trader.manage_momentum_shorts`, the only short opener), +$233.
