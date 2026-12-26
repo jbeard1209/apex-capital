@@ -233,6 +233,10 @@ def run_risk_research(ticker: str, cik: str = None) -> dict:
     else:
         f = {}
 
+    from fe_edgar_fundamentals import aligned as _aligned  # `years` contract, 2026-12-23
+
+    f = _aligned(f)
+
     years = f.get("years", [])
     ltd   = f.get("long_term_debt", [])
     assets = f.get("total_assets", [])

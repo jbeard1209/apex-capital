@@ -423,6 +423,65 @@ def set_freeze(reason: str, by: str = "chairman", now=None) -> dict:
     return rec
 
 
+# ── The one way through a Chairman freeze (2026-12-23) ───────────────────────
+# Jack froze every team EXCEPT First Eagle. FE's order step (fe_executor.py)
+# is the only caller that may open a position through a freeze, and only if:
+#   1. the freeze record lists its pod in `exempt_pods` (written only by
+#      `--freeze-exempt pod_fe`, i.e. after Jack says yes; absent by default),
+#   2. the order is a BUY of the exact symbol declared in `freeze_pass`, and
+#   3. pod_ledger attributes it to that same pod.
+# Everything else stays frozen, hedges and shorts included. The cash floor and
+# position caps below still apply to the exempt order.
+_freeze_passes: list = []
+
+
+class freeze_pass:
+    """with risk_gate.freeze_pass("pod_fe", "KO"): client.submit_order(req)"""
+
+    def __init__(self, pod_id: str, symbol: str):
+        self.key = (str(pod_id), str(symbol).upper())
+
+    def __enter__(self):
+        _freeze_passes.append(self.key)
+        return self
+
+    def __exit__(self, *exc):
+        if _freeze_passes:
+            _freeze_passes.pop()
+        return False
+
+
+def _freeze_exempt(pause: dict, symbol, side) -> bool:
+    if not pause.get("freeze") or not _freeze_passes:
+        return False
+    if "buy" not in str(side).lower():
+        return False
+    pod, sym = _freeze_passes[-1]
+    if sym != str(symbol).upper() or pod not in (pause.get("exempt_pods") or []):
+        return False
+    try:
+        import pod_ledger
+        return pod_ledger.current_attribution() == pod
+    except Exception:
+        return False
+
+
+def set_freeze_exempt(pod_id: str, exempt: bool = True, by: str = "cli") -> dict:
+    """Open (or close) the freeze for one pod. Refuses if no freeze is in force."""
+    rec = pause_state()
+    if not rec or not rec.get("freeze"):
+        raise ValueError("no Chairman freeze is in force")
+    pods = [p for p in (rec.get("exempt_pods") or []) if p != pod_id]
+    if exempt:
+        pods.append(pod_id)
+    rec["exempt_pods"] = pods
+    rec.setdefault("exempt_log", []).append(
+        {"pod": pod_id, "exempt": exempt, "by": by,
+         "at": datetime.now(timezone.utc).isoformat()})
+    _write_pause(rec)
+    return rec
+
+
 def _write_pause(rec: dict) -> None:
     PAUSE_PATH.parent.mkdir(parents=True, exist_ok=True)
     tmp = PAUSE_PATH.with_suffix(".json.tmp")
@@ -525,7 +584,9 @@ def check(symbol="", side="", qty=0, price=None, snap=None, now=None) -> tuple:
             hedge = (_hedge_verdict(symbol, side, qty, price, snap)
                      if snap is not None else
                      {"allowed": False, "consulted": False, "reason": ""})
-            if not hedge["allowed"] or pause.get("hedges_allowed") is False:
+            if _freeze_exempt(pause, symbol, side):
+                pass   # FE's narrow way through; the limits below still apply
+            elif not hedge["allowed"] or pause.get("hedges_allowed") is False:
                 return (False, "BLOCK_BOARD_PAUSE",
                         f"new exposure is paused until {pause.get('expires_at')} "
                         f"by {pause.get('source')}: {str(pause.get('reason'))[:120]}"
@@ -673,8 +734,25 @@ def check(symbol="", side="", qty=0, price=None, snap=None, now=None) -> tuple:
                 f"{lim['cash_floor'] * 100:.0f}%")
     except Exception as e:
         # A broken gate must not stop the firm trading, and above all must not
-        # stop it exiting.
+        # stop it exiting. But it must not open a pause or a Chairman freeze
+        # either (2026-12-26): this handler sits around the exit test AND the
+        # pause test, so anything that raised before the pause was read (the
+        # single_writer import, the positions map) returned ALLOW_UNVERIFIED
+        # for a buy while the firm was frozen, and order_ledger's own fallback
+        # (PR 125) never ran because this function does not raise. A buy is
+        # refused while a pause is in force; a sell still goes, because an
+        # exit matters more than a rare short open (same rule as
+        # order_ledger._frozen_fallback).
         logger.warning(f"  [risk_gate] check failed open: {e}")
+        if _is_buy(side):
+            try:
+                pause = pause_state(now if isinstance(now, datetime) else None)
+            except Exception:
+                pause = {"reason": "pause state unreadable"}
+            if pause is not None:
+                return (False, "BLOCK_BOARD_PAUSE",
+                        f"gate error ({e}) while new exposure is paused by "
+                        f"{pause.get('source')}: {str(pause.get('reason'))[:120]}")
         return (True, "ALLOW_UNVERIFIED", f"gate error: {e}")
 
 
@@ -999,6 +1077,12 @@ if __name__ == "__main__":
         _r = set_freeze(_why, by="cli")
         print(f"FREEZE in force: {_r['reason']} (undo: python3 risk_gate.py --clear-pause)")
         sys.exit(0)
+    for _flag, _on in (("--freeze-exempt", True), ("--freeze-unexempt", False)):
+        if _flag in sys.argv:
+            _pod = sys.argv[sys.argv.index(_flag) + 1]
+            _r = set_freeze_exempt(_pod, _on, by="cli")
+            print(f"freeze exemptions now: {_r.get('exempt_pods')}")
+            sys.exit(0)
     if "--clear-pause" in sys.argv:
         print("pause cleared" if clear_pause(by="cli") else "no pause record to clear")
         sys.exit(0)

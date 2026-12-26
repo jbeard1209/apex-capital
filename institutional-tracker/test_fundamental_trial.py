@@ -1,0 +1,454 @@
+#!/usr/bin/env python3
+"""Tests for fundamental_trial.py (Jack's Skeena-style paper trial).
+
+Offline: SEC facts and prices are synthetic, so these run on CI and both hosts.
+Run: python3 -m unittest -v test_fundamental_trial
+"""
+from __future__ import annotations
+
+import ast
+import json
+import tempfile
+import unittest
+from datetime import date, timedelta
+from pathlib import Path
+from unittest import mock
+
+import fundamental_trial as ft
+
+BS = "2026-09-30"
+
+
+def _flow(tag, rows):
+    """rows: (start, end, val, accn, form)"""
+    return tag, [{"start": s, "end": e, "val": v, "accn": a, "form": f, "filed": e}
+                 for s, e, v, a, f in rows]
+
+
+def _inst(tag, rows):
+    return tag, [{"end": e, "val": v, "accn": a, "form": f, "filed": e} for e, v, a, f in rows]
+
+
+def make_facts(extra=None, unit_shares=None):
+    """A small, internally consistent company (USD)."""
+    gaap = dict([
+        _inst("Assets", [(BS, 50e9, "A-Q3", "10-Q"), ("2025-12-31", 48e9, "A-K", "10-K")]),
+        _inst("Liabilities", [(BS, 20e9, "A-Q3", "10-Q")]),
+        _inst("CashAndCashEquivalentsAtCarryingValue", [(BS, 2e9, "A-Q3", "10-Q")]),
+        _inst("LongTermDebt", [(BS, 8e9, "A-Q3", "10-Q"), ("2026-01-15", 0.2e9, "A-K", "10-K")]),
+        _flow("Revenues", [
+            ("2022-01-01", "2022-12-31", 30e9, "A-K22", "10-K"),
+            ("2023-01-01", "2023-12-31", 32e9, "A-K23", "10-K"),
+            ("2024-01-01", "2024-12-31", 34e9, "A-K24", "10-K"),
+            ("2025-01-01", "2025-12-31", 36e9, "A-K", "10-K"),
+            ("2025-01-01", "2025-09-30", 27e9, "A-Q3", "10-Q"),
+            ("2026-01-01", "2026-09-30", 28e9, "A-Q3", "10-Q")]),
+        _flow("NetCashProvidedByUsedInOperatingActivities", [
+            ("2023-01-01", "2023-12-31", 5e9, "A-K23", "10-K"),
+            ("2024-01-01", "2024-12-31", 5.5e9, "A-K24", "10-K"),
+            ("2025-01-01", "2025-12-31", 6e9, "A-K", "10-K"),
+            ("2025-01-01", "2025-09-30", 4e9, "A-Q3", "10-Q"),
+            ("2026-01-01", "2026-09-30", 4.5e9, "A-Q3", "10-Q")]),
+        _flow("PaymentsToAcquirePropertyPlantAndEquipment", [
+            ("2023-01-01", "2023-12-31", 1e9, "A-K23", "10-K"),
+            ("2024-01-01", "2024-12-31", 1e9, "A-K24", "10-K"),
+            ("2025-01-01", "2025-12-31", 1e9, "A-K", "10-K"),
+            ("2025-01-01", "2025-09-30", 0.7e9, "A-Q3", "10-Q"),
+            ("2026-01-01", "2026-09-30", 0.8e9, "A-Q3", "10-Q")]),
+    ])
+    if extra:
+        gaap.update(extra)
+    facts = {"facts": {"us-gaap": {k: {"units": {"USD": v}} for k, v in gaap.items()},
+                       "dei": {"EntityCommonStockSharesOutstanding": {"units": {"shares": [
+                           {"end": "2026-10-30", "val": 1e9 if unit_shares is None else unit_shares,
+                            "accn": "A-Q3",
+                            "form": "10-Q", "filed": "2026-10-31"}]}}}}}
+    return facts
+
+
+def closes_stub(prices):
+    def fn(ticker, start, end):
+        return {d: p for d, p in prices.get(ticker, {}).items()
+                if start.isoformat() <= d <= end.isoformat()}
+    return fn
+
+
+class TestNoOrders(unittest.TestCase):
+    """The trial must never trade until Jack says so (card answered 2026-12-23:
+    paper trial, not live, not deployed)."""
+
+    def test_no_broker_import_or_order_call(self):
+        src = Path(ft.__file__).read_text()
+        tree = ast.parse(src)
+        mods = set()
+        for n in ast.walk(tree):
+            if isinstance(n, ast.Import):
+                mods |= {a.name for a in n.names}
+            elif isinstance(n, ast.ImportFrom):
+                mods.add(n.module or "")
+        banned = {"alpaca", "alpaca_trader", "alpaca_trade_api", "manager_agent", "fi_executor",
+                  "kalshi_copytrade"}
+        self.assertFalse({m.split(".")[0] for m in mods} & banned, mods)
+        calls = {n.func.attr for n in ast.walk(tree)
+                 if isinstance(n, ast.Call) and isinstance(n.func, ast.Attribute)}
+        self.assertFalse(calls & {"submit_order", "place_order", "create_order"})
+
+
+class TestTraceability(unittest.TestCase):
+    def test_source_kinds(self):
+        for src in ("sec:0001-26-1:Revenues:2026-09-30", "market:yahoo:2026-12-21", "calc:a - b",
+                    "judgment:why", "inputs:S-K 1300 p.4", "factset:page:2026-12-23"):
+            self.assertTrue(ft.Fact("x", 1.0, src).traced(), src)
+        for src in ("", "sec:", "guess", "yahoo"):
+            self.assertFalse(ft.Fact("x", 1.0, src).traced(), src)
+        self.assertFalse(ft.Fact("x", float("nan"), "calc:a").traced())
+
+
+class TestSecReading(unittest.TestCase):
+    def test_instant_is_exact_date_only(self):
+        # NNN's LongTermDebt is tagged for one $200M note on 2026-01-15; the
+        # real balance-sheet figure must come from the balance-sheet date.
+        f = make_facts()
+        self.assertEqual(ft.instant(f, "LongTermDebt", BS).value, 8e9)
+        self.assertIsNone(ft.instant(f, "LongTermDebt", "2026-06-30"))
+
+    def test_ttm_is_fy_plus_ytd_minus_prior_ytd(self):
+        f = make_facts()
+        r = ft.ttm(f, "Revenues")
+        self.assertAlmostEqual(r.value, 36e9 + 28e9 - 27e9)
+        self.assertIn("A-Q3", r.source)
+
+    def test_stale_tag_is_missing_so_next_tag_is_used(self):
+        # LMT: PPE capex tag stopped in 2013; ProductiveAssets is current.
+        f = make_facts()
+        old = f["facts"]["us-gaap"]["PaymentsToAcquirePropertyPlantAndEquipment"]["units"]["USD"]
+        for e in old:
+            e["end"] = e["end"].replace("2026", "2013").replace("2025", "2012")
+            e["start"] = e["start"].replace("2026", "2013").replace("2025", "2012")
+        f["facts"]["us-gaap"]["PaymentsToAcquireProductiveAssets"] = {"units": {"USD": [
+            {"start": s, "end": e, "val": v, "accn": "N", "form": fm, "filed": e}
+            for s, e, v, fm in [("2025-01-01", "2025-12-31", 2e9, "10-K"),
+                                ("2025-01-01", "2025-09-30", 1.5e9, "10-Q"),
+                                ("2026-01-01", "2026-09-30", 1.6e9, "10-Q")]]}}
+        self.assertIsNone(ft.ttm(f, "PaymentsToAcquirePropertyPlantAndEquipment"))
+        got = ft.first_ttm(f, "PaymentsToAcquirePropertyPlantAndEquipment",
+                           "PaymentsToAcquireProductiveAssets")
+        self.assertTrue(got.label.startswith("PaymentsToAcquireProductiveAssets"))
+
+    def test_debt_never_double_counts(self):
+        extra = dict([_inst("LongTermDebtNoncurrent", [(BS, 7e9, "A-Q3", "10-Q")]),
+                      _inst("LongTermDebtCurrent", [(BS, 1e9, "A-Q3", "10-Q")]),
+                      _inst("CommercialPaper", [(BS, 0.5e9, "A-Q3", "10-Q")])])
+        debt, parts = ft.total_debt(make_facts(extra), BS)
+        # LongTermDebt (8B, a total) + CP; never also the 7B + 1B parts
+        self.assertAlmostEqual(debt.value, 8.5e9)
+        self.assertEqual({p.label for p in parts}, {"LongTermDebt", "CommercialPaper"})
+
+    def test_zero_cover_share_rows_fall_back(self):
+        f = make_facts(unit_shares=0)
+        f["facts"]["us-gaap"]["WeightedAverageNumberOfDilutedSharesOutstanding"] = {"units": {
+            "shares": [{"start": "2026-07-01", "end": BS, "val": 3e8, "accn": "A-Q3",
+                        "form": "10-Q", "filed": "x"}]}}
+        self.assertEqual(ft.shares_outstanding(f).value, 3e8)
+
+
+class TestModels(unittest.TestCase):
+    def test_dcf_is_fully_traced_and_uses_median_fcf(self):
+        price = ft.Fact("X close", 40.0, "market:yahoo:2026-12-21")
+        m = ft.model_dcf("PG", "staples", make_facts(), price)
+        self.assertEqual(m.status, "OK", m.notes)
+        self.assertEqual(ft.untraced(m.facts), [])
+        base = next(f for f in m.facts if f.label == "Free cash flow (base)")
+        # FY23 4.0, FY24 4.5, FY25 5.0, TTM 6.5-1.1=5.4 -> median 4.75
+        self.assertAlmostEqual(base.value, 4.75e9)
+        self.assertTrue(any(f.is_judgment for f in m.facts))
+        self.assertIsNotNone(m.growth_hist)
+
+    def test_missing_input_means_no_call(self):
+        f = make_facts()
+        del f["facts"]["us-gaap"]["CashAndCashEquivalentsAtCarryingValue"]
+        m = ft.model_dcf("PG", "staples", f, ft.Fact("p", 40.0, "market:yahoo:2026-12-21"))
+        self.assertEqual(m.status, "NO_DATA")
+
+    def test_debt_free_company_is_modelled_with_zero_debt(self):
+        # CRUS and STRA file no borrowing tag at all: that is zero debt, a
+        # judgment the reviewer sees, not "missing" (which made no call).
+        f = make_facts()
+        del f["facts"]["us-gaap"]["LongTermDebt"]
+        m = ft.model_dcf("CRUS", "staples", f, ft.Fact("p", 40.0, "market:yahoo:2026-12-21"))
+        self.assertEqual(m.status, "OK", m.notes)
+        debt = [x for x in m.facts if x.label == "Total debt"]
+        self.assertTrue(debt and debt[0].value == 0 and debt[0].is_judgment)
+
+    def test_debt_repaid_over_a_year_ago_counts_as_zero(self):
+        # STRA: $61M LongTermDebtNoncurrent last filed mid-2024, then dropped.
+        f = make_facts({"LongTermDebtNoncurrent": [{"end": "2024-06-30", "val": 61e6,
+                        "accn": "S-Q", "form": "10-Q", "filed": "2024-07-30"}]})
+        del f["facts"]["us-gaap"]["LongTermDebt"]
+        m = ft.model_dcf("STRA", "staples", f, ft.Fact("p", 40.0, "market:yahoo:2026-12-21"))
+        self.assertEqual(m.status, "OK", m.notes)
+        debt = next(x for x in m.facts if x.label == "Total debt")
+        self.assertIn("2024-06-30", debt.source)
+
+    def test_unrecognised_debt_tag_still_fails_closed(self):
+        # A nonzero LineOfCredit alone matches no DEBT_SETS combination; the
+        # debt is real, so guessing 0 would overstate value. No call.
+        f = make_facts({"LineOfCredit": [{"end": BS, "val": 3e9, "accn": "A-Q3",
+                                          "form": "10-Q", "filed": BS}]})
+        del f["facts"]["us-gaap"]["LongTermDebt"]
+        m = ft.model_dcf("X", "staples", f, ft.Fact("p", 40.0, "market:yahoo:2026-12-21"))
+        self.assertEqual(m.status, "NO_DATA")
+
+    def test_mining_without_cited_inputs_makes_no_call(self):
+        m = ft.model_mining_nav("NEM", make_facts(), ft.Fact("p", 100.0, "market:yahoo:d"),
+                                ft.Fact("gold", 3700.0, "market:yahoo:d", "USD/oz"), inputs={})
+        self.assertEqual(m.status, "NEEDS_INPUTS")
+
+    def test_mining_nav_with_inputs(self):
+        inp = {"NEM": {"reserves_oz": 10e6, "reserves_source": "S-K 1300 TRS p.12",
+                       "production_oz_per_year": 1e6, "production_source": "10-K Item 2",
+                       "aisc_per_oz": 1700.0, "aisc_source": "Q3 MD&A"}}
+        m = ft.model_mining_nav("NEM", make_facts(), ft.Fact("p", 100.0, "market:yahoo:d"),
+                                ft.Fact("gold", 3700.0, "market:yahoo:d", "USD/oz"), inputs=inp)
+        self.assertEqual(m.status, "OK")
+        self.assertEqual(ft.untraced(m.facts), [])
+        # 10 years x 1Moz x $2000 x 0.7 = $1.4B/yr, PV at 5% ~ $11.1B; -8B debt +2B cash
+        self.assertAlmostEqual(m.value_per_share, (11.13e9 - 6e9) / 1e9, delta=0.2)
+
+
+class TestVerdicts(unittest.TestCase):
+    def test_relative_to_peers(self):
+        self.assertEqual(ft.verdict_for(0.10, -0.30), "BUY")     # cheap vs peers
+        self.assertEqual(ft.verdict_for(0.10, None), "PASS")     # absolute fallback
+        self.assertEqual(ft.verdict_for(-0.40, -0.10), "AVOID")
+        self.assertEqual(ft.verdict_for(None, 0.0), "NONE")
+
+    def _call(self, price, growth_hist=0.04, sector="defense"):
+        return {"ticker": "GD", "sector": sector, "price": price, "growth_hist": growth_hist}
+
+    def test_factset_statuses(self):
+        today = date(2026, 12, 23)
+        e = {"GD": {"date": "2026-12-23", "fy2": "2027", "fcf_per_share_fy2": 18.07,
+                    "page": "p/GD-US"}}
+        self.assertEqual(ft.factset_confirm(self._call(375.0), {}, today)["status"], "NEEDS_FACTSET")
+        stale = {"GD": dict(e["GD"], date="2026-11-01")}
+        self.assertEqual(ft.factset_confirm(self._call(375.0), stale, today)["status"],
+                         "NEEDS_FACTSET")
+        # GD on 2026-12-23: consensus says it is NOT cheap
+        r = ft.factset_confirm(self._call(375.0, 0.05), e, today)
+        self.assertEqual(r["status"], "NOT_CONFIRMED")
+        self.assertAlmostEqual(r["value_per_share"], 345.2, delta=0.5)
+        self.assertTrue(r["all_traced"])
+        # 15%+ cheap and the market still prices growth (not decline) -> CONFIRMED
+        r = ft.factset_confirm(self._call(290.0, 0.05), e, today)
+        self.assertEqual(r["status"], "CONFIRMED", r)
+        self.assertGreater(r["implied_growth"], ft.STAGE2_GROWTH_FLOOR)
+        # Cheap only because the market prices steady decline -> CONTRARIAN
+        r = ft.factset_confirm(self._call(150.0, 0.05), e, today)
+        self.assertEqual(r["status"], "CONTRARIAN", r)
+
+
+class TestPipeline(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        d = Path(self.tmp.name)
+        self.patches = [mock.patch.object(ft, "BASE_DIR", d),
+                        mock.patch.object(ft, "CALLS_PATH", d / "calls.json"),
+                        mock.patch.object(ft, "PROPOSALS_PATH", d / "props.json"),
+                        mock.patch.object(ft, "WRITEUP_DIR", d / "w"),
+                        mock.patch.object(ft, "FE_APPROVED_PATH", d / "fe.json"),
+                        mock.patch.object(ft, "FUNNEL_PATH", d / "funnel.json"),
+                        mock.patch.object(ft, "board_checks", lambda c: [])]
+        for p in self.patches:
+            p.start()
+        self.today = date(2026, 12, 23)
+        days = [(self.today - timedelta(days=i)).isoformat() for i in range(1, 8)]
+        self.prices = {t: {d: 10.0 for d in days} for t in ("PG", "KO", "PEP", "CL", "KMB")}
+
+    def tearDown(self):
+        for p in self.patches:
+            p.stop()
+        self.tmp.cleanup()
+
+    def test_screen_buy_without_factset_is_pass_and_no_proposal(self):
+        out = ft.run_batch(["PG", "KO", "PEP", "CL", "KMB"], today=self.today,
+                           facts_fn=lambda t: make_facts(), closes_fn=closes_stub(self.prices),
+                           factset_entries={})
+        self.assertTrue(all(c["status"] == "OK" for c in out), [c["notes"] for c in out])
+        # identical companies at $10 are deeply cheap in absolute terms, but
+        # identical to each other, so relative verdicts are all PASS
+        self.assertEqual({c["verdict"] for c in out}, {"PASS"})
+        calls = json.loads(ft.CALLS_PATH.read_text())
+        self.assertEqual(len(calls), 5)
+        self.assertNotIn("_markdown", calls[0])
+        self.assertEqual(json.loads(ft.PROPOSALS_PATH.read_text()), [])
+        self.assertTrue((ft.BASE_DIR / calls[0]["writeup"]).exists())
+
+    def test_same_day_rerun_replaces_the_call(self):
+        c = {"ticker": "KO", "date": "2026-12-23", "verdict": "PASS"}
+        ft.record([(dict(c), None, None)])
+        ft.record([(dict(c, verdict="AVOID"), None, None)])
+        calls = json.loads(ft.CALLS_PATH.read_text())
+        self.assertEqual([x["verdict"] for x in calls], ["AVOID"])
+
+    def test_failed_checks_block_the_proposal(self):
+        with mock.patch.object(ft, "board_checks", lambda c: ["Piotroski 2 is weak"]):
+            ft.record([({"ticker": "KO", "date": "2026-12-23", "verdict": "BUY", "price": 60.0,
+                         "sector": "staples", "value_per_share": 80.0, "upside": 0.33}, None, None)])
+        p = json.loads(ft.PROPOSALS_PATH.read_text())[0]
+        self.assertEqual(p["status"], "blocked_by_checks")
+        self.assertEqual(p["board_checks"], ["Piotroski 2 is weak"])
+
+    def test_confirmed_buy_goes_to_jack_not_to_a_broker(self):
+        cheap = dict(self.prices)
+        cheap["PG"] = {d: 2.0 for d in self.prices["PG"]}
+        for t in ("KO", "PEP", "CL", "KMB"):
+            cheap[t] = {d: 60.0 for d in self.prices[t]}
+        # 0.13 FCF/share at $2: about 15-20% cheap without assuming decline
+        fs = {"PG": {"date": "2026-12-23", "fy2": "2027", "fcf_per_share_fy2": 0.13,
+                     "page": "p/PG-US"}}
+        out = ft.run_batch(["PG", "KO", "PEP", "CL", "KMB"], today=self.today,
+                           facts_fn=lambda t: make_facts(), closes_fn=closes_stub(cheap),
+                           factset_entries=fs)
+        pg = next(c for c in out if c["ticker"] == "PG")
+        self.assertEqual(pg["screen_verdict"], "BUY")
+        self.assertEqual(pg["factset"]["status"], "CONFIRMED", pg["factset"])
+        self.assertEqual(pg["verdict"], "BUY")
+        props = json.loads(ft.PROPOSALS_PATH.read_text())
+        self.assertEqual([p["ticker"] for p in props], ["PG"])
+        self.assertEqual(props[0]["status"], "awaiting_jack")
+        self.assertEqual(props[0]["team"], "first_eagle")
+
+    def _funnel(self):
+        ft.FUNNEL_PATH.write_text(json.dumps({"survivors": [
+            {"ticker": t, "sector": sec, "template": tpl, "lists": {"cloud": "35% below"}}
+            for t, sec, tpl in (("AAA", "Industrials", "fe_other"), ("BBB", "Industrials", "fe_other"),
+                                ("RRR", "Real Estate", "reits"), ("KO", "Consumer Staples", "fe_other"))]}))
+
+    def test_funnel_replaces_the_four_sector_lists(self):
+        self._funnel()
+        due = ft.due_tickers([], self.today)
+        self.assertEqual(sorted(due), ["AAA", "BBB", "KO", "RRR"])
+        self.assertNotIn("PG", due, "the old fixed staples list is still the universe")
+        self.assertEqual(ft.sector_of("AAA"), "fe_other")
+        self.assertEqual(ft.sector_of("RRR"), "reits")
+        self.assertEqual(ft.sector_of("KO"), "staples")       # template list still applies
+        self.assertEqual(ft.benchmark_of("AAA", "fe_other"), "XLI")
+        self.assertEqual(ft.peer_group_of("AAA", "fe_other"), "Industrials")
+
+    def test_funnel_names_are_compared_within_their_sector_and_keep_tags(self):
+        self._funnel()
+        days = [(self.today - timedelta(days=i)).isoformat() for i in range(1, 8)]
+        prices = {t: {d: 10.0 for d in days} for t in ("AAA", "BBB")}
+        out = ft.run_batch(["AAA", "BBB"], today=self.today, facts_fn=lambda t: make_facts(),
+                           closes_fn=closes_stub(prices), factset_entries={}, save=False)
+        self.assertEqual({c["peer_group"] for c in out}, {"Industrials"})
+        self.assertEqual({c["benchmark"] for c in out}, {"XLI"})
+        self.assertEqual(out[0]["lists"], {"cloud": "35% below"})
+
+    def test_due_tickers_skips_recent_and_includes_fe_candidates(self):
+        ft.FE_APPROVED_PATH.write_text(json.dumps({"approved": [{"ticker": "EOG"}, {"ticker": "KO"}]}))
+        calls = [{"ticker": "PG", "date": "2026-12-20"}]
+        due = ft.due_tickers(calls, self.today)
+        self.assertNotIn("PG", due)
+        self.assertIn("EOG", due)                 # FE approval outside the 4 sectors
+        self.assertEqual(due.count("KO"), 1)      # in staples already, not twice
+        self.assertEqual(ft.sector_of("EOG"), "fe_other")
+
+
+class TestBoardChecksOnProposals(unittest.TestCase):
+    CALL = {"ticker": "KO", "price": 60.0, "value_per_share": 80.0}
+
+    def test_checks_run_on_the_enriched_pick(self):
+        seen = []
+        def enrich(picks):
+            seen.extend(picks)
+            return [{**picks[0], "fraud_result": {"risk_level": "HIGH"}}]
+        why = ft.board_checks(self.CALL, enrich=enrich)
+        self.assertEqual(seen[0]["ticker"], "KO")
+        self.assertIn("fraud watchdog HIGH", why)
+
+    def test_checks_that_crash_are_a_reason_not_a_pass(self):
+        def enrich(picks):
+            raise RuntimeError("EDGAR down")
+        why = ft.board_checks(self.CALL, enrich=enrich)
+        self.assertEqual(len(why), 1)
+        self.assertIn("could not run", why[0])
+
+
+class TestContrarianThesis(unittest.TestCase):
+    """A CONTRARIAN name had no way to receive its required thesis, so every
+    deep-value name ended PASS (2026-12-23 dry run)."""
+    T = {"date": "2026-12-20", "written_by": "reviewer",
+         "why_market_wrong": "x" * 250, "evidence": "10-K p.40",
+         "what_proves_it_wrong": "FCF below $5/share"}
+
+    def test_usable_thesis(self):
+        th, why = ft.thesis_for("CRUS", date(2026, 12, 23), {"CRUS": self.T})
+        self.assertIsNotNone(th, why)
+
+    def test_unusable_theses(self):
+        d = date(2026, 12, 23)
+        for bad, expect in [({}, "no written thesis"),
+                            ({**self.T, "evidence": ""}, "missing evidence"),
+                            ({**self.T, "date": "2026-10-01"}, "days old"),
+                            ({**self.T, "why_market_wrong": "short"}, "under")]:
+            th, why = ft.thesis_for("CRUS", d, {"CRUS": bad} if bad else {})
+            self.assertIsNone(th)
+            self.assertIn(expect, why)
+
+
+class TestMonthly(unittest.TestCase):
+    def _c(self, t, sec, up, fs=None, sv="PASS", d="2026-12-23"):
+        c = {"ticker": t, "sector": sec, "upside": up, "status": "OK", "date": d,
+             "screen_verdict": sv, "peer_median_upside": 0.0}
+        if fs:
+            c["factset"] = {"status": fs[0], "upside": fs[1]}
+        return c
+
+    def test_picks_five_confirmed_first_two_per_sector_no_avoids(self):
+        calls = [self._c("A", "defense", 0.1, ("NOT_CONFIRMED", 0.13)),
+                 self._c("B", "defense", 0.3, ("CONFIRMED", 0.2)),
+                 self._c("C", "defense", 0.2, ("CONTRARIAN", 0.8)),
+                 self._c("D", "defense", 0.5),
+                 self._c("E", "reits", 0.4, sv="AVOID"),
+                 self._c("F", "reits", 0.1, ("CONTRARIAN", 0.5)),
+                 self._c("G", "staples", 0.05), self._c("H", "mining", -0.01),
+                 self._c("I", "staples", 0.02, d="2026-11-01")]
+        got = [c["ticker"] for c in ft.select_monthly(calls, date(2026, 12, 23))]
+        self.assertEqual(got, ["B", "C", "F", "G", "I"])
+        got = [c["ticker"] for c in ft.select_monthly(calls, date(2026, 12, 23),
+                                                       modeled={"B": "2026-12-01"})]
+        self.assertNotIn("B", got)
+
+    def test_writeup_lists_thesis_break_exits(self):
+        self.assertTrue(all(s.get("kill_criteria") for s in ft.SECTORS.values()))
+
+
+class TestScoring(unittest.TestCase):
+    def test_score_starts_the_close_after_the_call(self):
+        days = [(date(2026, 1, 1) + timedelta(days=i)).isoformat() for i in range(100)]
+        stock = {d: 100.0 * (1.01 ** i) for i, d in enumerate(days)}
+        etf = {d: 100.0 for d in days}
+        calls = [{"ticker": "AAA", "benchmark": "XLP", "date": days[0], "verdict": "BUY",
+                  "upside": 0.2, "scores": {}}]
+        n = ft.score_calls(calls, closes_stub({"AAA": stock, "XLP": etf}), date(2026, 6, 1))
+        self.assertEqual(n, 2)
+        s20 = calls[0]["scores"]["20"]
+        self.assertEqual(s20["from"], days[1])
+        self.assertAlmostEqual(s20["excess"], 1.01 ** 20 - 1, places=6)
+
+    def test_scoreboard_counts_every_call(self):
+        calls = [{"verdict": v, "upside": u, "scores": {"20": {"excess": x}}}
+                 for v, u, x in [("BUY", 0.3, 0.05), ("AVOID", -0.3, -0.04), ("PASS", 0.0, 0.01),
+                                 ("PASS", 0.05, -0.02)]]
+        sb = ft.scoreboard(calls, 20)
+        self.assertEqual(sb["n_scored"], 4)
+        self.assertAlmostEqual(sb["buy_minus_avoid"], 0.09)
+        self.assertEqual(sb["by_verdict"]["AVOID"]["hit_rate"], 1.0)
+        self.assertFalse(sb["enough_to_judge"])
+        self.assertGreater(sb["rank_ic"], 0)
+
+
+if __name__ == "__main__":
+    unittest.main()

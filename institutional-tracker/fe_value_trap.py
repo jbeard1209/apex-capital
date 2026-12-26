@@ -35,6 +35,10 @@ def detect_value_trap(ticker) -> dict:
     if data is None:
         return {"trap_flags": [], "trap_score": 0, "verdict": "No data available"}
 
+    from fe_edgar_fundamentals import aligned as _aligned  # `years` contract, 2026-12-23
+
+    data = _aligned(data)
+
     years       = data.get("years", [])
     net_income  = data.get("net_income", [])
     revenue     = data.get("revenue", [])

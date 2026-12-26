@@ -53,6 +53,12 @@ def _snapshots() -> list:
         key=lambda d: d.name,
     )
 
+def _is_complete(snapshot: Path) -> bool:
+    """A snapshot is complete once run_backup wrote its manifest, which it
+    does only after every file was copied."""
+    return (snapshot / "_manifest.json").is_file()
+
+
 # Files that are runtime-only, rebuildable, or too big — not backed up
 EXCLUDE_PATTERNS = {
     "backups",              # don't backup the backup directory itself
@@ -73,6 +79,13 @@ EXCLUDE_PATTERNS = {
 # cleanup. They are NOT excluded: the shadow book and quote track are recorded
 # observations the calibration evidence rests on, and cannot be rebuilt.
 GZIP_MIN_BYTES = 8 * 1024 * 1024
+
+# Top-level files that are backed up. Was ".json" only until 2026-12-26, so
+# every append-only history in data/ was never in any snapshot: the
+# reconciliation history (reconciliation_history.jsonl), the daily scoreboard
+# (scoreboard_history.csv), the firm/pod/Kalshi P&L histories, and the Kalshi
+# copy-trade ledger of real-money orders (kalshi_copytrade_ledger.jsonl).
+BACKUP_SUFFIXES = (".json", ".jsonl", ".csv")
 
 
 def run_backup(quiet: bool = False) -> dict:
@@ -95,7 +108,7 @@ def run_backup(quiet: bool = False) -> dict:
     for item in DATA_DIR.iterdir():
         if item.name in EXCLUDE_PATTERNS:
             continue
-        if item.is_file() and item.suffix == ".json":
+        if item.is_file() and item.suffix in BACKUP_SUFFIXES:
             if item.stat().st_size >= GZIP_MIN_BYTES:
                 with open(item, "rb") as fi, gzip.open(dest / (item.name + ".gz"), "wb", compresslevel=6) as fo:
                     shutil.copyfileobj(fi, fo, 1 << 20)
@@ -121,8 +134,19 @@ def run_backup(quiet: bool = False) -> dict:
         logger.info(f"  ✅ Backup created: {dest.name} ({len(copied)} files)")
 
     # ── Pruning ───────────────────────────────────────────────────────────
-    all_backups = _snapshots()
+    # Only COMPLETE snapshots count toward the three kept. A run that died
+    # mid-copy (the disk filled twice in July 2026) leaves a dated folder with
+    # no manifest; counted as a backup, three such runs in a row would prune
+    # every good snapshot and keep three broken ones (found 2026-12-26). A
+    # half-written snapshot is removed instead: it holds disk and restores
+    # nothing reliably.
     pruned = []
+    for broken in [d for d in _snapshots() if d != dest and not _is_complete(d)]:
+        shutil.rmtree(broken)
+        pruned.append(broken.name)
+        if not quiet:
+            logger.info(f"  🗑  Removed incomplete backup: {broken.name}")
+    all_backups = [d for d in _snapshots() if _is_complete(d)]
     while len(all_backups) > MAX_BACKUPS:
         oldest = all_backups.pop(0)
         shutil.rmtree(oldest)

@@ -379,6 +379,14 @@ def run_daily(send_email: bool = True, include_backtest: bool = False):
                     _ap = _open_pos.get(_tk)
                     if not _ap:
                         continue
+                    from alpaca_trader import stale_exit_still_due as _due
+                    if not _due(getattr(_ap, "unrealized_plpc", None)):
+                        logger.info(
+                            f"  Stale-exit skipped for {_tk}: review said "
+                            f"{_sr.get('unrealized_pnl_pct', 0):+.1f}% but it is "
+                            f"{float(_ap.unrealized_plpc) * 100:+.1f}% now; Step 2 "
+                            f"still applies the live stop/take-profit")
+                        continue
                     _qty = int(float(_ap.qty))
                     _side = _OS.SELL if _qty > 0 else _OS.BUY
                     try:
