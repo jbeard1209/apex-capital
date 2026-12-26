@@ -673,8 +673,25 @@ def check(symbol="", side="", qty=0, price=None, snap=None, now=None) -> tuple:
                 f"{lim['cash_floor'] * 100:.0f}%")
     except Exception as e:
         # A broken gate must not stop the firm trading, and above all must not
-        # stop it exiting.
+        # stop it exiting. But it must not open a pause or a Chairman freeze
+        # either (2026-12-26): this handler sits around the exit test AND the
+        # pause test, so anything that raised before the pause was read (the
+        # single_writer import, the positions map) returned ALLOW_UNVERIFIED
+        # for a buy while the firm was frozen, and order_ledger's own fallback
+        # (PR 125) never ran because this function does not raise. A buy is
+        # refused while a pause is in force; a sell still goes, because an
+        # exit matters more than a rare short open (same rule as
+        # order_ledger._frozen_fallback).
         logger.warning(f"  [risk_gate] check failed open: {e}")
+        if _is_buy(side):
+            try:
+                pause = pause_state(now if isinstance(now, datetime) else None)
+            except Exception:
+                pause = {"reason": "pause state unreadable"}
+            if pause is not None:
+                return (False, "BLOCK_BOARD_PAUSE",
+                        f"gate error ({e}) while new exposure is paused by "
+                        f"{pause.get('source')}: {str(pause.get('reason'))[:120]}")
         return (True, "ALLOW_UNVERIFIED", f"gate error: {e}")
 
 
