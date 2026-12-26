@@ -40907,7 +40907,12 @@ class TestFirstEagleOnlyCrontabCut(unittest.TestCase):
         self.assertEqual(undone, self.snap if self.snap.endswith("\n") else self.snap + "\n")
 
     def test_scoreboard_line_is_added_once(self):
-        n1, c1, _ = self.t.plan(self.snap, "scoreboard")
+        # Start from a crontab WITHOUT the line: the snapshot is a VM-authored
+        # mirror, and since the line went live (12-23) it already holds it, so
+        # reading it raw failed on every live tree (2026-12-26).
+        bare = "\n".join(l for l in self.snap.splitlines()
+                         if "scoreboard.py" not in l) + "\n"
+        n1, c1, _ = self.t.plan(bare, "scoreboard")
         self.assertEqual([k for k, _ in c1], ["add"])
         _n2, c2, _ = self.t.plan(n1, "scoreboard")
         self.assertEqual(c2, [])
