@@ -170,6 +170,35 @@ class TestModels(unittest.TestCase):
         m = ft.model_dcf("PG", "staples", f, ft.Fact("p", 40.0, "market:yahoo:2026-12-21"))
         self.assertEqual(m.status, "NO_DATA")
 
+    def test_debt_free_company_is_modelled_with_zero_debt(self):
+        # CRUS and STRA file no borrowing tag at all: that is zero debt, a
+        # judgment the reviewer sees, not "missing" (which made no call).
+        f = make_facts()
+        del f["facts"]["us-gaap"]["LongTermDebt"]
+        m = ft.model_dcf("CRUS", "staples", f, ft.Fact("p", 40.0, "market:yahoo:2026-12-21"))
+        self.assertEqual(m.status, "OK", m.notes)
+        debt = [x for x in m.facts if x.label == "Total debt"]
+        self.assertTrue(debt and debt[0].value == 0 and debt[0].is_judgment)
+
+    def test_debt_repaid_over_a_year_ago_counts_as_zero(self):
+        # STRA: $61M LongTermDebtNoncurrent last filed mid-2024, then dropped.
+        f = make_facts({"LongTermDebtNoncurrent": [{"end": "2024-06-30", "val": 61e6,
+                        "accn": "S-Q", "form": "10-Q", "filed": "2024-07-30"}]})
+        del f["facts"]["us-gaap"]["LongTermDebt"]
+        m = ft.model_dcf("STRA", "staples", f, ft.Fact("p", 40.0, "market:yahoo:2026-12-21"))
+        self.assertEqual(m.status, "OK", m.notes)
+        debt = next(x for x in m.facts if x.label == "Total debt")
+        self.assertIn("2024-06-30", debt.source)
+
+    def test_unrecognised_debt_tag_still_fails_closed(self):
+        # A nonzero LineOfCredit alone matches no DEBT_SETS combination; the
+        # debt is real, so guessing 0 would overstate value. No call.
+        f = make_facts({"LineOfCredit": [{"end": BS, "val": 3e9, "accn": "A-Q3",
+                                          "form": "10-Q", "filed": BS}]})
+        del f["facts"]["us-gaap"]["LongTermDebt"]
+        m = ft.model_dcf("X", "staples", f, ft.Fact("p", 40.0, "market:yahoo:2026-12-21"))
+        self.assertEqual(m.status, "NO_DATA")
+
     def test_mining_without_cited_inputs_makes_no_call(self):
         m = ft.model_mining_nav("NEM", make_facts(), ft.Fact("p", 100.0, "market:yahoo:d"),
                                 ft.Fact("gold", 3700.0, "market:yahoo:d", "USD/oz"), inputs={})
@@ -227,7 +256,9 @@ class TestPipeline(unittest.TestCase):
                         mock.patch.object(ft, "CALLS_PATH", d / "calls.json"),
                         mock.patch.object(ft, "PROPOSALS_PATH", d / "props.json"),
                         mock.patch.object(ft, "WRITEUP_DIR", d / "w"),
-                        mock.patch.object(ft, "FE_APPROVED_PATH", d / "fe.json")]
+                        mock.patch.object(ft, "FE_APPROVED_PATH", d / "fe.json"),
+                        mock.patch.object(ft, "FUNNEL_PATH", d / "funnel.json"),
+                        mock.patch.object(ft, "board_checks", lambda c: [])]
         for p in self.patches:
             p.start()
         self.today = date(2026, 12, 23)
@@ -253,6 +284,21 @@ class TestPipeline(unittest.TestCase):
         self.assertEqual(json.loads(ft.PROPOSALS_PATH.read_text()), [])
         self.assertTrue((ft.BASE_DIR / calls[0]["writeup"]).exists())
 
+    def test_same_day_rerun_replaces_the_call(self):
+        c = {"ticker": "KO", "date": "2026-12-23", "verdict": "PASS"}
+        ft.record([(dict(c), None, None)])
+        ft.record([(dict(c, verdict="AVOID"), None, None)])
+        calls = json.loads(ft.CALLS_PATH.read_text())
+        self.assertEqual([x["verdict"] for x in calls], ["AVOID"])
+
+    def test_failed_checks_block_the_proposal(self):
+        with mock.patch.object(ft, "board_checks", lambda c: ["Piotroski 2 is weak"]):
+            ft.record([({"ticker": "KO", "date": "2026-12-23", "verdict": "BUY", "price": 60.0,
+                         "sector": "staples", "value_per_share": 80.0, "upside": 0.33}, None, None)])
+        p = json.loads(ft.PROPOSALS_PATH.read_text())[0]
+        self.assertEqual(p["status"], "blocked_by_checks")
+        self.assertEqual(p["board_checks"], ["Piotroski 2 is weak"])
+
     def test_confirmed_buy_goes_to_jack_not_to_a_broker(self):
         cheap = dict(self.prices)
         cheap["PG"] = {d: 2.0 for d in self.prices["PG"]}
@@ -271,7 +317,34 @@ class TestPipeline(unittest.TestCase):
         props = json.loads(ft.PROPOSALS_PATH.read_text())
         self.assertEqual([p["ticker"] for p in props], ["PG"])
         self.assertEqual(props[0]["status"], "awaiting_jack")
-        self.assertEqual(props[0]["team"], "fundamental_trial")
+        self.assertEqual(props[0]["team"], "first_eagle")
+
+    def _funnel(self):
+        ft.FUNNEL_PATH.write_text(json.dumps({"survivors": [
+            {"ticker": t, "sector": sec, "template": tpl, "lists": {"cloud": "35% below"}}
+            for t, sec, tpl in (("AAA", "Industrials", "fe_other"), ("BBB", "Industrials", "fe_other"),
+                                ("RRR", "Real Estate", "reits"), ("KO", "Consumer Staples", "fe_other"))]}))
+
+    def test_funnel_replaces_the_four_sector_lists(self):
+        self._funnel()
+        due = ft.due_tickers([], self.today)
+        self.assertEqual(sorted(due), ["AAA", "BBB", "KO", "RRR"])
+        self.assertNotIn("PG", due, "the old fixed staples list is still the universe")
+        self.assertEqual(ft.sector_of("AAA"), "fe_other")
+        self.assertEqual(ft.sector_of("RRR"), "reits")
+        self.assertEqual(ft.sector_of("KO"), "staples")       # template list still applies
+        self.assertEqual(ft.benchmark_of("AAA", "fe_other"), "XLI")
+        self.assertEqual(ft.peer_group_of("AAA", "fe_other"), "Industrials")
+
+    def test_funnel_names_are_compared_within_their_sector_and_keep_tags(self):
+        self._funnel()
+        days = [(self.today - timedelta(days=i)).isoformat() for i in range(1, 8)]
+        prices = {t: {d: 10.0 for d in days} for t in ("AAA", "BBB")}
+        out = ft.run_batch(["AAA", "BBB"], today=self.today, facts_fn=lambda t: make_facts(),
+                           closes_fn=closes_stub(prices), factset_entries={}, save=False)
+        self.assertEqual({c["peer_group"] for c in out}, {"Industrials"})
+        self.assertEqual({c["benchmark"] for c in out}, {"XLI"})
+        self.assertEqual(out[0]["lists"], {"cloud": "35% below"})
 
     def test_due_tickers_skips_recent_and_includes_fe_candidates(self):
         ft.FE_APPROVED_PATH.write_text(json.dumps({"approved": [{"ticker": "EOG"}, {"ticker": "KO"}]}))
@@ -281,6 +354,48 @@ class TestPipeline(unittest.TestCase):
         self.assertIn("EOG", due)                 # FE approval outside the 4 sectors
         self.assertEqual(due.count("KO"), 1)      # in staples already, not twice
         self.assertEqual(ft.sector_of("EOG"), "fe_other")
+
+
+class TestBoardChecksOnProposals(unittest.TestCase):
+    CALL = {"ticker": "KO", "price": 60.0, "value_per_share": 80.0}
+
+    def test_checks_run_on_the_enriched_pick(self):
+        seen = []
+        def enrich(picks):
+            seen.extend(picks)
+            return [{**picks[0], "fraud_result": {"risk_level": "HIGH"}}]
+        why = ft.board_checks(self.CALL, enrich=enrich)
+        self.assertEqual(seen[0]["ticker"], "KO")
+        self.assertIn("fraud watchdog HIGH", why)
+
+    def test_checks_that_crash_are_a_reason_not_a_pass(self):
+        def enrich(picks):
+            raise RuntimeError("EDGAR down")
+        why = ft.board_checks(self.CALL, enrich=enrich)
+        self.assertEqual(len(why), 1)
+        self.assertIn("could not run", why[0])
+
+
+class TestContrarianThesis(unittest.TestCase):
+    """A CONTRARIAN name had no way to receive its required thesis, so every
+    deep-value name ended PASS (2026-12-23 dry run)."""
+    T = {"date": "2026-12-20", "written_by": "reviewer",
+         "why_market_wrong": "x" * 250, "evidence": "10-K p.40",
+         "what_proves_it_wrong": "FCF below $5/share"}
+
+    def test_usable_thesis(self):
+        th, why = ft.thesis_for("CRUS", date(2026, 12, 23), {"CRUS": self.T})
+        self.assertIsNotNone(th, why)
+
+    def test_unusable_theses(self):
+        d = date(2026, 12, 23)
+        for bad, expect in [({}, "no written thesis"),
+                            ({**self.T, "evidence": ""}, "missing evidence"),
+                            ({**self.T, "date": "2026-10-01"}, "days old"),
+                            ({**self.T, "why_market_wrong": "short"}, "under")]:
+            th, why = ft.thesis_for("CRUS", d, {"CRUS": bad} if bad else {})
+            self.assertIsNone(th)
+            self.assertIn(expect, why)
 
 
 class TestMonthly(unittest.TestCase):

@@ -222,6 +222,38 @@ class TestARefusedValuationDoesNotHogTheResearchQueue(unittest.TestCase):
         self.assertIn("XOM", q)
 
 
+class TestContrarianWithThesisReachesJack(unittest.TestCase):
+    def test_contrarian_needs_the_thesis(self):
+        from fe_board import trial_check
+        import fe_board
+        base = {"ticker": "CRUS", "date": "2026-12-20", "factset_status": "CONTRARIAN",
+                "writeup": "w.md"}
+        with tempfile.TemporaryDirectory() as d, mock.patch.object(fe_board, "BASE_DIR", Path(d)):
+            (Path(d) / "w.md").write_text("x")
+            props = {"CRUS": base}
+            why = trial_check("CRUS", props, today=date(2026, 12, 23))
+            self.assertTrue(any("written thesis" in w for w in why), why)
+            props = {"CRUS": {**base, "thesis": {"why_market_wrong": "because..."}}}
+            self.assertFalse([w for w in trial_check("CRUS", props, today=date(2026, 12, 23))
+                              if "FactSet" in w])
+
+
+class TestServiceFirmsWithoutGrossMargin(unittest.TestCase):
+    """STRA files no cost-of-revenue line, so its gross margin is None and the
+    board blocked it as 'gross margin missing' (2026-12-23 dry run)."""
+
+    def _why(self, **moat):
+        from fe_board import data_checks
+        return data_checks({"moat_result": {"gross_margin_avg": None, **moat}})
+
+    def test_positive_fcf_margin_is_enough(self):
+        self.assertFalse([w for w in self._why(fcf_margin_avg=0.10) if "gross margin" in w])
+
+    def test_no_gross_margin_and_no_cash_margin_blocks(self):
+        self.assertTrue([w for w in self._why(fcf_margin_avg=-0.02) if "gross margin" in w])
+        self.assertTrue([w for w in self._why() if "gross margin" in w])
+
+
 class TestTheScoringSuiteSeesYears(unittest.TestCase):
     """No producer ever wrote `years`, so Piotroski scored 0 and Altman said
     ERROR for every company (RNR, 2026-12-22, and all others). These pin the
@@ -247,6 +279,42 @@ class TestTheScoringSuiteSeesYears(unittest.TestCase):
         self.assertEqual(a["total_liabilities"], [None, 100.0, 98.0])
         self.assertEqual(a.get("da", []), [None, None, None])
         self.assertIsNone(aligned({"source": "YFINANCE", "revenue": [1.0]}).get("years"))
+
+    def test_yfinance_path_gets_years_too(self):
+        # B12: the yfinance fallback wrote no by_year, so aligned() gave no
+        # years and every score on that path failed closed.
+        import sys, types
+        import pandas as pd
+        import fe_edgar_fundamentals as E
+        cols = [pd.Timestamp("2025-12-31"), pd.Timestamp("2024-12-31")]
+        def df(rows):
+            return pd.DataFrame({c: [v[i] for v in rows.values()] for i, c in enumerate(cols)},
+                                index=list(rows))
+        tk = types.SimpleNamespace(
+            financials=df({"Total Revenue": [110.0, 100.0], "Net Income": [12.0, 10.0],
+                           "Gross Profit": [45.0, 40.0], "EBIT": [17.0, 15.0]}),
+            cashflow=df({"Operating Cash Flow": [16.0, 14.0], "Capital Expenditure": [-3.0, -2.0]}),
+            balance_sheet=df({"Total Assets": [210.0, 205.0], "Current Assets": [66.0, 60.0],
+                              "Current Liabilities": [40.0, 40.0],
+                              "Total Liabilities Net Minority Interest": [98.0, 100.0]}),
+            info={"marketCap": 980.0, "currentPrice": 100.0})
+        fake = types.SimpleNamespace(Ticker=lambda t: tk)
+        with mock.patch.dict(sys.modules, {"yfinance": fake}):
+            d = E._fetch_yfinance_fundamentals("X")
+        a = E.aligned(d)
+        self.assertEqual(a["years"], [2024, 2025])
+        self.assertEqual(a["revenue"], [100.0, 110.0])
+        self.assertEqual(a["capex"], [2.0, 3.0])
+        self.assertEqual(a["current_assets"], [60.0, 66.0])
+
+    def test_liabilities_from_assets_minus_equity_when_not_filed(self):
+        # GD and CRUS file no "Liabilities" total: the moat researcher's ROIC
+        # read "0/0 years above 10%". Derive it; never overwrite a filed one.
+        from fe_edgar_fundamentals import aligned
+        d = {**self.EDGAR, "by_year": {**self.EDGAR["by_year"],
+             "total_equity": {"2023": 120.0, "2024": 999.0, "2025": 112.0}}}
+        a = aligned(d)
+        self.assertEqual(a["total_liabilities"], [80.0, 100.0, 98.0])
 
     def test_piotroski_and_altman_score_edgar_data(self):
         import fe_piotroski, fe_altman

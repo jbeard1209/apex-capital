@@ -170,14 +170,48 @@ SECTORS: dict[str, dict] = {
 FE_APPROVED_PATH = DATA_DIR / "fe_approved_picks.json"
 
 
+FUNNEL_PATH = DATA_DIR / "fe_funnel_latest.json"
+# Each funnel sector is scored against its own SPDR sector fund, not SPY.
+SECTOR_ETF = {"Energy": "XLE", "Materials": "XLB", "Industrials": "XLI",
+              "Consumer Discretionary": "XLY", "Consumer Staples": "XLP",
+              "Health Care": "XLV", "Technology": "XLK", "Communication": "XLC",
+              "Utilities": "XLU", "Real Estate": "XLRE", "Financials": "XLF"}
+
+
+def funnel_rows() -> dict[str, dict]:
+    """{TICKER: row} for this month's fe_funnel survivors (empty if not built).
+
+    Since 2026-12-23 (Jack picked the multi-source funnel) these, not the four
+    fixed sector lists, are the trial's universe: the four sectors lagged the
+    rest of the market by 2.8%/yr in the 2012-2023 test."""
+    d = _load(FUNNEL_PATH, {})
+    rows = d.get("survivors", []) if isinstance(d, dict) else []
+    return {str(r.get("ticker", "")).upper(): r for r in rows if r.get("ticker")}
+
+
 def sector_of(ticker: str, fe_ok: bool = True) -> Optional[str]:
+    """The model TEMPLATE that values it (a SECTORS key)."""
     t = ticker.upper()
     for k, s in SECTORS.items():
         if t in s["tickers"]:
             return k
+    fr = funnel_rows().get(t)
+    if fe_ok and fr and fr.get("template") in SECTORS:
+        return fr["template"]
     if fe_ok and t in fe_candidates():
         return "fe_other"
     return None
+
+
+def peer_group_of(ticker: str, template: str) -> str:
+    """Who its verdict is relative to: the funnel's sector when known."""
+    fr = funnel_rows().get(ticker.upper())
+    return fr["sector"] if fr and fr.get("sector") else template
+
+
+def benchmark_of(ticker: str, template: str) -> str:
+    fr = funnel_rows().get(ticker.upper())
+    return SECTOR_ETF.get((fr or {}).get("sector"), SECTORS[template]["benchmark"])
 
 
 def fe_candidates() -> list[str]:
@@ -356,6 +390,33 @@ def total_debt(facts: dict, at: str) -> tuple[Optional[Fact], list[Fact]]:
     return None, []
 
 
+# Every tag a filer might put borrowings under. A company that has filed none
+# of them with a nonzero value for a year of balance sheets has no debt to
+# report (CRUS never had any; STRA repaid $61M in mid-2024 and dropped the
+# tag): that is debt = 0, a judgment the reviewer sees, not missing data. A
+# nonzero tag inside the year and we stay fail-closed, because then the debt
+# is real but filed under a combination DEBT_SETS doesn't cover.
+_ALL_DEBT_TAGS = sorted({t for req, opt in DEBT_SETS for t in req + opt}
+                        | set(_ST) | {"LineOfCredit", "LinesOfCreditCurrent",
+                                      "LoansPayable", "SecuredDebt",
+                                      "ConvertibleNotesPayable",
+                                      "LongTermLineOfCredit"})
+
+
+def no_debt(facts: dict, at: str, window_days: int = 370) -> Optional[Fact]:
+    floor = (date.fromisoformat(at) - timedelta(days=window_days)).isoformat()
+    last_seen = ""
+    for t in _ALL_DEBT_TAGS:
+        for e in _entries(facts, t):
+            if e["end"] <= at and float(e.get("val") or 0) != 0:
+                if e["end"] >= floor:
+                    return None
+                last_seen = max(last_seen, e["end"])
+    why = (f"last nonzero borrowing tag {last_seen}, none since" if last_seen
+           else "no borrowing tag with a nonzero value in any filing")
+    return Fact("Total debt", 0.0, f"judgment:{why} (to {at}); check the balance sheet")
+
+
 def shares_outstanding(facts: dict) -> Optional[Fact]:
     """Cover-page share count (summed across classes filed on the same date).
     Falls back to the latest quarter's diluted weighted-average count when the
@@ -470,6 +531,8 @@ def model_dcf(ticker: str, sector: str, facts: dict, price: Fact) -> Model:
     sh = shares_outstanding(facts)
     cash = cash_at(facts, at)
     debt, debt_parts = total_debt(facts, at) if at else (None, [])
+    if debt is None and at:
+        debt = no_debt(facts, at)
     missing = [n for n, v in [("operating cash flow", ocf), ("capex", capex),
                               ("revenue", rev), ("shares", sh), ("cash", cash),
                               ("debt", debt)] if v is None]
@@ -873,8 +936,10 @@ def evaluate(ticker: str, *, facts_fn: Callable = _fetch_facts,
         m.status = "CHECK_DATA"
     upside = (m.value_per_share / price.value - 1
               if m.status == "OK" and m.value_per_share is not None and price.value > 0 else None)
+    fr = funnel_rows().get(ticker.upper()) or {}
     c = {
-        "ticker": ticker, "sector": sector, "benchmark": SECTORS[sector]["benchmark"],
+        "ticker": ticker, "sector": sector, "benchmark": benchmark_of(ticker, sector),
+        "peer_group": peer_group_of(ticker, sector), "lists": fr.get("lists") or {},
         "date": today.isoformat(), "price_date": price.source.split(":")[-1] if price else None,
         "price": price.value if price else None, "value_per_share": m.value_per_share,
         "upside": upside, "verdict": "NONE", "status": m.status,
@@ -889,7 +954,8 @@ def peer_upsides(calls: list[dict], sector: str, today: date, exclude: set[str])
     """Latest valued upside per ticker in the sector, from recent ledger calls."""
     out: dict[str, tuple[str, float]] = {}
     for c in calls:
-        if c.get("sector") != sector or c.get("upside") is None or c["ticker"] in exclude:
+        if c.get("peer_group", c.get("sector")) != sector or c.get("upside") is None \
+                or c["ticker"] in exclude:
             continue
         if (today - date.fromisoformat(c["date"])).days > PEER_WINDOW_DAYS:
             continue
@@ -904,9 +970,11 @@ def finalize(batch: list[tuple[dict, Model, Optional[Fact]]], ledger: list[dict]
     for c, m, price in batch:
         if c["upside"] is None:
             continue
+        grp = c.get("peer_group", c["sector"])
         peers = {x["ticker"]: x["upside"] for x, _, _ in batch
-                 if x["sector"] == c["sector"] and x["upside"] is not None and x["ticker"] != c["ticker"]}
-        older = peer_upsides(ledger, c["sector"], today, exclude=set(peers) | {c["ticker"]})
+                 if x.get("peer_group", x["sector"]) == grp and x["upside"] is not None
+                 and x["ticker"] != c["ticker"]}
+        older = peer_upsides(ledger, grp, today, exclude=set(peers) | {c["ticker"]})
         peers.update(older)
         if len(peers) >= MIN_PEERS_FOR_RELATIVE:
             c["peer_median_upside"] = statistics.median(peers.values())
@@ -916,7 +984,16 @@ def finalize(batch: list[tuple[dict, Model, Optional[Fact]]], ledger: list[dict]
         if c["screen_verdict"] == "BUY":
             fs = factset_confirm(c, factset_entries, today)
             c["factset"] = fs
-            if fs["status"] != "CONFIRMED":
+            if fs["status"] == "CONTRARIAN":
+                th, why_not = thesis_for(c["ticker"], today)
+                if th:
+                    c["thesis"] = th
+                    m.notes.append("FactSet stage: CONTRARIAN, with a written thesis by "
+                                   f"{th['written_by']} ({th['date']}): Jack must read it")
+                    continue
+                m.notes.append(f"FactSet stage: CONTRARIAN; {why_not}")
+                c["verdict"] = "PASS"
+            elif fs["status"] != "CONFIRMED":
                 # Not confident enough: the call is a PASS until FactSet agrees.
                 c["verdict"] = "PASS"
                 m.notes.append("Screen said BUY; FactSet stage: " + fs["status"] + (
@@ -926,6 +1003,25 @@ def finalize(batch: list[tuple[dict, Model, Optional[Fact]]], ledger: list[dict]
         if price is not None:
             c["writeup"] = str((WRITEUP_DIR / f"{c['date']}_{c['ticker']}.md").relative_to(BASE_DIR))
             c["_markdown"] = render_writeup(c, m, price)
+
+
+def board_checks(c: dict, enrich: Optional[Callable] = None) -> list[str]:
+    """The First Eagle board's hard checks (fraud, management, moat, Piotroski,
+    Altman, value trap, number sanity) on a trial BUY, run when its proposal is
+    written. fe_executor refuses any proposal without an empty list here.
+    Fails closed: if the checks cannot run, that is the reason."""
+    try:
+        import fe_board
+        if enrich is None:
+            from fe_pipeline import _run_multi_factor_analysis as enrich
+        pick = {"ticker": c["ticker"], "current_price": c["price"],
+                "intrinsic_value": c["value_per_share"],
+                "margin_of_safety": 1 - c["price"] / c["value_per_share"],
+                "data_source": "fundamental_trial"}
+        out = enrich([pick])
+        return fe_board.data_checks(out[0] if out else pick)
+    except Exception as e:  # noqa: BLE001 — any failure is a reason, never a pass
+        return [f"board checks could not run: {type(e).__name__}: {str(e)[:200]}"]
 
 
 def record(batch: list[tuple[dict, Model, Optional[Fact]]]) -> None:
@@ -939,18 +1035,29 @@ def record(batch: list[tuple[dict, Model, Optional[Fact]]]) -> None:
             p = BASE_DIR / c["writeup"]
             p.parent.mkdir(parents=True, exist_ok=True)
             p.write_text(md)
+        # One call per name per day: a same-day rerun (e.g. after FactSet is
+        # read) replaces the earlier call, or the scoreboard counts it twice.
+        calls = [x for x in calls if not (x.get("ticker") == c["ticker"]
+                                          and x.get("date") == c["date"])]
         calls.append(c)
+        props = [x for x in props if not (x.get("ticker") == c["ticker"]
+                                          and x.get("date") == c["date"]
+                                          and x.get("status") == "awaiting_jack")]
         if c["verdict"] == "BUY":
+            checks = board_checks(c)
             # team stamps the source so a later executor can tag the order:
             # 81% of VM orders can't be tied to a team (ledger audit 2026-12-23).
             props.append({"ticker": c["ticker"], "date": c["date"], "price": c["price"],
-                          "team": "first_eagle" if c["sector"] == "fe_other" else "fundamental_trial",
+                          "team": "first_eagle",   # every trial name is First Eagle's since 2026-12-23
                           "sector": c["sector"],
                           "value_per_share": c["value_per_share"], "upside": c["upside"],
                           "peer_median_upside": c.get("peer_median_upside"),
                           "factset_value_per_share": (c.get("factset") or {}).get("value_per_share"),
                           "factset_status": (c.get("factset") or {}).get("status"),
-                          "writeup": c.get("writeup"), "status": "awaiting_jack"})
+                          "writeup": c.get("writeup"),
+                          "thesis": c.get("thesis"),
+                          "board_checks": checks,
+                          "status": "awaiting_jack" if not checks else "blocked_by_checks"})
     _save(CALLS_PATH, calls)
     _save(PROPOSALS_PATH, props)
 
@@ -964,7 +1071,8 @@ def run_batch(tickers: list[str], *, save: bool = True, today: Optional[date] = 
             batch.append(evaluate(t, today=today, **kw))
         except Exception as e:      # one bad filing must not stop the batch
             logger.warning("%s: %s", t, e)
-            c = {"ticker": t, "sector": sector_of(t), "benchmark": SECTORS[sector_of(t)]["benchmark"],
+            c = {"ticker": t, "sector": sector_of(t), "benchmark": benchmark_of(t, sector_of(t)),
+                 "peer_group": peer_group_of(t, sector_of(t)),
                  "date": today.isoformat(), "upside": None, "verdict": "NONE", "status": "ERROR",
                  "notes": [repr(e)], "scores": {}}
             batch.append((c, Model(status="ERROR"), None))
@@ -984,6 +1092,16 @@ def due_tickers(calls: list[dict], today: date, sector: Optional[str] = None) ->
     for c in calls:
         last[c["ticker"]] = max(last.get(c["ticker"], ""), c["date"])
     out = []
+    funnel = funnel_rows()
+    if funnel:
+        # The funnel replaces the four fixed sector lists as the universe.
+        for t in sorted(set(funnel) | set(fe_candidates())):
+            if sector and sector_of(t) != sector:
+                continue
+            d = last.get(t)
+            if not d or (today - date.fromisoformat(d)).days >= REWRITE_AFTER_DAYS:
+                out.append(t)
+        return sorted(out, key=lambda t: last.get(t, ""))
     for k, s in SECTORS.items():
         if sector and k != sector:
             continue
@@ -1009,6 +1127,38 @@ def due_tickers(calls: list[dict], today: date, sector: Optional[str] = None) ->
 # A BUY reaches Jack only if the screen (SEC) AND this consensus model agree.
 FACTSET_PATH = DATA_DIR / "fundamental_trial_factset.json"
 FACTSET_MAX_AGE_DAYS = 14
+
+# A CONTRARIAN name (FactSet says cheap, but the price implies shrinking cash
+# flow) is a BUY only with a written thesis on why the market is wrong. Until
+# 2026-12-23 nothing could record one, so every deep-value name the funnel
+# finds (its cheapest-third step picks exactly these) ended as PASS forever.
+# A reviewer writes it here; Jack reads it on the proposal before any yes:
+#   {"CRUS": {"date": "2027-01-05", "written_by": "...",
+#             "why_market_wrong": "...", "evidence": "... (filing/page cited)",
+#             "what_proves_it_wrong": "..."}}
+THESES_PATH = DATA_DIR / "fundamental_trial_theses.json"
+THESIS_MAX_AGE_DAYS = 30
+THESIS_MIN_CHARS = 200
+THESIS_FIELDS = ("written_by", "why_market_wrong", "evidence", "what_proves_it_wrong")
+
+
+def thesis_for(ticker: str, today: date, theses: Optional[dict] = None) -> tuple[Optional[dict], str]:
+    """(thesis, "") when a usable written thesis exists, else (None, why not)."""
+    t = (theses if theses is not None else _load(THESES_PATH, {})).get(ticker.upper())
+    if not t:
+        return None, "no written thesis"
+    missing = [f for f in THESIS_FIELDS if not str(t.get(f) or "").strip()]
+    if missing:
+        return None, f"thesis missing {', '.join(missing)}"
+    try:
+        age = (today - date.fromisoformat(str(t.get("date")))).days
+    except ValueError:
+        return None, "thesis has no valid date"
+    if age > THESIS_MAX_AGE_DAYS or age < 0:
+        return None, f"thesis is {age} days old"
+    if len(str(t["why_market_wrong"]).strip()) < THESIS_MIN_CHARS:
+        return None, f"thesis under {THESIS_MIN_CHARS} characters"
+    return t, ""
 # Stage-2 growth, years 2-5: the company's own 3-yr revenue CAGR from its 10-Ks,
 # held between -3% and +5%. A fixed 5% made shrinking Kraft Heinz look 112%
 # cheap on 2.40 of consensus FCF/share. REITs: contractual rent escalators.
@@ -1104,9 +1254,10 @@ def select_monthly(calls: list[dict], today: date, modeled: Optional[dict] = Non
         last = modeled.get(c["ticker"])
         if last and (today - date.fromisoformat(last)).days < MONTHLY_RECOVER_DAYS:
             continue
-        if c.get("screen_verdict") == "AVOID" or per.get(c["sector"], 0) >= MONTHLY_PER_SECTOR:
+        grp = c.get("peer_group", c["sector"])
+        if c.get("screen_verdict") == "AVOID" or per.get(grp, 0) >= MONTHLY_PER_SECTOR:
             continue
-        per[c["sector"]] = per.get(c["sector"], 0) + 1
+        per[grp] = per.get(grp, 0) + 1
         out.append(c)
         if len(out) == n:
             break
