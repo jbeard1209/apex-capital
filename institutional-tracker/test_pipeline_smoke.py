@@ -6193,6 +6193,70 @@ class TestALogicTeamFindingKeepsOneBoardId(unittest.TestCase):
         self.assertNotRegex(seg, r'"id":\s*f"LT-\{datetime', "id built from the clock")
 
 
+class TestDifferentWiringViolationsKeepDifferentBoardIds(unittest.TestCase):
+    """The other half of the class above. WiringContractLogicAgent files every
+    wiring_audit problem under ONE constant rule, so the id LT-{rule} was the
+    same for all of them. Once the board had approved one,
+    board_dispatch.filter_standing retired every different violation as
+    "already approved": no vote, no queue row, no trace.
+    """
+
+    ORPHAN_A = "[orphan-agent] pod1_rd.py writes a.json but nothing runs it"
+    ORPHAN_B = "[orphan-agent] pod2_ml.py writes a.json but nothing runs it"
+
+    def _proposals(self, problems):
+        from unittest import mock
+        import cit_director
+        import logic_team as LT
+        import wiring_audit
+        seen = []
+        with mock.patch.object(wiring_audit, "run_checks",
+                               lambda *a, **k: {"problems": list(problems)}), \
+             mock.patch.object(cit_director, "submit_to_pod_queue",
+                               lambda p: seen.append(p) or "main"):
+            LT._submit_board_proposals(LT.WiringContractLogicAgent().run({}))
+        self.assertEqual(len(seen), len(problems))
+        return seen
+
+    def test_two_violations_get_two_ids(self):
+        a, b = self._proposals([self.ORPHAN_A, self.ORPHAN_B])
+        self.assertNotEqual(a["id"], b["id"])
+        self.assertIn("wiring_contract_violation", a["id"])
+
+    def test_the_same_violation_keeps_its_id_when_its_numbers_or_order_move(self):
+        a, b = self._proposals(["[coherence] report is 31h old, it has stopped",
+                                "[coherence] report is 36.5h old, it has stopped"])
+        self.assertEqual(a["id"], b["id"], "a growing age re-files the finding")
+        a, b = self._proposals(["[categories] unrecognized: {'FOO', 'BAR'}",
+                                "[categories] unrecognized: {'BAR', 'FOO'}"])
+        self.assertEqual(a["id"], b["id"], "set order differs between processes")
+
+    def test_an_approved_violation_does_not_retire_a_different_one(self):
+        import tempfile
+        from unittest import mock
+        import board_dispatch as bd
+        a, b = self._proposals([self.ORPHAN_A, self.ORPHAN_B])
+        with tempfile.TemporaryDirectory() as d:
+            q, led, pend = (Path(d) / n for n in ("q.json", "led.json", "pend.json"))
+            q.write_text(json.dumps([{"proposal_id": a["id"], "status": "queued"}]))
+            led.write_text(json.dumps([dict(
+                a, status="approved", approved_at="2026-12-23T01:00:00")]))
+            pend.write_text(json.dumps([a, b]))
+            with mock.patch.object(bd, "_queue_path", lambda: q), \
+                 mock.patch.object(bd, "_ledger_path", lambda: led):
+                left = bd.filter_standing([a, b], pend, "test")
+        self.assertEqual([p["title"] for p in left], [b["title"]],
+                         "only the approved violation may skip the vote")
+
+    def test_a_newer_violation_does_not_supersede_a_different_queued_one(self):
+        import board_dispatch as bd
+        a, b = self._proposals([self.ORPHAN_A, self.ORPHAN_B])
+        q = [{"proposal_id": a["id"], "status": "queued", "queued_at": "2026-12-23T01:00:00"},
+             {"proposal_id": b["id"], "status": "queued", "queued_at": "2026-12-23T02:00:00"}]
+        self.assertEqual(bd.collapse_logic_team_duplicates(q), [])
+        self.assertEqual([r["status"] for r in q], ["queued", "queued"])
+
+
 class TestDuplicateLogicTeamRowsCollapse(unittest.TestCase):
     """The 135 LT rows already queued: same finding, one row per run."""
 
