@@ -37805,6 +37805,7 @@ class TestKalshiReportNeverReachesAPublicRepo(unittest.TestCase):
                     patch.object(kp, "fetch_report", fetch or (lambda **k: "report")), \
                     patch.object(kp, "fetch_history", lambda **k: None), \
                     patch.object(kp, "fetch_pod_history", lambda **k: None), \
+                    patch.object(kp, "fetch_scoreboard", lambda **k: {}), \
                     patch.object(kp, "push", lambda r, t, e=None, k=None: pushed.append(t) or True), \
                     patch("sys.stdout", new_callable=io.StringIO):
                 return kp.main([]), pushed
@@ -38122,6 +38123,7 @@ class TestEveryPodPnlIsRecordedDaily(unittest.TestCase):
                     patch.object(kp, "fetch_report", lambda **k: calls.append(k) or "r"), \
                     patch.object(kp, "fetch_history", lambda **k: None), \
                     patch.object(kp, "fetch_pod_history", lambda **k: pods), \
+                    patch.object(kp, "fetch_scoreboard", lambda **k: {}), \
                     patch.object(kp, "push",
                                  lambda r, t, e=None, k=None: calls.append((set(e), k)) or True), \
                     patch("sys.stdout", new_callable=io.StringIO):
@@ -39885,6 +39887,68 @@ class TestFEValuationIsPerQuotedShare(unittest.TestCase):
         (E.CACHE_DIR / "BRK-B.json").write_text(json.dumps(
             {"source": "EDGAR", "shares_outstanding": [943242.0], "revenue": [1.0]}))
         self.assertIsNone(E._load_cache("BRK-B"))
+
+
+class TestTheFEFunnelDoesNotCutATieBySpelling(unittest.TestCase):
+    """prescreen_universe took the 600 most widely held 13F tickers with
+    `ORDER BY COUNT(DISTINCT institution) DESC LIMIT 600`. Only 8 institutions
+    are tracked, so on 2026-12-24 the cut fell inside an 832-way tie at 8 and
+    SQLite filled it in reverse-alphabetical order: every tied name from A to DOCS
+    (AXP, BLK, COST, CSCO, DHR...) was left out of the 13F part of the scan."""
+
+    def _db(self, td, held, value=lambda t: 1000):
+        import sqlite3
+        db = Path(td) / "h.db"
+        c = sqlite3.connect(str(db))
+        c.execute("CREATE TABLE holdings (filing_id INTEGER, institution TEXT, "
+                  "filing_date TEXT, cusip TEXT, name TEXT, ticker TEXT, "
+                  "shares INTEGER, value_usd INTEGER, hold_type TEXT)")
+        c.executemany(
+            "INSERT INTO holdings VALUES (1,?,'2026-11-16','c','n',?,1,?,'SH')",
+            [(f"I{i}", t, value(t)) for t, n in held.items() for i in range(n)])
+        c.commit()
+        c.close()
+        return db
+
+    def test_every_name_tied_with_the_last_one_kept_is_kept(self):
+        import fe_pipeline as P
+        tied = {f"T{i:04d}": 8 for i in range(832)}
+        fewer = {f"F{i:04d}": 7 for i in range(300)}
+        with tempfile.TemporaryDirectory() as td:
+            got = P._widely_held_13f(self._db(td, {**tied, **fewer}))
+        self.assertEqual(sorted(got), sorted(tied))
+
+    def test_the_target_still_binds_when_there_is_no_tie(self):
+        """Wider only where the count cannot tell names apart."""
+        import fe_pipeline as P
+        held = {f"N{i}": 14 - i for i in range(10)}   # 14, 13, ... 5
+        held["TOOFEW"] = 4
+        with tempfile.TemporaryDirectory() as td:
+            db = self._db(td, held)
+            self.assertEqual(P._widely_held_13f(db, target=3), ["N0", "N1", "N2"])
+            self.assertEqual(len(P._widely_held_13f(db, target=600)), 10)
+
+    def test_a_tie_past_the_ceiling_is_cut_by_dollars_not_spelling(self):
+        import fe_pipeline as P
+        big = {"A1", "M1", "Z1"}
+        held = {t: 8 for t in big | {"A2", "B2", "M2", "Y2", "Z2"}}
+        with tempfile.TemporaryDirectory() as td:
+            db = self._db(td, held, value=lambda t: 9000 if t in big else 10)
+            with self.assertLogs("fe_pipeline", level="WARNING"):
+                got = P._widely_held_13f(db, target=2, ceiling=3)
+        self.assertEqual(set(got), big)
+
+    def test_prescreen_universe_uses_it(self):
+        import fe_pipeline as P
+        tied = {f"T{i:04d}": 8 for i in range(832)}
+        with tempfile.TemporaryDirectory() as td:
+            (Path(td) / "data").mkdir()
+            self._db(td, tied).rename(Path(td) / "data" / "historical_13f.db")
+            with patch.object(P, "BASE_DIR", Path(td)), \
+                 patch.object(P, "DATA_DIR", Path(td) / "data"), \
+                 patch("time.sleep"):
+                _blocked, universe = P.prescreen_universe()
+        self.assertEqual(set(tied) - universe, set())
 
 
 class TestFEDeepResearchReachesTheBoard(unittest.TestCase):
