@@ -37979,6 +37979,7 @@ class TestKalshiPnlIsRecordedLikeEveryOtherDesk(unittest.TestCase):
                     patch.object(kp, "fetch_report", lambda **k: "report"), \
                     patch.object(kp, "fetch_history", lambda **k: doc), \
                     patch.object(kp, "fetch_pod_history", lambda **k: None), \
+                    patch.object(kp, "fetch_scoreboard", lambda **k: {}), \
                     patch.object(kp, "push", lambda r, t, e=None, k=None: pushed.append(e) or True), \
                     patch("sys.stdout", new_callable=io.StringIO):
                 self.assertEqual(kp.main([]), 0)
@@ -40891,6 +40892,117 @@ class TestFirstEagleOnlyCrontabCut(unittest.TestCase):
         for keep in ("canary", "cro_buy_block", "short_covers", "backup", "job_failure_monitor"):
             self.assertIn(keep, alarmed, keep)
 
+
+
+class TestARefusedValuationDoesNotHogTheResearchQueue(unittest.TestCase):
+    """MSCI, FICO and CHMG took all 3 nightly research slots Nov 22 - Dec 23:
+    their valuation refused (DATA_ERROR), so they stayed 'incomplete' at +100
+    priority forever and nothing else was researched."""
+
+    def setUp(self):
+        import fe_research_orchestrator as O
+        self.O = O
+        self.tmp = Path(tempfile.mkdtemp())
+        p = patch.object(O, "RESEARCH_DIR", self.tmp)
+        p.start(); self.addCleanup(p.stop)
+
+    def _research(self, t, valuation):
+        d = self.tmp / t
+        d.mkdir()
+        (d / "risk_assessment.json").write_text(json.dumps({"risk_score": 50}))
+        (d / "valuation_models.json").write_text(json.dumps(valuation))
+        return d
+
+    def test_a_fresh_refusal_is_held_out_and_an_old_one_retried(self):
+        self._research("MSCI", {"verdict": "DATA_ERROR", "error": "negative equity"})
+        self._research("KO", {"verdict": "BUY", "margin_of_safety": 0.3})
+        st = self.O.get_research_status("MSCI")
+        self.assertIn("negative equity", st["valuation_gated"])
+        self.assertIsNone(self.O.get_research_status("KO")["valuation_gated"])
+        old = 40 * 86400
+        f = self.tmp / "MSCI" / "valuation_models.json"
+        os.utime(f, (f.stat().st_atime - old, f.stat().st_mtime - old))
+        self.assertIsNone(self.O.get_research_status("MSCI")["valuation_gated"])
+
+    def test_queue_skips_held_out_names(self):
+        self._research("MSCI", {"verdict": "DATA_ERROR", "error": "negative equity"})
+        self._research("FICO", {"verdict": "DATA_ERROR", "error": "negative equity"})
+        self._research("KO", {"verdict": "BUY", "margin_of_safety": 0.3})
+        with patch.object(self.O, "BASE_DIR", self.tmp), \
+             patch.object(self.O, "ADR_UNIVERSE_FILE", self.tmp / "none.json"), \
+             patch.object(self.O, "RESEARCH_QUEUE_FILE", self.tmp / "q.json"), \
+             patch.object(self.O, "FE_WATCHLIST_FILE", self.tmp / "wl.json"):
+            (self.tmp / "wl.json").write_text(json.dumps(["MSCI", "FICO", "KO", "XOM"]))
+            q = [r["ticker"] for r in self.O.build_research_queue()]
+        self.assertNotIn("MSCI", q)
+        self.assertNotIn("FICO", q)
+        self.assertEqual(q[0], "KO")
+        self.assertIn("XOM", q)
+
+
+class TestAFailedNewsFetchIsNotNeutralSentiment(unittest.TestCase):
+    """Ticker.news failed for all 20 tickers on every run 2026-11-20 to 12-26 and
+    each failure was stored as 0.0, so the ML brief showed a neutral market."""
+
+    def _run(self, search):
+        import ml_alt_data_agent as m
+        with patch.object(m.yf, "Search", side_effect=search), \
+             patch.object(m.yf, "Ticker", side_effect=RuntimeError("YAHOO DOWN")), \
+             patch.object(m.time, "sleep", lambda s: None):
+            return m.fetch_news_sentiment(["KO", "XOM"])
+
+    @staticmethod
+    def _item(title, related):
+        return {"title": title, "relatedTickers": related,
+                "providerPublishTime": int(datetime.now(timezone.utc).timestamp())}
+
+    def test_a_total_outage_is_none_everywhere(self):
+        def down(*a, **k):
+            raise RuntimeError("YAHOO DOWN")
+        r = self._run(down)
+        self.assertIsNone(r["market_news_sentiment"])
+        self.assertEqual(r["ticker_sentiment"], {"KO": None, "XOM": None})
+        self.assertEqual(len(r["errors"]), 2)
+
+    def test_a_failed_ticker_does_not_dilute_the_average(self):
+        def half(t, **k):
+            if t == "XOM":
+                raise RuntimeError("YAHOO DOWN")
+            return MagicMock(news=[self._item("KO profits surge", ["KO"])])
+        r = self._run(half)
+        self.assertEqual(r["ticker_sentiment"], {"KO": 1.0, "XOM": None})
+        self.assertEqual(r["market_news_sentiment"], 1.0)
+
+    def test_headlines_about_other_companies_are_not_scored(self):
+        def mixed(t, **k):
+            return MagicMock(news=[self._item("Rival shares drop", ["PEP"])])
+        self.assertEqual(self._run(mixed)["ticker_sentiment"]["KO"], 0.0)
+
+
+
+class TestTheErrorFloodCountsErrorsNotVerdicts(unittest.TestCase):
+    """2026-12-26: "[FE] ERROR_FLOOD: 102 ERROR lines in today's log" reached the
+    board and the Chairman. All 102 were five weeks of INFO ... DATA_ERROR."""
+
+    def _count(self, lines):
+        import pod_health_monitor as phm
+        with tempfile.TemporaryDirectory() as d:
+            (Path(d) / "fe_x.log").write_text("\n".join(lines) + "\n")
+            with patch.object(phm, "BASE_DIR", Path(d)):
+                return phm._todays_error_count("fe_*.log")
+
+    def test_a_data_error_verdict_on_an_info_line_is_not_an_error(self):
+        now = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        self.assertEqual(self._count([f"{now}  INFO  x -- verdict=DATA_ERROR"] * 60), 0)
+
+    def test_old_errors_in_an_undated_log_are_not_todays(self):
+        old = (datetime.now() - timedelta(days=9)).strftime("%Y-%m-%d %H:%M:%S")
+        self.assertEqual(self._count([f"{old}  ERROR  x -- boom"] * 60), 0)
+
+    def test_POISON_PILL_a_real_flood_today_is_still_counted(self):
+        now = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        self.assertEqual(self._count([f"{now}  ERROR  x -- boom"] * 60), 60)
+        self.assertEqual(self._count(["12:00:00  ERROR  x -- boom"] * 60), 60)
 
 
 if __name__ == "__main__":
