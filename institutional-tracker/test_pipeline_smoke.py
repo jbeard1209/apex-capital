@@ -40757,6 +40757,37 @@ class TestKalshiWeatherEdgeIsSafeAndShared(unittest.TestCase):
         self.assertGreater(perf["all_time"]["total_usd"], 1.9)
 
 
+class TestTheVixCheckReadsTheColumnTheCacheWrites(unittest.TestCase):
+    """2026-12-23 VM data_quality_report.json: vix_sanity CRITICAL "vix_level
+    column not found in macro_cache.parquet" (and a CRITICAL email). The cache
+    is written by predictive_model/macro_features.py with one column per raw
+    ticker ("^VIX", "SPY", ...); "vix_level" is a derived feature name that
+    the cache has never held, so the check could only ever cry wolf."""
+
+    def _run(self, df):
+        import tempfile, ml_data_watchdog as w
+        with tempfile.TemporaryDirectory() as d:
+            p = Path(d) / "macro_cache.parquet"
+            df.to_parquet(p)
+            with patch.object(w, "MACRO_CACHE_PATH", p):
+                return w.check_vix_sanity()
+
+    def test_a_cache_in_the_producers_shape_passes(self):
+        import pandas as pd
+        r = self._run(pd.DataFrame({"^VIX": [14.2, 16.8, 15.1], "SPY": [600.0, 601.0, 602.0]}))
+        self.assertEqual(r["status"], "OK", r.get("detail"))
+
+    def test_an_absurd_vix_still_alarms(self):
+        import pandas as pd
+        r = self._run(pd.DataFrame({"^VIX": [14.2, 900.0]}))
+        self.assertEqual(r["status"], "CRITICAL")
+
+    def test_a_cache_with_no_vix_at_all_still_alarms(self):
+        import pandas as pd
+        r = self._run(pd.DataFrame({"SPY": [600.0]}))
+        self.assertEqual(r["status"], "CRITICAL")
+
+
 class TestAClosedTradeReachesThePerformanceLedger(unittest.TestCase):
     """2026-12-23 mass-fix audit: main.py's manager-exit path calls
     record_outcome(ticker=, outcome=, pnl_pct=, exit_reason=, agents=), but
