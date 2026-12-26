@@ -6339,10 +6339,13 @@ class TestLiveSnapshotsCarryPriceFeatures(unittest.TestCase):
     COLS = ("price_momentum_20d", "price_momentum_5d",
             "volatility_20d", "price_vs_52w_high")
 
-    def _history(self):
+    def _history(self, today=None):
         import pandas as pd
-        from datetime import date, timedelta
-        idx = pd.bdate_range(end=pd.Timestamp(date.today()), periods=300)
+        from datetime import date
+        # pandas 3 (the VM) returns periods-1 dates when `end` is a weekend, so
+        # both tests errored every Saturday and Sunday there. Roll back first.
+        end = pd.offsets.BDay().rollback(pd.Timestamp(today or date.today()))
+        idx = pd.bdate_range(end=end, periods=300)
         # steady climb to a 52w high 30 sessions ago, then a 10% slide
         px = [100 + i * 0.5 for i in range(270)]
         top = px[-1]
@@ -6375,6 +6378,13 @@ class TestLiveSnapshotsCarryPriceFeatures(unittest.TestCase):
         finally:
             DC.get_db, DC._get_current_price, DC._get_price_histories = orig
             shutil.rmtree(tmp, ignore_errors=True)
+
+    def test_the_fixture_builds_on_a_weekend(self):
+        for day, last in (("2026-12-25", "2026-12-25"), ("2026-12-26", "2026-12-25"),
+                          ("2026-12-27", "2026-12-25"), ("2026-12-28", "2026-12-28")):
+            h = self._history(today=day)
+            self.assertEqual(len(h), 300, day)
+            self.assertEqual(str(h.index[-1].date()), last, day)
 
     def test_a_live_row_has_all_four_price_features(self):
         n, row = self._collect(self._history())
@@ -37805,6 +37815,7 @@ class TestKalshiReportNeverReachesAPublicRepo(unittest.TestCase):
                     patch.object(kp, "fetch_report", fetch or (lambda **k: "report")), \
                     patch.object(kp, "fetch_history", lambda **k: None), \
                     patch.object(kp, "fetch_pod_history", lambda **k: None), \
+                    patch.object(kp, "fetch_scoreboard", lambda **k: {}), \
                     patch.object(kp, "push", lambda r, t, e=None, k=None: pushed.append(t) or True), \
                     patch("sys.stdout", new_callable=io.StringIO):
                 return kp.main([]), pushed
@@ -37979,6 +37990,7 @@ class TestKalshiPnlIsRecordedLikeEveryOtherDesk(unittest.TestCase):
                     patch.object(kp, "fetch_report", lambda **k: "report"), \
                     patch.object(kp, "fetch_history", lambda **k: doc), \
                     patch.object(kp, "fetch_pod_history", lambda **k: None), \
+                    patch.object(kp, "fetch_scoreboard", lambda **k: {}), \
                     patch.object(kp, "push", lambda r, t, e=None, k=None: pushed.append(e) or True), \
                     patch("sys.stdout", new_callable=io.StringIO):
                 self.assertEqual(kp.main([]), 0)
@@ -38121,6 +38133,7 @@ class TestEveryPodPnlIsRecordedDaily(unittest.TestCase):
                     patch.object(kp, "fetch_report", lambda **k: calls.append(k) or "r"), \
                     patch.object(kp, "fetch_history", lambda **k: None), \
                     patch.object(kp, "fetch_pod_history", lambda **k: pods), \
+                    patch.object(kp, "fetch_scoreboard", lambda **k: {}), \
                     patch.object(kp, "push",
                                  lambda r, t, e=None, k=None: calls.append((set(e), k)) or True), \
                     patch("sys.stdout", new_callable=io.StringIO):
@@ -40758,7 +40771,29 @@ class TestFirstEagleOnlyCrontabCut(unittest.TestCase):
         sys.path.insert(0, str(Path(__file__).parent / "scripts"))
         import fe_only_crontab
         self.t = fe_only_crontab
-        self.snap = Path("data/vm_crontab_snapshot.txt").read_text()
+        # The snapshot mirrors the LIVE crontab, so applying a step of the plan
+        # changes it (the scoreboard line went live 2026-12-23 and turned
+        # test_scoreboard_line_is_added_once red on the VM). Take back what this
+        # tool has applied, so the tests plan from the same start at every stage.
+        self.live = Path("data/vm_crontab_snapshot.txt").read_text()
+        self.snap = self._not_yet_applied(self.live)
+
+    def _not_yet_applied(self, text):
+        lines = [l[len(self.t.MARKER):] if l.startswith(self.t.MARKER) else l
+                 for l in text.splitlines()]
+        return "\n".join(l for l in lines if l != self.t.SCOREBOARD_LINE) + "\n"
+
+    def test_the_starting_point_is_the_same_at_every_stage(self):
+        added, _c, _u = self.t.plan(self.snap, "scoreboard")
+        cut, _c, _u = self.t.plan(added, "cut")
+        self.assertNotEqual(added, self.snap)
+        self.assertNotEqual(cut, added)
+        for stage in (self.snap, added, cut):
+            self.assertEqual(self._not_yet_applied(stage), self.snap)
+
+    def test_the_live_crontab_has_no_unreviewed_script(self):
+        _new, _changes, unknown = self.t.plan(self.live, "cut")
+        self.assertEqual(unknown, [])
 
     def test_every_live_script_is_reviewed_and_lists_do_not_overlap(self):
         self.assertEqual(self.t.KEEP & self.t.OFF, set())
