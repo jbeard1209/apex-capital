@@ -87,6 +87,13 @@ def setUpModule():
         fake = Path(_DISPATCH_SANDBOX.name) / "live_state" / fname
         fake.parent.mkdir(exist_ok=True)
         setattr(mod, attr, fake if isinstance(real, Path) else str(fake))
+    # F19: the credit monitor reads spreads from FRED. No test may measure the
+    # real market, so the module default is a dead feed; a test that needs
+    # readings patches _fred_latest itself.
+    import fi_credit_monitor
+    _REAL_LIVE_STATE.append((fi_credit_monitor, "_fred_latest",
+                             fi_credit_monitor._fred_latest))
+    fi_credit_monitor._fred_latest = lambda series_id: (None, None)
 
 
 def tearDownModule():
@@ -41413,3 +41420,56 @@ class TestRDBreadthReadsTheScoresItWasGiven(unittest.TestCase):
         src = open(os.path.join(os.path.dirname(os.path.abspath(__file__)),
                                 "rd_team_leader.py")).read()
         self.assertIn("sector_breadth(assignments)", src)
+
+
+class TestFICreditReadsRealSpreads(unittest.TestCase):
+    """F19 (2026-12-26): the FI credit monitor guessed spreads from ETF price
+    levels (HY = 350 + (79 - HYG) * 50bps) and the curve slope from a constant
+    (10yr - 5.3). On Dec 26 it said HY 481bps / IG 219bps / curve inverted
+    -0.27, regime WIDE with BUY signals; the published ICE BofA OAS (FRED) was
+    HY 355bps / IG 96bps and 10y-2y +0.17: NORMAL, no inversion. HYG is a
+    distributing ETF whose price drifts with rates and payouts, so its level is
+    not a spread. Spreads and slope now come from FRED; no reading is None."""
+
+    REAL = {"HYG": 76.55, "LQD": 108.4, "TLT": 86.0,
+            "IEF": 95.1, "SHY": 82.5, "^TNX": 5.03}
+
+    def _run(self, fred):
+        import fi_credit_monitor as m
+        patch_yfinance(self, dict(self.REAL))
+        saved = m._fred_latest
+        m._fred_latest = lambda sid: fred.get(sid, (None, None))
+        self.addCleanup(lambda: setattr(m, "_fred_latest", saved))
+        return m.run_credit_monitor(force_refresh=True)
+
+    def test_spreads_come_from_published_oas(self):
+        r = self._run({"BAMLH0A0HYM2": (3.55, "2026-12-23"),
+                       "BAMLC0A0CM": (0.96, "2026-12-23"),
+                       "T10Y2Y": (0.17, "2026-12-23")})
+        s = r["spreads"]
+        self.assertEqual(s["hy_spread_bps"], 355)
+        self.assertEqual(s["ig_spread_bps"], 96)
+        self.assertAlmostEqual(s["yield_curve_slope"], 0.17)
+        self.assertEqual(s["spread_regime"], "NORMAL")
+        types = {x["type"] for x in r["signals"]}
+        self.assertNotIn("INVERTED_CURVE", types)
+        self.assertNotIn("IG_OPPORTUNITY", types)
+        self.assertEqual(r["data_quality"], "LIVE")
+
+    def test_no_oas_is_unknown_not_an_etf_guess(self):
+        r = self._run({})
+        s = r["spreads"]
+        self.assertIsNone(s["hy_spread_bps"])
+        self.assertIsNone(s["ig_spread_bps"])
+        self.assertIsNone(s["yield_curve_slope"])
+        self.assertEqual(s["spread_regime"], "UNKNOWN")
+        self.assertEqual(r["data_quality"], "DEGRADED")
+
+    def test_a_stale_or_absurd_series_is_rejected(self):
+        import fi_credit_monitor as m
+        self.assertFalse(m._oas_plausible("BAMLH0A0HYM2", 0.0))
+        self.assertFalse(m._oas_plausible("BAMLH0A0HYM2", 99.0))
+        self.assertTrue(m._oas_plausible("BAMLH0A0HYM2", 3.55))
+        self.assertTrue(m._oas_plausible("T10Y2Y", -0.5))
+        self.assertTrue(m._fred_row_fresh("2026-12-23", today="2026-12-26"))
+        self.assertFalse(m._fred_row_fresh("2026-11-01", today="2026-12-26"))
