@@ -40821,6 +40821,178 @@ class TestFirstEagleOnlyCrontabCut(unittest.TestCase):
 
 
 
+
+# ── Section F (2026-12-26): bugs found in what still runs during the freeze ──
+
+class TestReconciliationSeesBuysAndTheFreeze(unittest.TestCase):
+    """F3. reconciliation_check's CRO_CRITICAL_BUY_VIOLATION compared
+    `str(o.side).lower() == "buy"`, but alpaca-py's OrderSide str() is
+    "OrderSide.BUY", so no order ever counted as a buy and the CRITICAL could
+    not fire. And nothing checked the broker for buys during the Chairman
+    freeze (Jack, 2026-12-23)."""
+
+    def _o(self, sym, side, coid=""):
+        from alpaca.trading.enums import OrderSide
+        return type("O", (), {"symbol": sym, "id": f"id-{sym}",
+                              "client_order_id": coid,
+                              "side": OrderSide.BUY if side == "buy" else OrderSide.SELL})()
+
+    def test_a_real_alpaca_buy_is_a_buy(self):
+        import reconciliation_check as rc
+        orders = [self._o("SPY", "buy"), self._o("CLOV", "sell")]
+        self.assertEqual([o.symbol for o in rc.buy_orders(orders)], ["SPY"])
+
+    def test_the_cro_check_uses_the_helper(self):
+        src = (Path(__file__).parent / "reconciliation_check.py").read_text()
+        self.assertNotIn('if str(o.side).lower() == "buy"]', src)
+        self.assertIn("today_buys = buy_orders(orders)", src)
+
+    def test_a_legacy_buy_under_a_freeze_is_a_violation(self):
+        import reconciliation_check as rc
+        orders = [self._o("SPY", "buy", "apex-vm-manageragent-abc123abc123")]
+        bad = rc.freeze_violations(orders, {"SPY": 10}, lambda o: "Legacy")
+        self.assertEqual([o.symbol for o in bad], ["SPY"])
+
+    def test_first_eagle_and_short_covers_are_not(self):
+        import reconciliation_check as rc
+        fe = self._o("NNN", "buy", "apex-vm-feexecutor-abc123abc123")
+        cover = self._o("XLE", "buy", "apex-vm-alpacatrader-abc123abc123")
+        sell = self._o("CLOV", "sell")
+        book = lambda o: "First Eagle" if o.symbol == "NNN" else "Legacy"
+        self.assertEqual(rc.freeze_violations([fe, cover, sell],
+                                              {"NNN": 5, "XLE": 0, "CLOV": 3}, book), [])
+
+    def test_the_freeze_check_is_on_the_checklist(self):
+        import reconciliation_check as rc
+        self.assertIn("CHAIRMAN_FREEZE", rc._CHECKS)
+
+
+class TestCanaryUnderAFreezeOnlyExits(unittest.TestCase):
+    """F2. canary ORANGE fires when any one holding is 5% under cost, and its
+    cascade woke the CRO, Review, Manager, board and IRM (emails, votes,
+    orders) every 45 minutes. Under the Chairman freeze those teams are
+    frozen; only the exit enforcer may run."""
+
+    def _run(self, frozen):
+        import canary_agent as ca
+        calls = []
+        fake = {n: MagicMock() for n in ("risk_manager_agent", "review_agent",
+                                          "manager_agent", "board_meeting",
+                                          "irm_review_agent")}
+        for n, m in fake.items():
+            for attr in ("run_risk_manager", "run_review", "run_manager",
+                         "run_board_meeting", "run_irm_daily"):
+                getattr(m, attr).side_effect = (lambda *a, _n=n, **k: calls.append(_n) or {})
+        pause = ({"active": True, "freeze": True, "reason": "test"} if frozen else None)
+        with patch.dict(sys.modules, fake), \
+             patch("risk_gate.pause_state", return_value=pause), \
+             patch.object(ca, "_enforce_canary_exits",
+                          side_effect=lambda a: calls.append("exits")), \
+             patch("single_writer.designated_host", return_value=""), \
+             patch("single_writer.this_host", return_value="vm"):
+            ca._emergency_response_cascade({"level": "RED", "triggers": ["x"]})
+        return calls
+
+    def test_frozen_runs_exits_only(self):
+        self.assertEqual(self._run(frozen=True), ["exits"])
+
+    def test_POISON_PILL_unfrozen_runs_the_cascade(self):
+        calls = self._run(frozen=False)
+        self.assertIn("exits", calls)
+        self.assertIn("board_meeting", calls)
+        self.assertIn("manager_agent", calls)
+
+    def test_red_skips_the_emergency_board_under_a_freeze(self):
+        """run_canary's RED branch also called board_meeting directly."""
+        import canary_agent as ca
+        tree = ast.parse((Path(__file__).parent / "canary_agent.py").read_text())
+        fn = next(n for n in ast.walk(tree)
+                  if isinstance(n, ast.FunctionDef) and n.name == "run_canary")
+        guarded = False
+        for n in ast.walk(fn):
+            if isinstance(n, ast.If) and "_chairman_freeze_active" in ast.unparse(n.test):
+                if "call_emergency_board_meeting" in ast.unparse(n):
+                    guarded = True
+        self.assertTrue(guarded, "call_emergency_board_meeting is not behind the freeze check")
+
+    def test_the_alert_says_from_cost_not_today(self):
+        src = (Path(__file__).parent / "canary_agent.py").read_text()
+        self.assertNotIn("down {pnl:.1f}% today", src)
+
+
+class TestBackupsKeepHistoriesAndGoodSnapshots(unittest.TestCase):
+    """F4. backup_data copied top-level *.json only, so the .jsonl/.csv
+    histories (reconciliation, scoreboard, P&L, the real-money Kalshi ledger)
+    were never backed up; and a run that died mid-copy left a dated folder that
+    counted as one of the three kept snapshots."""
+
+    def setUp(self):
+        import backup_data as bd
+        self.bd = bd
+        self.root = Path(tempfile.mkdtemp())
+        self.data = self.root / "data"
+        self.data.mkdir()
+        for name in ("state.json", "reconciliation_history.jsonl",
+                     "scoreboard_history.csv", "kalshi_copytrade_ledger.jsonl"):
+            (self.data / name).write_text("x\n")
+        for p in (patch.object(bd, "DATA_DIR", self.data),
+                  patch.object(bd, "BACKUP_DIR", self.data / "backups")):
+            p.start(); self.addCleanup(p.stop)
+        self.addCleanup(shutil.rmtree, self.root, True)
+
+    def test_histories_are_in_the_snapshot(self):
+        r = self.bd.run_backup(quiet=True)
+        for name in ("state.json", "reconciliation_history.jsonl",
+                     "scoreboard_history.csv", "kalshi_copytrade_ledger.jsonl"):
+            self.assertIn(name, r["files_copied"])
+
+    def test_broken_snapshots_never_push_out_good_ones(self):
+        b = self.data / "backups"
+        b.mkdir()
+        for d in ("2026-12-01_090000", "2026-12-02_090000"):      # complete
+            (b / d).mkdir(); (b / d / "_manifest.json").write_text("{}")
+        for d in ("2026-12-03_090000", "2026-12-04_090000",
+                  "2026-12-05_090000"):                            # died mid-copy
+            (b / d).mkdir(); (b / d / "state.json").write_text("x")
+        self.bd.run_backup(quiet=True)
+        left = sorted(d.name for d in b.iterdir())
+        self.assertIn("2026-12-01_090000", left)
+        self.assertIn("2026-12-02_090000", left)
+        self.assertEqual(len(left), 3, left)
+        self.assertTrue(all((b / d / "_manifest.json").exists() for d in left))
+
+
+class TestACrashedGateStillHoldsTheFreeze(unittest.TestCase):
+    """F5. risk_gate.check catches every exception and returned
+    ALLOW_UNVERIFIED, and its try covers the exit test and the pause test. So
+    anything raising before the pause was read let a BUY through a Chairman
+    freeze, and order_ledger's PR-125 fallback never ran (check never
+    raises)."""
+
+    def _check(self, side, frozen=True):
+        import risk_gate as rg
+        pause = {"active": True, "freeze": True, "source": "chairman_freeze:test",
+                 "reason": "freeze"} if frozen else None
+        snap = {"cash": 50000.0, "portfolio_value": 100000.0,
+                "positions": {}, "open_buys": {}}
+        with patch("single_writer.is_risk_reducing", side_effect=RuntimeError("boom")), \
+             patch.object(rg, "pause_state", return_value=pause):
+            return rg.check("SPY", side, 1, 500.0, snap=snap)
+
+    def test_a_buy_is_blocked(self):
+        allowed, verdict, _ = self._check("buy")
+        self.assertFalse(allowed)
+        self.assertEqual(verdict, "BLOCK_BOARD_PAUSE")
+
+    def test_a_sell_still_goes(self):
+        allowed, _, _ = self._check("sell")
+        self.assertTrue(allowed)
+
+    def test_POISON_PILL_no_freeze_fails_open_as_before(self):
+        allowed, verdict, _ = self._check("buy", frozen=False)
+        self.assertTrue(allowed)
+        self.assertEqual(verdict, "ALLOW_UNVERIFIED")
+
 if __name__ == "__main__":
     os.chdir(Path(__file__).parent)  # ensure relative paths resolve correctly
     # Load EVERY TestCase in this module.

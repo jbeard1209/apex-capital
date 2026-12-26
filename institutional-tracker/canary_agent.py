@@ -397,12 +397,14 @@ def assess_alert_level() -> dict:
             if pnl <= POSITION_RED:
                 level = max(level, "RED", key=lambda l: _levels.index(l))
                 triggers.append(
-                    f"POSITION ALERT: {pos['ticker']} down {pnl:.1f}% today"
+                    # From cost, not today: pnl_pct is Alpaca's unrealized_plpc.
+                    # Said "today" until 2026-12-26, which read as a one-day crash.
+                    f"POSITION ALERT: {pos['ticker']} down {pnl:.1f}% from cost"
                 )
             elif pnl <= POSITION_ORANGE:
                 level = max(level, "ORANGE", key=lambda l: _levels.index(l))
                 triggers.append(
-                    f"Position pressure: {pos['ticker']} down {pnl:.1f}%"
+                    f"Position pressure: {pos['ticker']} down {pnl:.1f}% from cost"
                 )
 
     # ── Sector breadth (during market hours) ──────────────────────────────
@@ -738,6 +740,18 @@ def _enforce_canary_exits(assessment: dict):
         )
 
 
+def _chairman_freeze_active() -> bool:
+    """True while a Chairman freeze (risk_gate.set_freeze) is in force.
+    Unreadable -> False, so the caller keeps its full behaviour."""
+    try:
+        import risk_gate as _rg
+        _fz = _rg.pause_state()
+        return bool(_fz and _fz.get("freeze"))
+    except Exception as e:
+        logger.warning(f"  [Canary] freeze check failed ({e}); acting as unfrozen")
+        return False
+
+
 def _emergency_response_cascade(assessment: dict):
     """
     Full emergency response cascade — triggered on ORANGE and RED alerts.
@@ -792,6 +806,25 @@ def _emergency_response_cascade(assessment: dict):
     except Exception as e:
         logger.warning(f"  [Canary] host check failed ({e}); running full cascade")
         _designated, _this = "", ""
+    # ── Chairman freeze: stops only ──────────────────────────────────────
+    # Jack, 2026-12-23: "nothing but the first eagle team should run.
+    # everything else should be frozen in place", with stop-losses and canary
+    # exits kept on. The cascade below wakes the CRO (with its email), Review,
+    # the Manager (with its email), the board (which votes, emails and can
+    # place orders) and on RED the IRM. POSITION_ORANGE is -5% from cost on
+    # ANY one holding, so with the legacy book running off this fired every 45
+    # minutes of market hours whenever one name sat between -5% and the -7%
+    # stop, running four frozen teams each time (found 2026-12-26). Under a
+    # freeze only the exit enforcer runs. Freeze state unreadable -> full
+    # cascade, as before: this branch only ever removes work.
+    if _chairman_freeze_active():
+        logger.warning(
+            f"  [Canary] Chairman freeze in force: stop/take-profit enforcement "
+            f"only, no CRO/Review/Manager/Board/IRM (frozen teams)")
+        _enforce_canary_exits(assessment)
+        logger.info(f"  [Canary] ═══ CASCADE COMPLETE (exits only, frozen) — {level} ═══\n")
+        return
+
     if _designated and _this != _designated:
         logger.warning(
             f"  [Canary] host {_this!r} is not the designated writer "
@@ -1148,27 +1181,33 @@ def run_canary(test_level: Optional[str] = None) -> dict:
             _send_alert_email(assessment, state)
             _emergency_response_cascade(assessment)
 
-            # Call emergency board meeting for RED alerts
-            try:
-                from board_meeting import call_emergency_board_meeting
-                _triggers_str = "; ".join(assessment.get("triggers", [])[:3])
-                call_emergency_board_meeting(
-                    reason=f"Market alert: RED — {_triggers_str}",
-                    severity="CRITICAL",
-                    caller="Canary Agent",
-                    anonymous=False,
-                )
-            except Exception as _ebm_e:
-                logger.error(f"  [Canary] Emergency board meeting call failed: {_ebm_e}")
+            # Emergency board meeting and deputy manager for RED alerts. Not
+            # under a Chairman freeze: the board is a frozen team (see the
+            # cascade), and the RED email above still reaches Jack.
+            if _chairman_freeze_active():
+                logger.info("  [Canary] Emergency board meeting and deputy "
+                            "manager skipped: Chairman freeze")
+            else:
+                try:
+                    from board_meeting import call_emergency_board_meeting
+                    _triggers_str = "; ".join(assessment.get("triggers", [])[:3])
+                    call_emergency_board_meeting(
+                        reason=f"Market alert: RED — {_triggers_str}",
+                        severity="CRITICAL",
+                        caller="Canary Agent",
+                        anonymous=False,
+                    )
+                except Exception as _ebm_e:
+                    logger.error(f"  [Canary] Emergency board meeting call failed: {_ebm_e}")
 
-            # If board meeting active, also run deputy manager
-            try:
-                from deputy_agents import is_board_meeting_active, DeputyManager
-                if is_board_meeting_active():
-                    logger.info("  [Canary] RED + board meeting active — running DeputyManager")
-                    DeputyManager().run()
-            except Exception as _dep_e:
-                logger.debug(f"  [Canary] Deputy manager error (non-fatal): {_dep_e}")
+                # If board meeting active, also run deputy manager
+                try:
+                    from deputy_agents import is_board_meeting_active, DeputyManager
+                    if is_board_meeting_active():
+                        logger.info("  [Canary] RED + board meeting active — running DeputyManager")
+                        DeputyManager().run()
+                except Exception as _dep_e:
+                    logger.debug(f"  [Canary] Deputy manager error (non-fatal): {_dep_e}")
 
             state["manager_triggers"] = state.get("manager_triggers", []) + [
                 {"time": now_iso, "triggers": assessment.get("triggers", [])}
