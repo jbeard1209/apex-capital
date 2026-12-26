@@ -1321,10 +1321,19 @@ def _spearman(x: list[float], y: list[float]) -> Optional[float]:
             r[i] = float(pos)
         return r
     rx, ry = ranks(x), ranks(y)
-    try:
-        return statistics.correlation(rx, ry)
-    except Exception:
+    # Written out, not statistics.correlation: that is Python 3.10+, and on the Mac's
+    # /usr/bin/python3 (3.9) the AttributeError was swallowed into rank_ic=None, so the
+    # scoreboard reported "no signal" on one host and a number on the other.
+    n = len(rx)
+    if n < 2:
         return None
+    mx, my = sum(rx) / n, sum(ry) / n
+    sxy = sum((a - mx) * (b - my) for a, b in zip(rx, ry))
+    sxx = sum((a - mx) ** 2 for a in rx)
+    syy = sum((b - my) ** 2 for b in ry)
+    if sxx == 0 or syy == 0:
+        return None
+    return sxy / (sxx * syy) ** 0.5
 
 
 # ── CLI ──────────────────────────────────────────────────────────────────────
