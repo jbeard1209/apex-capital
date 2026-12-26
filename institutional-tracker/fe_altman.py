@@ -45,6 +45,10 @@ def altman_zscore(ticker) -> dict:
         return {"zscore": None, "zone": "ERROR", "bankruptcy_risk": "UNKNOWN",
                 "components": {}, "note": "No fundamental data available"}
 
+    from fe_edgar_fundamentals import aligned as _aligned  # `years` contract, 2026-12-23
+
+    data = _aligned(data)
+
     years = data.get("years", [])
     if not years:
         return {"zscore": None, "zone": "ERROR", "bankruptcy_risk": "UNKNOWN",
