@@ -14749,6 +14749,44 @@ class TestCoherenceLaws(unittest.TestCase):
         self.assertTrue(any("inert_include" in e for e in (r.evidence or [])),
                         "the verdict must name which include ships nothing")
 
+    def test_the_vm_authored_crontab_mirror_is_not_a_shipped_decision(self):
+        """2026-12-26: VIOLATED every day because the VM rewrites
+        vm_crontab_snapshot.txt (new Captured header) after each deploy. A real
+        drift in any other allowlisted file must still be caught."""
+        import re
+        cl = self._law_sources()
+        allowed = [p for p in sorted(set(re.findall(
+            cl._ALLOWLIST_RE, (cl.BASE_DIR / "gcp_setup" / "deploy.sh").read_text())))
+            if not p.endswith("/")]
+        self.assertIn("data/vm_crontab_snapshot.txt", allowed)
+        import hashlib
+
+        class _R:
+            def __init__(self, out):
+                self.stdout, self.stderr, self.returncode = out, "", 0
+
+        def md5(p):
+            f = cl.BASE_DIR / p
+            return hashlib.md5(f.read_bytes()).hexdigest() if f.exists() else "1" * 32
+
+        def runner_mirror_only(cmd, timeout):
+            if cmd[0] == "git":
+                return _R("\n".join(allowed))
+            return _R("\n".join(("f" * 32 if p == "data/vm_crontab_snapshot.txt" else md5(p))
+                                 + "  " + p for p in allowed))
+        r = cl.law_shipped_config_matches_repo(runner_mirror_only, has_checkout=True)
+        self.assertNotEqual(cl.VIOLATED, r.verdict, r.detail)
+
+        other = next(p for p in allowed if p != "data/vm_crontab_snapshot.txt"
+                     and (cl.BASE_DIR / p).exists())
+
+        def runner_real_drift(cmd, timeout):
+            if cmd[0] == "git":
+                return _R("\n".join(allowed))
+            return _R("\n".join(("f" * 32 if p == other else md5(p)) + "  " + p for p in allowed))
+        r = cl.law_shipped_config_matches_repo(runner_real_drift, has_checkout=True)
+        self.assertEqual(cl.VIOLATED, r.verdict)
+
     def test_a_holds_from_the_shipped_config_law_counts_something(self):
         """n=0 is not a pass. If every allowlisted file were untracked-and-gone
         the law must say CANNOT_TELL, never HOLDS over an empty set."""
