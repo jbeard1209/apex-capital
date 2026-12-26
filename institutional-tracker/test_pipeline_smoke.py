@@ -41321,6 +41321,42 @@ class TestTheErrorFloodCountsErrorsNotVerdicts(unittest.TestCase):
         self.assertEqual(self._count(["12:00:00  ERROR  x -- boom"] * 60), 60)
 
 
+
+class TestAStopLossBreachEmailIsUrgent(unittest.TestCase):
+    """Reconciliation's CRITICAL email subject was a bare count, so the
+    STOP_LOSS_BREACH it reported missed email_buffer's "stop-loss breach"
+    urgent pattern and waited for the evening digest."""
+
+    def test_breach_goes_now_other_criticals_wait(self):
+        import reconciliation_check as rc
+        from email_buffer import _is_urgent
+        sl = {"severity": "CRITICAL", "check": "STOP_LOSS_BREACH"}
+        cro = {"severity": "CRITICAL", "check": "CRO_CRITICAL_BUY_VIOLATION"}
+        self.assertTrue(_is_urgent(rc.critical_alert_subject([sl, cro])))
+        self.assertFalse(_is_urgent(rc.critical_alert_subject([cro])))
+        self.assertIn("2 flag(s)", rc.critical_alert_subject([sl, cro]))
+
+    def test_premarket_breach_goes_before_the_open(self):
+        import premarket_check as pm
+        from email_buffer import _is_urgent
+        seen = []
+        rep = {"alerts": [{"severity": "CRITICAL", "category": "STOP_LOSS",
+                           "ticker": "CLX", "message": "x"}],
+               "overall_status": "CRITICAL",
+               "severity_counts": {"CRITICAL": 1, "HIGH": 0},
+               "vix": {"data_available": False}, "spy_proxy": {"data_available": False},
+               "portfolio_value": 94000.0, "n_positions": 14,
+               "generated_at": "2026-12-28T12:30:00"}
+        with patch("creative_agent.polish_email", side_effect=lambda h, *a, **k: h), \
+             patch("email_sender.send_daily_report",
+                   side_effect=lambda **k: seen.append(k["subject"]) or True):
+            pm._email_premarket_alerts(rep)
+        self.assertTrue(seen and _is_urgent(seen[0]), seen)
+
+    def test_the_email_uses_it(self):
+        src = (Path(__file__).parent / "reconciliation_check.py").read_text()
+        self.assertIn("subject = critical_alert_subject(flags)", src)
+
 if __name__ == "__main__":
     os.chdir(Path(__file__).parent)  # ensure relative paths resolve correctly
     # Load EVERY TestCase in this module.

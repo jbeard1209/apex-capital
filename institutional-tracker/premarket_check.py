@@ -361,9 +361,16 @@ def _email_premarket_alerts(report: dict) -> None:
         n_crit     = report["severity_counts"].get("CRITICAL", 0)
         n_high     = report["severity_counts"].get("HIGH", 0)
 
+        # "stop-loss breach" is on email_buffer.URGENT_PATTERNS so a holding
+        # already past its stop reaches Jack before the open. Without it in
+        # the subject this alert was buffered to the 22:00 UTC digest, hours
+        # after the open it warns about (2026-12-26).
+        _breached = sorted({a.get("ticker", "?") for a in alerts
+                            if a.get("category") == "STOP_LOSS"})
         subject = (
             f"⚠️ Apex Capital — Pre-Market Alert | {status} | "
-            f"{n_crit} CRITICAL / {n_high} HIGH | "
+            + (f"stop-loss breach: {', '.join(_breached)} | " if _breached else "")
+            + f"{n_crit} CRITICAL / {n_high} HIGH | "
             f"{datetime.now().strftime('%b %d, %Y')}"
         )
 
