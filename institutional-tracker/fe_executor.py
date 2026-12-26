@@ -69,7 +69,11 @@ MAX_BOOK_PCT = 0.30
 MAX_NAMES = 10
 LIMIT_SLIPPAGE = 0.005
 MAX_CHASE = 0.05
-HARD_STOP = 0.25
+try:
+    import config as _config
+    HARD_STOP = float(getattr(_config, "FE_HARD_STOP", 0.25))
+except Exception:  # pragma: no cover
+    HARD_STOP = 0.25
 FACTSET_CUT = 0.10
 FILL_POLL_S, FILL_POLL_TRIES = 5, 12
 

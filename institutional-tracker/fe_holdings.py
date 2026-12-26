@@ -140,8 +140,10 @@ def limits_for(sym: str, own: set) -> tuple[float | None, float | None]:
     if str(sym).upper() not in own:
         return None, None
     try:
+        # config, not fe_executor: importing the order step from every exit
+        # path would make it look scheduled to wiring_audit.
         import config
-        import fe_executor
-        return float(fe_executor.HARD_STOP), float(getattr(config, "FE_POSITION_CAP_PCT", 0.10))
+        return (float(getattr(config, "FE_HARD_STOP", 0.25)),
+                float(getattr(config, "FE_POSITION_CAP_PCT", 0.10)))
     except Exception:
         return None, None

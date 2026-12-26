@@ -45,6 +45,7 @@ MAX_POSITION_SIZE_PCT  = 0.07         # Max 7% of portfolio per position (board 
 # First Eagle (2026-12-26). FE_POSITION_CAP_PCT: Jack's card "10% per company";
 # applies only to orders fe_executor places inside attributing("pod_fe").
 FE_POSITION_CAP_PCT    = 0.10
+FE_HARD_STOP           = 0.25         # First Eagle's own stop (fe_executor.HARD_STOP)
 # FE holdings follow only First Eagle's own exits (fe_holdings.py). OFF until
 # Jack says yes; even then only while fe_executor --exits checks in this often.
 FE_OWN_EXITS_ENABLED   = False
