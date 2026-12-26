@@ -22280,6 +22280,22 @@ class TestEveryOrderRecordsTheTeamThatChoseIt(unittest.TestCase):
         record must not repeat that guess as a fact."""
         self.assertIsNone(self._run(self._decision()))
 
+    def test_reviewagent_picks_are_the_managers_own_not_rd(self):
+        """H4 (trade trace 2026-12-26): _resolve_pod_id maps "review" to
+        pod1_rd, so the Manager's own ReviewAgent buys (-$2,655) were booked
+        as R&D. The order record names them; the budget pod is unchanged."""
+        import manager_agent as M
+        d = self._decision(source_agent="ReviewAgent")
+        self.assertEqual(self._run(d), "manager_review")
+        self.assertEqual(M._resolve_pod_id(d), "pod1_rd", "budget pod unchanged")
+
+    def test_an_unknown_source_is_unattributed_not_rd(self):
+        """H4: every unknown source_agent fell through to pod1_rd."""
+        self.assertIsNone(self._run(self._decision(source_agent="SignalEngine_13F_x")))
+        self.assertEqual(self._run(self._decision(source_agent="ML_LongTerm")), "pod2_ml")
+        self.assertEqual(self._run(self._decision(source_agent="pod3_macro_director")),
+                         "pod3_macro")
+
     def test_every_entry_path_declares_a_team(self):
         """Contract: each module that opens positions declares attributing()."""
         import ast
