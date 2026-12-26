@@ -31,7 +31,7 @@ CACHE_TTL  = timedelta(hours=24)   # fundamentals change slowly
 # are refetched: before v2 (2026-11-19) shares_outstanding could be a stale,
 # other-class count (BRK-B: 943,242 Class A shares from 2011), and every FE
 # consumer would keep reading it for up to CACHE_TTL after a deploy.
-CACHE_SCHEMA = 2
+CACHE_SCHEMA = 4   # v3 (2026-12-23): gross_profit, current_assets, current_liabilities; v4: total_equity
 # A field whose latest fiscal year lags the filing's latest year by more than
 # this is a concept the issuer stopped using, not a current number.
 MAX_FIELD_LAG_YEARS = 1
@@ -338,6 +338,16 @@ def _fetch_edgar_fundamentals(ticker: str, cik: str) -> Optional[dict]:
         "long_term_debt":     (("LongTermDebt", "LongTermDebtNoncurrent"), False),
         "total_assets":       (("Assets",), False),
         "total_liabilities":  (("Liabilities",), False),
+        # Piotroski's current-ratio and gross-margin signals and Altman's
+        # working capital read these; no producer wrote them before v3.
+        "gross_profit":       (("GrossProfit",), True),
+        "current_assets":     (("AssetsCurrent",), False),
+        "current_liabilities": (("LiabilitiesCurrent",), False),
+        # GD, CRUS and many others never file a "Liabilities" total, so the
+        # moat researcher's ROIC read 0/0 years. Equity lets aligned() derive
+        # liabilities = assets - equity, which is what the balance sheet says.
+        "total_equity":       (("StockholdersEquityIncludingPortionAttributableToNoncontrollingInterest",
+                                "StockholdersEquity"), False),
     }
     out = {"source": "EDGAR", "cik": cik, "by_year": {}}
     for field, (names, flow) in specs.items():
@@ -373,7 +383,39 @@ def _fetch_yfinance_fundamentals(ticker: str) -> Optional[dict]:
                     return [float(v) for v in reversed(vals) if v == v]
             return []
 
+        def _by_year(df, *keys, absval=False):
+            """{"YYYY": value} by fiscal year-end, so aligned() can build
+            `years` here too. Without it this path had no years at all and
+            Piotroski/Altman failed closed on every yfinance name (B12)."""
+            if df is None or df.empty:
+                return {}
+            for k in keys:
+                if k in df.index:
+                    out = {}
+                    for col, v in df.loc[k].items():
+                        if v == v and v is not None:
+                            y = str(getattr(col, "year", str(col)[:4]))
+                            out[y] = abs(float(v)) if absval else float(v)
+                    return out
+            return {}
+
+        by_year = {k: v for k, v in {
+            "revenue":           _by_year(inc, "Total Revenue"),
+            "operating_cf":      _by_year(cf, "Operating Cash Flow", "Total Cash From Operating Activities"),
+            "capex":             _by_year(cf, "Capital Expenditure", "Capital Expenditures", absval=True),
+            "ebit":              _by_year(inc, "EBIT", "Operating Income"),
+            "net_income":        _by_year(inc, "Net Income"),
+            "gross_profit":      _by_year(inc, "Gross Profit"),
+            "long_term_debt":    _by_year(bal, "Long Term Debt"),
+            "total_assets":      _by_year(bal, "Total Assets"),
+            "total_liabilities": _by_year(bal, "Total Liabilities Net Minority Interest", "Total Liabilities"),
+            "total_equity":      _by_year(bal, "Total Equity Gross Minority Interest", "Stockholders Equity"),
+            "current_assets":    _by_year(bal, "Current Assets"),
+            "current_liabilities": _by_year(bal, "Current Liabilities"),
+        }.items() if v}
+
         return {
+            "by_year":            by_year,
             "revenue":            _series(inc, "Total Revenue"),
             "operating_cf":       _series(cf,  "Operating Cash Flow", "Total Cash From Operating Activities"),
             # yfinance renamed the row to the singular; with only the old name,
@@ -396,6 +438,58 @@ def _fetch_yfinance_fundamentals(ticker: str) -> Optional[dict]:
     except Exception as e:
         logger.debug(f"  [EDGAR] yfinance fallback failed for {ticker}: {e}")
         return None
+
+
+_ALIGN_CORE = ("revenue", "net_income", "total_assets", "operating_cf")
+ALIGN_MAX_YEARS = 12
+
+
+def aligned(data: Optional[dict]) -> Optional[dict]:
+    """The same fundamentals with a `years` list and every field re-indexed to
+    it (None where that year is missing), which is the shape nine FE consumers
+    were written against: they zip(years, field) and read [-1]/[-2] as the
+    latest two years.
+
+    No producer ever wrote `years` (found 2026-12-23). Every one of those
+    consumers read [] and stopped: Piotroski scored 0 "only 0 year(s)" and
+    Altman returned zone ERROR "No years in data" for EVERY company, which is
+    the RNR case the First Eagle board approved at conviction 5. The legacy
+    lists here are per-field and unaligned (INCY: 16 asset-years, 8 debt-years),
+    so `years` can only be built from `by_year`; the yfinance path writes one
+    too since 2026-12-26. Without it nothing is invented and `years` stays
+    absent."""
+    if not isinstance(data, dict) or data.get("years"):
+        return data
+    by = data.get("by_year") or {}
+    if not by:
+        return data
+    norm = {f: {int(y): v for y, v in (series or {}).items()} for f, series in by.items()}
+    years = sorted({y for f in _ALIGN_CORE for y in norm.get(f, {})})[-ALIGN_MAX_YEARS:]
+    if not years:
+        return data
+    out = _Aligned(data)
+    for f, series in norm.items():
+        out[f] = [series.get(y) for y in years]
+    out["years"] = years
+    # Filers without a "Liabilities" line: assets - equity (incl. minority).
+    if "total_assets" in out and "total_equity" in out:
+        liab = list(out.get("total_liabilities") or [None] * len(years))
+        for i, (a, e) in enumerate(zip(out["total_assets"], out["total_equity"])):
+            if liab[i] is None and a is not None and e is not None:
+                liab[i] = a - e
+        out["total_liabilities"] = liab
+    return out
+
+
+class _Aligned(dict):
+    """A field no source reports (D&A, receivables) reads as all-None of the
+    right length, because those consumers index every series by year
+    position: `.get("da", [])` returning [] crashed financial_forensics."""
+
+    def get(self, key, default=None):
+        if key not in self and isinstance(default, list) and not default:
+            return [None] * len(dict.get(self, "years") or [])
+        return dict.get(self, key, default)
 
 
 def get_edgar_fundamentals(ticker: str) -> Optional[dict]:

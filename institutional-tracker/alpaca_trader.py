@@ -40,6 +40,22 @@ logger = logging.getLogger(__name__)
 # Alpaca Client Wrapper
 # ---------------------------------------------------------------------------
 
+def stale_exit_still_due(live_unrealized_plpc) -> bool:
+    """main.py Step 0 force-sells a position the last review flagged SELL past
+    its stop or take-profit. The review's P&L is from the previous run, up to a
+    weekend old, so Step 0 sold names that had since recovered (2026-12-26).
+    This asks the broker's CURRENT mark instead: still at or past -STOP_LOSS_PCT
+    or +TAKE_PROFIT_PCT. Unreadable -> True: an exit flagged by the review and
+    unverifiable now still goes, as it did before."""
+    try:
+        pct = float(live_unrealized_plpc) * 100
+    except (TypeError, ValueError):
+        return True
+    if pct != pct:
+        return True
+    return pct <= -(STOP_LOSS_PCT * 100) or pct >= (TAKE_PROFIT_PCT * 100)
+
+
 def trim_order_plan(qty_held, pct):
     """(side, qty) that shrinks a position by ~pct, or None if there is nothing to trim.
 
@@ -468,6 +484,23 @@ class AlpacaTrader:
             # Use qty_available (not held for pending orders) to avoid error 40310000
             qty_avail_col = "qty_available" if "qty_available" in pos_row.columns else "qty"
             qty = int(pos_row[qty_avail_col].values[0])
+            # 2026-12-26 (open-bugs F1): a resting broker stop (broker_stops.py)
+            # holds the whole position, so qty_available reads 0 and this returned
+            # "held for pending orders" BEFORE submit_order, i.e. before the
+            # order_ledger hook that frees the shares. Every code exit (-7% stop,
+            # take-profit, 60-day sale, manager/board sells) would have gone
+            # silent. Free our stop here and re-read.
+            total = int(pos_row["qty"].values[0]) if "qty" in pos_row.columns else qty
+            if total > 0 and qty < total:
+                try:
+                    import broker_stops
+                    if broker_stops.release(self.client, ticker):
+                        positions = self.get_positions()
+                        pos_row = positions[positions["ticker"] == ticker]
+                        if not pos_row.empty:
+                            qty = int(pos_row[qty_avail_col].values[0])
+                except Exception as _bse:
+                    logger.warning(f"  broker stop release for {ticker} failed: {_bse}")
 
             # A SHORT position carries a NEGATIVE qty, and closing it means BUYING
             # to cover — not selling, which would double the short. This branch was
@@ -558,8 +591,19 @@ class AlpacaTrader:
                 continue
 
             pnl_pct    = pos["unrealized_pct"]
-            entry_date = entry_dates.get(ticker, today - timedelta(days=1))
-            hold_days  = (today - entry_date).days
+            # No entry date means no fill for this symbol in the broker window
+            # entry_date_ledger reads (main.py reconciles from it first). This
+            # used to default to "bought yesterday", which made the max-hold
+            # exit silently impossible for exactly the oldest positions
+            # (2026-12-26). Unknown stays unknown: no max-hold sale on a guess,
+            # but it is said every run, and stop/take-profit still apply.
+            entry_date = entry_dates.get(ticker)
+            hold_days  = (today - entry_date).days if entry_date else None
+            if hold_days is None:
+                logger.warning(
+                    f"  [enforce_risk_rules] {ticker} has no entry date, so the "
+                    f"{HOLD_DAYS_MAX}-day max-hold cannot be judged; stop-loss "
+                    f"and take-profit still apply. Check entry_date_ledger.")
 
             # Regime-adaptive stop-loss (board-approved 2026-05-06):
             # Tighten stops in high-stress regimes to limit drawdown per position.
@@ -587,7 +631,7 @@ class AlpacaTrader:
                 reason = f"stop_loss ({pnl_pct:.1f}%, regime={_cro_lvl}, threshold={_regime_stop*100:.0f}%)"
             elif pnl_pct >= (TAKE_PROFIT_PCT * 100):
                 reason = f"take_profit ({pnl_pct:.1f}%)"
-            elif hold_days >= HOLD_DAYS_MAX:
+            elif hold_days is not None and hold_days >= HOLD_DAYS_MAX:
                 reason = f"max_hold ({hold_days} days)"
 
             if reason:
