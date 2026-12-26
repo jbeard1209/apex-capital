@@ -29,7 +29,7 @@ Status values: `TODO`, `IN PROGRESS`, `DONE` (all gates pass), `DONE-WITH-FINDIN
 | M02 | Positions, entry dates, max-hold | 1 | TODO | — | 0/4 | Open HIGH chairman item (re-buy dating) |
 | M03 | Manager, picks, CRO | 1 | TODO | — | 0/4 | |
 | M04 | Kalshi copy-trader / manager / scout | 1 | TODO | — | 0/6 | Shard balance issue 11-09 |
-| M05 | Kalshi scanner / calibration / mirror | 1 | TODO | — | 0/4 | |
+| M05 | Kalshi scanner / calibration / mirror | 1 | DONE-WITH-FINDINGS | 2026-12-23 | 4/4 PASS, +suite | Pass 1. PR audit/M05-kalshi-scanner-2026-12-23. Stuck-row starvation fixed (not live until deploy); mirror edge unconfirmed prospectively (+0.14c) |
 | M06 | Pods: budgets & boards | 1 | TODO | — | 0/4 | |
 | M07 | Board meeting & deputy board | 2 | TODO | — | 0/4 | Vote crash fixed PR #22; deputy 0 decisions all week (finding 11-12) |
 | M08 | Board → execution | 2 | BLOCKED | — | — | Owned by thread "Make board decisions actually get executed"; re-verify after it lands |
@@ -81,6 +81,9 @@ Record the pass number in the run log.
 | 2026-11-16 | M01 | Only the latest reconciliation report is retained; "last 10 reports" is unauditable | C | CIT proposal: reconciliation history file |
 | 2026-11-16 | M01 | LLM calls failed in the test run: "credit balance is too low" (claude-fable-5 and fallback) | A | Pushed to Jack; check production key/credits |
 | 2026-11-16 | M01 | PROGRESS.md on main had unresolved merge-conflict markers in the run log | C | **Fixed** in this PR |
+| 2026-12-23 | M05 | 74 closed Kalshi rows frozen at 10 looks since August; the resolver's stuck bucket never gets budget (3,240 pending vs 400) | B | **Fixed** in PR: 20 reserved re-look slots per run; 2 tests |
+| 2026-12-23 | M05 | Mirror edge +1.016c historical vs +0.142c prospective (n=2992, CI-low -0.356c); arm gate correctly shut | B | Reported to Jack; no code change |
+| 2026-12-23 | M05 | Smoke suite rewrites tracked data/*.json in a worktree (same class as 11-12 queue leak) | C | Noted; not committed |
 | 2026-11-11 | baseline | Coherence `deployed_set_matches_repo` VIOLATED (5 files differ) and `positions_conserve` VIOLATED | B | M19 / M02 |
 
 ## Run log
@@ -93,6 +96,7 @@ Record the pass number in the run log.
 | 2026-11-13 | recurring | M00 (pass 1) | Built liveness.py + registry + 8 tests; host MAC (MacBook-Air-173.local) | — |
 | 2026-11-12 | follow-up | M13 (partial) | Routine prompt made host-aware (records hostname; MAC vs CLOUD branches; cloud marks VM/Mac gates BLOCKED). Logged pregenerate retirement, hook-python fix, test-queue leak; fixed HR attendance/roster disagreement | — |
 | 2026-11-16 | recurring | M01 (pass 1) | Host MAC (MacBook-Air-173.local), worktree /Users/jackbeard/apex-audit-2026-11-16. Order path audited; 15 sites gated; TRIM-on-short fixed; `order_gate` heartbeat added (registry entry uninstrumented until deploy) | — |
+| 2026-12-23 | recurring | M05 (pass 1) | Host MAC (MacBook-Air-173.local), pwd /Users/jackbeard/Claude investment strategy, worktree /Users/jackbeard/apex-audit-2026-12-23. VM reachable; all 6 files match. B1 n=31,826 0 diffs; 1 bug fixed, not deployed. M02/M03/M04 audit branches are still unmerged to main (rows above reflect only main) | — |
 
 ## Budget
 Target is about 30% of the weekly token allowance. With a run every third day that comes

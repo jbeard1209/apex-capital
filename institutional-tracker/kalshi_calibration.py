@@ -293,6 +293,9 @@ RESOLVE_MAX_LOOKUPS = 400
 # sample has ever seen.
 STUCK_AFTER_LOOKS = 10
 
+# Lookups per run reserved for stuck rows that would otherwise never be re-asked.
+STUCK_RECHECK_PER_RUN = 20
+
 
 def _resolve_priority(row, now=None):
     """Sort key for the lookup queue: soonest close first, unknown close last.
@@ -367,7 +370,23 @@ def resolve_candidates(rows, max_lookups=RESOLVE_MAX_LOOKUPS):
     cannot possibly have an answer.
     """
     pending = [r for r in rows if not r.get("settled") and not r.get("voided")]
-    return sorted(pending, key=_resolve_priority)[:max_lookups], len(pending)
+    ordered = sorted(pending, key=_resolve_priority)
+    chosen = ordered[:max_lookups]
+    # M05 audit 2026-12-23: the stuck bucket's promise ("still looked up on any
+    # run with budget to spare, which is nearly every run") was false. 30-90d
+    # contracts keep the queue at ~3,200 pending against a 400 budget, so spare
+    # budget never exists and 74 closed rows were asked exactly 10 times in
+    # August and never again (VM, 2026-12-23). They are a biased slice (the ones
+    # Kalshi was slow to finalize), so frozen = the calibration sample quietly
+    # excludes them. Reserve a few slots, oldest-asked first; the total never
+    # exceeds max_lookups.
+    left_out = [r for r in ordered[max_lookups:]
+                if int(r.get("unresolved_looks") or 0) >= STUCK_AFTER_LOOKS]
+    if left_out and max_lookups > STUCK_RECHECK_PER_RUN:
+        left_out.sort(key=lambda r: str(r.get("last_lookup_at") or ""))
+        extra = left_out[:STUCK_RECHECK_PER_RUN]
+        chosen = chosen[:max_lookups - len(extra)] + extra
+    return chosen, len(pending)
 
 
 def resolve_settlements(max_lookups=RESOLVE_MAX_LOOKUPS):

@@ -27443,6 +27443,41 @@ class TestTheResolverLooksUpWhatCanActuallyHaveAnAnswer(unittest.TestCase):
                       "biases the sample toward the outcomes we could see, "
                       "which is the thing resolve_settlements forbids")
 
+    def test_a_stuck_row_behind_a_full_queue_is_still_re_asked(self):
+        """M05 audit 2026-12-23: with pending > budget the stuck bucket was never
+        reached again (74 VM rows frozen at 10 looks since August)."""
+        kc = self._kc()
+        budget = 50
+        fresh = [{"ticker": "F%d" % i, "close_time": "2026-12-%02dT00:00:00Z" % (1 + i % 20)}
+                 for i in range(budget + 30)]
+        stuck = [{"ticker": "S%d" % i, "close_time": "2026-08-01T00:00:00Z",
+                  "unresolved_looks": kc.STUCK_AFTER_LOOKS,
+                  "last_lookup_at": "2026-08-%02dT00:00:00Z" % (1 + i)}
+                 for i in range(5)]
+        selected, n = kc.resolve_candidates(fresh + stuck, budget)
+        tickers = [r["ticker"] for r in selected]
+        self.assertEqual(len(selected), budget, "the budget must never be exceeded")
+        self.assertEqual(n, budget + 35)
+        self.assertTrue(all(("S%d" % i) in tickers for i in range(5)),
+                        "stuck rows beyond the window were never re-asked")
+        self.assertEqual(len(set(tickers)), budget, "no row selected twice")
+
+    def test_stuck_reserve_is_capped_and_oldest_asked_first(self):
+        kc = self._kc()
+        budget = 100
+        fresh = [{"ticker": "F%d" % i, "close_time": "2026-12-01T00:00:00Z"}
+                 for i in range(budget + 10)]
+        stuck = [{"ticker": "S%03d" % i, "close_time": "2026-08-01T00:00:00Z",
+                  "unresolved_looks": kc.STUCK_AFTER_LOOKS,
+                  "last_lookup_at": "2026-09-01T00:%02d:00Z" % (59 - i % 60) if i < 60 else "2026-09-02T00:00:00Z"}
+                 for i in range(80)]
+        selected, _ = kc.resolve_candidates(fresh + stuck, budget)
+        got = [r for r in selected if r["ticker"].startswith("S")]
+        self.assertEqual(len(selected), budget)
+        self.assertEqual(len(got), kc.STUCK_RECHECK_PER_RUN)
+        oldest_all = sorted(r["last_lookup_at"] for r in stuck)[:kc.STUCK_RECHECK_PER_RUN]
+        self.assertEqual(sorted(r["last_lookup_at"] for r in got), oldest_all)
+
     def test_a_row_one_look_below_the_threshold_is_not_demoted(self):
         """Non-vacuity: the demotion must be the threshold doing work, not the
         mere presence of the field."""
