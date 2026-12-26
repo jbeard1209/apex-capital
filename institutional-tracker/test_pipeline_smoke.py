@@ -25134,6 +25134,18 @@ class TestEveryBrokerPositionHasAnOwningPod(unittest.TestCase):
         by = {a["symbol"]: a["submitted_by"] for a in data["adoptions"]}
         self.assertEqual("manageragent", by["AAPL"], "the undeclared submitter must stay named")
 
+    def test_a_retired_claim_keeps_who_chose_it(self):
+        """H3 (trade trace 2026-12-26): 112 retired_claims kept the pod but not
+        the source, so who chose a closed position was lost."""
+        pods = {"pod1_rd": {"budget": 100, "positions": {
+            "CLOV": {"qty": 10, "avg_entry": 3.0, "current_price": 2.5,
+                     "signal_source": "rd_team_leader"}}}}
+        out, data = self._sync(pods, {},
+                               {"CLOV": {"pod": "pod1_rd", "source": "ReviewAgent"}})
+        r = data["retired_claims"][-1]
+        self.assertEqual((r["symbol"], r["signal_source"], r["attribution_source"]),
+                         ("CLOV", "rd_team_leader", "ReviewAgent"))
+
     def test_a_second_sync_is_idempotent_and_keeps_broker_quantities(self):
         pods = {"pod1_rd": {"budget": 100, "positions": {}}}
         broker = {"MSFT": {"qty": 8, "price": 500.0}}
