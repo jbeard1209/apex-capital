@@ -41489,3 +41489,52 @@ class TestFICreditReadsRealSpreads(unittest.TestCase):
         self.assertTrue(m._oas_plausible("T10Y2Y", -0.5))
         self.assertTrue(m._fred_row_fresh("2026-12-23", today="2026-12-26"))
         self.assertFalse(m._fred_row_fresh("2026-11-01", today="2026-12-26"))
+
+
+class TestTheMacGuardTrustsARunningVM(unittest.TestCase):
+    """G2 (2026-12-26). writer_silence_verdict returns HIGH when the writer
+    has been quiet and no other host traded after it: "a market closure cannot
+    be told apart from an outage from here. Verify the host directly." The Mac
+    guard treated that HIGH as CERTAIN and ran canary every 20 minutes as a
+    second exit path, because the freeze plus the holiday meant 51 h with no
+    orders, while GCP said the VM was RUNNING. GCP is the direct check the
+    verdict asks for: HIGH with the VM RUNNING stands down; CRITICAL (the
+    market was open and a buy would have been allowed) or a stopped VM still
+    arm."""
+
+    def _guard(self, state):
+        import catch_up, tempfile, json as _json
+        ran = []
+        with tempfile.TemporaryDirectory() as d:
+            f = Path(d) / "vm_state_monitor.json"
+            f.write_text(_json.dumps(state))
+            with patch.object(catch_up, "VM_STATE_FILE", f), \
+                    patch.object(catch_up, "EXIT_GUARD_STAMP", Path(d) / "stamp"), \
+                    patch.object(catch_up, "_run",
+                                 lambda job: ran.append(job["script"]) or (True, "")):
+                armed = catch_up._mac_exit_guard()
+        return armed, ran
+
+    def test_quiet_writer_on_a_running_vm_stands_down(self):
+        armed, ran = self._guard({"power": "PASS", "gcp_status": "RUNNING",
+                                  "writer": "HIGH",
+                                  "writer_msg": "silent 51h, no other host traded"})
+        self.assertFalse(armed)
+        self.assertEqual(ran, [])
+
+    def test_a_critical_writer_still_arms(self):
+        armed, ran = self._guard({"power": "PASS", "gcp_status": "RUNNING",
+                                  "writer": "CRITICAL", "writer_msg": "absent"})
+        self.assertTrue(armed)
+        self.assertEqual(ran, ["canary_agent.py"])
+
+    def test_a_stopped_vm_still_arms(self):
+        armed, ran = self._guard({"power": "CRITICAL", "gcp_status": "TERMINATED",
+                                  "writer": "HIGH", "writer_msg": "silent"})
+        self.assertTrue(armed)
+
+    def test_quiet_writer_with_power_unknown_is_uncertain(self):
+        armed, ran = self._guard({"power": "UNKNOWN", "gcp_status": None,
+                                  "writer": "HIGH", "writer_msg": "silent",
+                                  "detail": "no creds"})
+        self.assertTrue(armed)   # first time: no cooldown stamp yet

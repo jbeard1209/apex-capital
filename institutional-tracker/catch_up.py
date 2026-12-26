@@ -692,13 +692,31 @@ def _mac_exit_guard() -> bool:
             reason = (f"{VM_STATE_FILE.name} is {age_h:.1f}h old (max "
                       f"{VM_STATE_MAX_AGE_H}h) — the monitor that watches the VM "
                       f"is not itself running, so the VM's state is unknown")
-        elif writer in ("HIGH", "CRITICAL"):
-            # Broker-sourced and authoritative: the writer has stopped writing.
-            reason = f"designated writer silent — {raw.get('writer_msg') or writer}"
-            certain = True
         elif power == "CRITICAL":
             reason = f"GCP reports the instance {raw.get('gcp_status')!r}, not RUNNING"
             certain = True
+        elif writer == "CRITICAL":
+            # Broker-sourced and authoritative: the market was open, a buy
+            # would have been allowed, and the writer placed nothing.
+            reason = f"designated writer silent — {raw.get('writer_msg') or writer}"
+            certain = True
+        elif writer == "HIGH" and power == "PASS":
+            # G2 (2026-12-26). HIGH is writer_silence_verdict's "cannot tell a
+            # closed market from an outage from here — verify the host
+            # directly". GCP IS that direct check, and it says RUNNING. This
+            # branch used to arm as CERTAIN: under the freeze, plus Christmas
+            # and a weekend, the VM placed no orders for 51 h, so the Mac ran
+            # canary every 20 minutes as a second exit path on the same
+            # account while the VM was up and running its own.
+            logger.info(f"  Exit guard: the writer is quiet "
+                        f"({raw.get('writer_msg') or writer}) but GCP reports "
+                        f"the VM RUNNING — quiet is not down. Mac stands down.")
+            return False
+        elif writer == "HIGH":
+            # Quiet writer and GCP cannot answer: uncertain, so the cooldown
+            # below applies.
+            reason = (f"designated writer quiet and GCP cannot confirm the VM "
+                      f"(power {power}): {raw.get('writer_msg') or writer}")
         elif power == "UNKNOWN" and writer in ("PASS", "SKIP"):
             # gcloud could not answer, but the broker could, and it says the
             # writer is trading. That is the question that actually matters;
