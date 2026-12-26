@@ -297,8 +297,17 @@ def _fill_price_outcomes(conn: sqlite3.Connection) -> int:
     cutoff_5d  = (today - timedelta(days=5)).isoformat()
     cutoff_20d = (today - timedelta(days=20)).isoformat()
 
+    # 2026-12-26: rows used to be marked outcome_filled=1 once the 1-day price
+    # existed, with outcome_20d still NULL, and only outcome_filled=0 rows were
+    # ever revisited, so no daily snapshot ever got its 20-day label (0 new
+    # labels for weeks; ml_drift_monitor on 0 rows). Revisit any recent row
+    # still missing its 20-day label, which also repairs rows the old rule
+    # stranded. 120 days bounds the work and the price download.
+    horizon = (today - timedelta(days=120)).isoformat()
     unfilled = conn.execute(
-        "SELECT id, ticker, snapshot_date, entry_price FROM pipeline_snapshots WHERE outcome_filled = 0"
+        "SELECT id, ticker, snapshot_date, entry_price FROM pipeline_snapshots "
+        "WHERE outcome_filled = 0 OR (outcome_20d IS NULL AND snapshot_date >= ?)",
+        (horizon,),
     ).fetchall()
 
     filled = 0
@@ -319,7 +328,8 @@ def _fill_price_outcomes(conn: sqlite3.Connection) -> int:
     for ticker in tickers_to_fetch:
         try:
             import yfinance as yf
-            df = yf.download(ticker, period="30d", auto_adjust=True, progress=False)
+            oldest = min(r["snapshot_date"] for r in eligible if r["ticker"] == ticker)
+            df = yf.download(ticker, start=oldest, auto_adjust=True, progress=False)
             if not df.empty:
                 price_cache[ticker] = df["Close"]
                 if hasattr(price_cache[ticker], "squeeze"):
@@ -370,7 +380,7 @@ def _fill_price_outcomes(conn: sqlite3.Connection) -> int:
                    outcome_filled=?
                WHERE id=?""",
             (_ret(p1), _ret(p5), _ret(p20),
-             1 if (p1 is not None) else 0,
+             1 if (p20 is not None) else 0,   # done only once the 20-day label exists
              snap_id)
         )
         filled += 1
