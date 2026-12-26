@@ -1961,7 +1961,14 @@ def _implement_decisions(consensus: dict, dry_run: bool = False) -> dict:
 
             # ── BUY / ADD — open or add to position ───────────────────────
             elif verb in ("BUY", "ADD"):
-                order = trader.submit_buy(ticker, conviction_score=3.0)
+                try:
+                    import pod_ledger as _pl
+                    _team = _pl.attributing("board")
+                except Exception:
+                    import contextlib as _cl
+                    _team = _cl.nullcontext()
+                with _team:
+                    order = trader.submit_buy(ticker, conviction_score=3.0)
                 ok    = bool(order and order.get("id"))
                 results["executed"].append({
                     "id":       aid,

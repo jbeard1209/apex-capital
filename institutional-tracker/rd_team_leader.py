@@ -35,6 +35,11 @@ from datetime import datetime
 from pathlib import Path
 from typing import Optional
 
+
+def _fmt_rsi(rsi) -> str:
+    """Width-5 RSI; 'n/a' when research_team had no price history (rsi None)."""
+    return f"{rsi:>5.1f}" if isinstance(rsi, (int, float)) else f"{'n/a':>5}"
+
 import numpy as np
 import pandas as pd
 import yfinance as yf
@@ -810,7 +815,7 @@ class RDTeamLeader:
                     lines.append(
                         f"    • {pick['ticker']:<7} {conv:<5}  "
                         f"Trend:{mom.get('trend','?'):<9}  "
-                        f"RSI:{mom.get('rsi_14', 0):>5.1f}  "
+                        f"RSI:{_fmt_rsi(mom.get('rsi_14'))}  "
                         f"1M vs 50MA:{mom.get('pct_from_50ma', 0):>+6.1f}%"
                     )
                     reasons = pick.get("reasons", [])
@@ -834,7 +839,7 @@ class RDTeamLeader:
                 lines.append(
                     f"  {p['ticker']:<7} {p.get('specialty','?'):<26} "
                     f"{conv:<5} {p.get('investment_horizon','?'):<12} "
-                    f"{mom.get('trend','?'):<10} {mom.get('rsi_14',0):>5.1f}"
+                    f"{mom.get('trend','?'):<10} {_fmt_rsi(mom.get('rsi_14'))}"
                 )
                 if p.get("reasons"):
                     lines.append(f"    → {p['reasons'][0][:70]}")
@@ -1078,7 +1083,7 @@ class RDTeamLeader:
               <td style="padding:9px 8px;color:#f0c000;">{conv}</td>
               <td style="padding:9px 8px;">{horizon_badge}</td>
               <td style="padding:9px 8px;color:{trend_c};">{mom.get('trend','—')}</td>
-              <td style="padding:9px 8px;color:#c9d1d9;">{mom.get('rsi_14',0):.0f}</td>
+              <td style="padding:9px 8px;color:#c9d1d9;">{_fmt_rsi(mom.get('rsi_14')).strip()}</td>
             </tr>
             <tr>
               <td colspan="6" style="padding:0 8px 9px 8px;color:#8b949e;font-size:12px;
@@ -1292,6 +1297,12 @@ class RDTeamLeader:
             )
         except Exception as e:
             logger.warning(f"  [R&D Leader] Research Team error: {e}")
+            # 2026-12-26: this was swallowed and the process exited 0, so on the
+            # Mac (launchd soft limit 256 fds, hit by agent 7 of 8) catch_up saw
+            # no report, counted the run as missed and reran it every 20 minutes
+            # (271 times in December). Record it so __main__ exits non-zero.
+            global RUN_FAILED
+            RUN_FAILED = f"research team: {e}"
 
         # Phase 2b: Earnings Prediction Agent
         logger.info("  [R&D Leader] Running Earnings Prediction Agent...")
@@ -1520,7 +1531,26 @@ class RDTeamLeader:
 # Entry point
 # =============================================================================
 
+RUN_FAILED: Optional[str] = None
+
+
+def _raise_fd_limit(target: int = 8192) -> None:
+    """launchd starts jobs with a soft RLIMIT_NOFILE of 256 (the Mac's
+    `launchctl limit maxfiles`). A full run of 8 research agents needs more,
+    and every later file write then fails with Errno 24. Raise the soft limit
+    toward the hard one; never lower it."""
+    try:
+        import resource
+        soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
+        want = target if hard == resource.RLIM_INFINITY else min(target, hard)
+        if soft != resource.RLIM_INFINITY and soft < want:
+            resource.setrlimit(resource.RLIMIT_NOFILE, (want, hard))
+    except Exception as e:
+        logger.warning(f"Could not raise the open-file limit: {e}")
+
+
 if __name__ == "__main__":
+    _raise_fd_limit()
     # ── Single-instance guard ─────────────────────────────────────────────
     # macOS enforces kern.maxfilesperproc=10240 regardless of ulimit.
     # A stalled previous run (slow yfinance downloads) that overlaps with a
@@ -1569,6 +1599,9 @@ if __name__ == "__main__":
         scan_only = "--scan-only" in sys.argv
         leader = RDTeamLeader()
         leader.run(scan_only=scan_only)
+        if RUN_FAILED:
+            logger.error(f"R&D run FAILED: {RUN_FAILED}")
+            sys.exit(1)
     finally:
         fcntl.flock(_lock_fh, fcntl.LOCK_UN)
         _lock_fh.close()

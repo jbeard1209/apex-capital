@@ -73,6 +73,19 @@ POD_HISTORY_CSV = "pod_pnl_history.csv"
 FIRM_HISTORY_CSV = "firm_pnl_history.csv"
 POD_HISTORY_COMMAND = ("cd ~/institutional-tracker && "
                        "~/venv/bin/python3 pod_pnl_history.py --json")
+# The daily scoreboard (scoreboard.py, 2026-12-23): First Eagle vs Legacy vs SPY,
+# reconciled to broker equity. Read-only commands; they print the VM's files.
+SCOREBOARD_TXT = "scoreboard.txt"
+SCOREBOARD_CSV = "scoreboard_history.csv"
+SCOREBOARD_COMMAND = ("cd ~/institutional-tracker && "
+                      "~/venv/bin/python3 scoreboard.py --report")
+SCOREBOARD_CSV_COMMAND = ("cd ~/institutional-tracker && "
+                          "~/venv/bin/python3 scoreboard.py --history-csv")
+# Frozen teams' paper scorecard (frozen_team_scorecard.py, 2026-12-26): how each
+# frozen team's would-be buys did vs SPY, and whether it has earned a reopening.
+FROZEN_TXT = "frozen_team_scorecard.txt"
+FROZEN_COMMAND = ("cd ~/institutional-tracker && "
+                  "~/venv/bin/python3 frozen_team_scorecard.py --report")
 CSV_COLS = ("date", "orders_filled", "orders_errored", "orders_paper", "spent_usd",
             "realised_usd", "cum_spent_usd", "cum_realised_usd", "marked",
             "unrealised_usd", "total_usd", "balance_total_usd")
@@ -152,6 +165,23 @@ def fetch_history(run=_run, local=False, command=HISTORY_COMMAND, sector="kalshi
 
 def fetch_pod_history(run=_run, local=False):
     return fetch_history(run, local, POD_HISTORY_COMMAND, "pods")
+
+
+def fetch_scoreboard(run=_run, local=False):
+    """{filename: text} for the scoreboard, or {} when it has not been recorded.
+    Like the histories, a failure never blocks the Kalshi text report."""
+    out = {}
+    for name, cmd in ((SCOREBOARD_TXT, SCOREBOARD_COMMAND),
+                      (SCOREBOARD_CSV, SCOREBOARD_CSV_COMMAND),
+                      (FROZEN_TXT, FROZEN_COMMAND)):
+        try:
+            r = run(_vm(cmd, local))
+            if (r.returncode == 0 and r.stdout.strip() and "no scoreboard yet" not in r.stdout
+                    and "no frozen-team scorecard yet" not in r.stdout):
+                out[name] = r.stdout if r.stdout.endswith("\n") else r.stdout + "\n"
+        except (OSError, subprocess.SubprocessError):
+            pass
+    return out
 
 
 def history_csv(doc):
@@ -302,6 +332,7 @@ def main(argv=None):
         local = isinstance(cfg, dict) and cfg.get("source") == "local"
         text = render(fetch_report(local=local), datetime.now(timezone.utc))
         extra = history_files(fetch_history(local=local), fetch_pod_history(local=local))
+        extra.update(fetch_scoreboard(local=local))
         if "--dry-run" in argv:
             print(text)
             for name, body in extra.items():

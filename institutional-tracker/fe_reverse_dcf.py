@@ -62,6 +62,10 @@ def reverse_dcf(ticker) -> dict:
         return {"current_price": price, "implied_growth_rate": None,
                 "actual_5yr_growth": None, "assessment": "Insufficient data"}
 
+    from fe_edgar_fundamentals import aligned as _aligned  # `years` contract, 2026-12-23
+
+    data = _aligned(data)
+
     years = data.get("years", [])
     operating_cf = data.get("operating_cf", [])
     capex = data.get("capex", [])

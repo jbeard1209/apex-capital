@@ -1180,6 +1180,13 @@ def law_deployed_set_matches_repo(runner: Optional[Callable] = None,
 # pins the set as shrink-only, so removing an entry fails the suite rather
 # than quietly narrowing this law's denominator.
 _ALLOWLIST_RE = r'--include="(data/[^"]+)"'
+# Allowlisted files the VM itself rewrites: they flow VM -> Mac, not the other
+# way, so the VM's copy is the truth and any md5 difference is just the Mac's
+# copy being older. vm_crontab_snapshot.txt is refreshed on the VM daily at
+# 11:10 UTC (new "Captured" header every time), so this law read VIOLATED every
+# day between deploys (2026-12-26, open-bugs D14). deploy.sh pulls it fresh
+# before pushing, which is the control for this file.
+_VM_AUTHORED_MIRRORS = frozenset({"data/vm_crontab_snapshot.txt"})
 
 
 @sources("deploy.sh data/ allowlist ∩ git ls-files + local md5 (what we chose to ship)",
@@ -1251,6 +1258,8 @@ def law_shipped_config_matches_repo(runner: Optional[Callable] = None,
     local = {}
     for rel in allowed:
         if rel not in tracked:
+            continue
+        if rel in _VM_AUTHORED_MIRRORS:
             continue
         f = BASE_DIR / rel
         if f.exists():

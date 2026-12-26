@@ -911,6 +911,7 @@ def check_orphan_agents(sources: dict):
                     if not n.startswith("test_") and write_re.search(t)}
 
     migrations = sorted(n for n in sources if _is_one_shot_migration(n, code[n]))
+    awaiting = _awaiting_chairman_now()
 
     for name, txt in sources.items():
         if name in reachable or name.startswith("test_"):
@@ -921,6 +922,10 @@ def check_orphan_agents(sources: dict):
         # putting it on a scheduler would be the bug. Exempted narrowly and
         # announced by name below — an exemption nobody can see is a hole.
         if name in migrations:
+            continue
+        # Built and switched off on purpose, waiting for Jack's yes to schedule
+        # it. Expires on its date: after that it is an ordinary orphan again.
+        if name in awaiting:
             continue
 
         # An agent whose product is a ROUTED ITEM, not a file, is an orphan the
@@ -1012,6 +1017,13 @@ def check_orphan_agents(sources: dict):
             found_orphans.add(name)
             break   # one finding per orphan module is enough
 
+    for name, (until, why) in sorted(awaiting.items()):
+        if name in reachable:
+            problems.append(f"[orphan-agent] {name} is now scheduled: remove it from "
+                            f"data/awaiting_chairman.json")
+        else:
+            notes.append(f"[orphan-agent] {name} exempted until {until}, awaiting the "
+                         f"Chairman: {why}")
     if migrations:
         notes.append(
             f"[orphan-agent] OK — {len(migrations)} one-shot migration(s) exempted "
@@ -1053,6 +1065,30 @@ def check_orphan_agents(sources: dict):
         problems.append(
             f"[orphan-agent] {name} is in {_baseline_path().name} but is no longer an "
             f"orphan ({why}) — remove it from the baseline so the ratchet cannot loosen")
+
+
+# Modules built and deliberately left unscheduled until Jack says yes, listed in
+# data/awaiting_chairman.json as {"module.py": {"until": "YYYY-MM-DD", "why": ...}}.
+# Each entry expires: an exemption with no end is how "flagged but never solved"
+# starts. Never extend a date without his decision recorded next to it. It is a
+# data file and not a dict here because this module's own source is walked for
+# invocations, and naming a module in it made the exemption's subject look
+# scheduled (2026-12-23).
+def _awaiting_chairman_now(today=None) -> dict:
+    from datetime import date
+    today = today or date.today()
+    try:
+        d = json.loads((BASE_DIR / "data" / "awaiting_chairman.json").read_text())
+    except Exception:
+        return {}
+    out = {}
+    for n, v in (d.get("modules") or {}).items():
+        try:
+            if today <= date.fromisoformat(v["until"]):
+                out[n] = (v["until"], v.get("why", ""))
+        except Exception:
+            continue
+    return out
 
 
 def _baseline_path() -> Path:

@@ -134,10 +134,27 @@ def _weekday_hours(rec, now):
     return total / 3600.0
 
 
-def check(registry=None, now=None, host=None):
+# scripts/fe_only_crontab.py comments a job out with this prefix (2026-12-23).
+FROZEN_MARKER = "#FROZEN-FE-ONLY "
+
+
+def _cut_scripts():
+    """Scripts whose crontab line fe_only_crontab.py has switched off on THIS
+    host. Any failure reads as "nothing cut", so every feature stays judged."""
+    import re
+    try:
+        out = subprocess.run(["crontab", "-l"], capture_output=True, text=True,
+                             timeout=10).stdout
+    except Exception:
+        return set()
+    return {m for ln in out.splitlines() if ln.startswith(FROZEN_MARKER)
+            for m in re.findall(r"[A-Za-z0-9_/]+\.(?:py|sh)\b", ln)}
+
+
+def check(registry=None, now=None, host=None, cut=None):
     """Judge every registered feature. Returns {'n_examined', 'alarms', 'results'}.
 
-    status per feature: OK | MISSING | STALE | NO_OUTCOME | UNINSTRUMENTED | AWAITING_FIRST_BEAT | SKIPPED
+    status per feature: OK | MISSING | STALE | NO_OUTCOME | UNINSTRUMENTED | AWAITING_FIRST_BEAT | SKIPPED | FROZEN
     Only MISSING/STALE/NO_OUTCOME are alarms. UNINSTRUMENTED means "registered but
     nothing writes its heartbeat yet" -- reported loudly, counted, but not paged on
     (it would page forever on day one); it is the burn-down list.
@@ -147,8 +164,18 @@ def check(registry=None, now=None, host=None):
     if registry is None:
         registry = json.loads(REGISTRY.read_text())
     feats = registry.get("features", {})
+    cut = _cut_scripts() if cut is None else set(cut)
     results, alarms = {}, []
     for name, spec in feats.items():
+        off = spec.get("frozen_when_off")
+        if off and off in cut:
+            # Its cron line was switched off on purpose (Jack, 2026-12-23: only
+            # First Eagle runs). Reported by name, never judged: a cut job's
+            # silence is the plan. Keyed on the live crontab, not on a config
+            # flag, so a job still running keeps its alarm (the flag version
+            # would have silenced the live Kalshi copier before the cut).
+            results[name] = {"status": "FROZEN", "why": off + " is switched off in the crontab"}
+            continue
         hosts = spec.get("hosts")
         if hosts and host not in hosts:
             results[name] = {"status": "SKIPPED", "why": "not expected on " + host}
