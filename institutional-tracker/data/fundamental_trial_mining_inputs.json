@@ -1,0 +1,12 @@
+{
+  "_readme": "Hand-entered from each miner's own SEC filings (S-K 1300 reserves, production, AISC). Every number needs its source. Gold only: co-product copper/silver ounces are left out, which understates value (conservative). Read by fundamental_trial.model_mining_nav.",
+  "NEM": {
+    "reserves_oz": 118200000,
+    "reserves_source": "Newmont 10-K FY2025 (SEC 0001164727-26-000010), Item 1: attributable proven and probable gold reserves of 118.2 million ounces at 2025-12-31",
+    "production_oz_per_year": 5889000,
+    "production_source": "Newmont 10-K FY2025 (SEC 0001164727-26-000010), Item 1 gold table: attributable gold ounces produced 5,889 thousand in 2025",
+    "aisc_per_oz": 1609,
+    "aisc_source": "Newmont 10-K FY2025 (SEC 0001164727-26-000010), Item 2 costs table: Total Gold all-in sustaining costs per ounce sold $1,609 for 2025",
+    "entered": "2026-12-23"
+  }
+}

@@ -30,6 +30,12 @@ FE_WATCHLIST_FILE   = BASE_DIR / "data" / "fe_watchlist.json"
 RESEARCH_DIR.mkdir(parents=True, exist_ok=True)
 
 RESEARCH_FRESH_DAYS = 90  # data older than this triggers refresh
+# A valuation that refused (DATA_ERROR: negative equity pending a valuation
+# rule, a bank with no revenue tag, ...) is not retried for this long. Until
+# 2026-12-23 an incomplete ticker got +100 priority forever, so MSCI, FICO and
+# CHMG took all 3 nightly slots from Nov 22 to Dec 23 and the library
+# researched nothing else, logged at INFO with the reason dropped.
+VALUATION_RETRY_DAYS = 30
 
 
 def get_research_status(ticker: str) -> dict:
@@ -74,6 +80,18 @@ def get_research_status(ticker: str) -> dict:
         "supply_chain_risk":     res_dir / "supply_chain_risk.json",
         "synthesis":             res_dir / "synthesis_memo.json",
     }
+
+    status["valuation_gated"] = None
+    vf = files["valuation"]
+    if vf.exists():
+        try:
+            v = json.loads(vf.read_text())
+            age = (datetime.now(timezone.utc)
+                   - datetime.fromtimestamp(vf.stat().st_mtime, tz=timezone.utc)).days
+            if v.get("verdict") == "DATA_ERROR" and age < VALUATION_RETRY_DAYS:
+                status["valuation_gated"] = str(v.get("error") or "DATA_ERROR")[:200]
+        except Exception:
+            pass
 
     newest_mtime = None
     for key, fpath in files.items():
@@ -189,8 +207,12 @@ def build_research_queue() -> list:
 
     # Build prioritized queue
     queue = []
+    gated = {}
     for ticker in all_tickers:
         status  = get_research_status(ticker)
+        if status.get("valuation_gated"):
+            gated[ticker] = status["valuation_gated"]
+            continue
         partial = any(status[k] for k in ["financial_forensics", "moat", "management", "risk", "valuation"])
         stale   = _is_stale(ticker)
         nominations = agent_nominations.get(ticker, 0)
@@ -213,6 +235,9 @@ def build_research_queue() -> list:
             })
 
     queue.sort(key=lambda x: x["priority"], reverse=True)
+    for tk, why in sorted(gated.items()):
+        logger.warning(f"[Orchestrator] {tk} held out of the queue for "
+                       f"{VALUATION_RETRY_DAYS}d: valuation refused ({why})")
 
     # Save queue to disk
     try:
@@ -376,9 +401,10 @@ def research_one_company(ticker: str, force_refresh: bool = False) -> dict:
                 "conservative_iv": result.get("conservative_iv"),
                 "error": result.get("error"),
             }
-            logger.info(
+            (logger.warning if result.get("verdict") == "DATA_ERROR" else logger.info)(
                 f"[Orchestrator] {ticker} valuation: "
                 f"MoS={result.get('margin_of_safety')} verdict={result.get('verdict')}"
+                + (f" reason={result.get('error')}" if result.get("error") else "")
             )
         except Exception as e:
             logger.error(f"[Orchestrator] {ticker} valuation FAILED: {e}")

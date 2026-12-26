@@ -73,6 +73,10 @@ def cycle_adjusted_earnings(ticker) -> dict:
     if data is None:
         return {"cyclical": True, "sector": sector, "note": "No earnings data available"}
 
+    from fe_edgar_fundamentals import aligned as _aligned  # `years` contract, 2026-12-23
+
+    data = _aligned(data)
+
     years      = data.get("years", [])
     net_income = data.get("net_income", [])
 

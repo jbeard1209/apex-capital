@@ -134,7 +134,7 @@ def _mirror_check():
 # a pass.
 _CHECKS = ("LEDGER_ATTRIBUTION", "GUARDRAIL_MIRROR", "CASH_FLOOR", "MAX_POSITIONS",
            "STOP_LOSS", "POSITION_SIZE", "CRO_BUY_FREEZE", "BOARD_EXECUTION",
-           "PNL_DRIFT")
+           "PNL_DRIFT", "CHAIRMAN_FREEZE")
 
 # Severity order for the prefix-slicing consumers below. Ranked once, here,
 # because three separate readers take a `[:N]` of the flag list.
@@ -173,6 +173,40 @@ def append_history(report: dict, path=HISTORY_PATH) -> None:
         os.replace(tmp, p)
     except Exception as e:
         logger.warning(f"  reconciliation history not written: {e}")
+
+
+def buy_orders(orders) -> list:
+    """The BUY orders in a broker order list.
+
+    alpaca-py's OrderSide is a str-mixin Enum whose str() is "OrderSide.BUY",
+    so the test this replaces, `str(o.side).lower() == "buy"`, was False for
+    every order the broker ever returned: CRO_CRITICAL_BUY_VIOLATION could not
+    fire, and the check logged "No buys today" on days it had bought
+    (found 2026-12-26). risk_gate._is_buy reads it the same way."""
+    return [o for o in orders or [] if "buy" in str(getattr(o, "side", "")).lower()]
+
+
+def freeze_violations(orders, broker_qty, book_fn) -> list:
+    """BUY orders placed today that a Chairman freeze should have stopped.
+
+    Jack, 2026-12-23: "nothing but the first eagle team should run". The gate
+    (risk_gate.check + order_ledger._frozen_fallback) enforces it, and until
+    now nothing checked the broker afterwards, so a buy that got past the gate
+    would have looked like any other day. An order is a violation when it is a
+    buy, it did not come from First Eagle (`book_fn`, the scoreboard's
+    attribution), and it left the firm holding a long in that symbol. A buy
+    that left the symbol flat or short was a short cover, which is an exit.
+    Unfilled, cancelled and rejected orders count too: the gate exists so that
+    such an order is never sent at all."""
+    out = []
+    for o in buy_orders(orders):
+        sym = str(getattr(o, "symbol", "")).upper()
+        if float((broker_qty or {}).get(sym, 0) or 0) <= 0:
+            continue
+        if book_fn(o) == "First Eagle":
+            continue
+        out.append(o)
+    return out
 
 
 def run_reconciliation() -> dict:
@@ -308,14 +342,14 @@ def run_reconciliation() -> dict:
     max_pos     = bounds["MAX_OPEN_POSITIONS"]
     stop_pct    = bounds["STOP_LOSS_PCT"]
     max_size    = bounds["MAX_POSITION_SIZE_PCT"]
-    logger.info("\n  [2/9] Guardrail mirror...")
+    logger.info("\n  [2/10] Guardrail mirror...")
     for name, local, theirs, detail in drift:
         _flag(flags, "HIGH", "GUARDRAIL_DRIFT", f"{name}: {detail}")
     if not drift:
         logger.info("    ✓ all %d guardrails match config.py" % len(_MIRRORED))
 
     # ── CHECK 1: Cash floor ────────────────────────────────────────────────
-    logger.info("  [3/9] Cash floor...")
+    logger.info("  [3/10] Cash floor...")
     if cash_pct < cash_floor:
         # This used to end "A buy bypassed the cash floor guardrail." That was
         # true and is not any more: the floor lived only in
@@ -333,7 +367,7 @@ def run_reconciliation() -> dict:
         logger.info(f"    ✓ Cash {cash_pct*100:.1f}% ≥ {cash_floor*100:.0f}% floor")
 
     # ── CHECK 2: Position count ────────────────────────────────────────────
-    logger.info("  [4/9] Position count...")
+    logger.info("  [4/10] Position count...")
     # The ETF pod's longs may occupy up to risk_gate.POD_ETF_SLOTS slots above
     # the cap (2026-11-19). The reconciler allows exactly those and no more, so
     # it and the gate keep one idea of the limit rather than this check
@@ -357,8 +391,8 @@ def run_reconciliation() -> dict:
                     + (f" (+{_pod_extra} ETF-pod)" if _pod_extra else ""))
 
     # ── CHECK 3 & 4: Per-position compliance ──────────────────────────────
-    logger.info("  [5/9] Stop-loss compliance...")
-    logger.info("  [6/9] Position size compliance...")
+    logger.info("  [5/10] Stop-loss compliance...")
+    logger.info("  [6/10] Position size compliance...")
     if positions is not None and not positions.empty:
         evaluated, unevaluable = 0, []
         for _, pos in positions.iterrows():
@@ -416,7 +450,7 @@ def run_reconciliation() -> dict:
         logger.info("    ✓ No open positions")
 
     # ── CHECK 5: CRO CRITICAL buy compliance ──────────────────────────────
-    logger.info("  [7/9] CRO CRITICAL buy compliance...")
+    logger.info("  [7/10] CRO CRITICAL buy compliance...")
     try:
         rb = _load_json("data/risk_bulletin.json")
         risk_level = rb.get("risk_level", "")
@@ -437,7 +471,7 @@ def run_reconciliation() -> dict:
                 today_start = now.replace(hour=0, minute=0, second=0, microsecond=0)
                 req = GetOrdersRequest(status=QueryOrderStatus.ALL, after=today_start)
                 orders = trader.client.get_orders(filter=req)
-                today_buys = [o for o in orders if str(o.side).lower() == "buy"]
+                today_buys = buy_orders(orders)
                 if today_buys:
                     tickers = [o.symbol for o in today_buys]
                     _flag(flags, "CRITICAL", "CRO_CRITICAL_BUY_VIOLATION",
@@ -455,7 +489,7 @@ def run_reconciliation() -> dict:
         skipped.append("CRO_BUY_FREEZE")
 
     # ── CHECK 6: Unexecuted IMMEDIATE board decisions ──────────────────────
-    logger.info("  [8/9] IMMEDIATE board decision execution...")
+    logger.info("  [8/10] IMMEDIATE board decision execution...")
     try:
         # Check both regular and emergency board reports
         for board_path in ["data/board_meeting_active.json", "data/emergency_board_report.json"]:
@@ -530,7 +564,7 @@ def run_reconciliation() -> dict:
         skipped.append("BOARD_EXECUTION")
 
     # ── CHECK 7: P&L drift ─────────────────────────────────────────────────
-    logger.info("  [9/9] P&L drift (pipeline vs Alpaca)...")
+    logger.info("  [9/10] P&L drift (pipeline vs Alpaca)...")
     try:
         state = _load_json("data/state.json")
         starting_capital = 100000.0  # from config — hardcoded for independence
@@ -560,6 +594,46 @@ def run_reconciliation() -> dict:
     except Exception as e:
         logger.warning(f"    P&L drift check error: {e}")
         skipped.append("PNL_DRIFT")
+
+    # ── CHECK 8: Chairman freeze held at the broker ───────────────────────
+    logger.info("  [10/10] Chairman freeze held at the broker...")
+    try:
+        import risk_gate as _rg_fz
+        _fz = _rg_fz.pause_state()
+        if _fz and _fz.get("freeze"):
+            from alpaca.trading.requests import GetOrdersRequest
+            from alpaca.trading.enums import QueryOrderStatus
+            import scoreboard as _sb
+            today_start = now.replace(hour=0, minute=0, second=0, microsecond=0)
+            _orders = trader.client.get_orders(filter=GetOrdersRequest(
+                status=QueryOrderStatus.ALL, after=today_start, limit=500))
+            _bq = {}
+            if positions is not None and not positions.empty:
+                _bq = {str(t).upper(): float(q)
+                       for t, q in zip(positions["ticker"], positions["qty"])}
+            _team, _src, _fem = _sb.attribution_inputs()
+
+            def _book(o):
+                oid, coid = str(getattr(o, "id", "")), str(getattr(o, "client_order_id", "") or "")
+                return _sb.book_of(oid, coid, getattr(o, "symbol", ""),
+                                   ledger_team=_team.get(oid) or _team.get(coid),
+                                   buy_log_source=_src.get(oid), fe_manual_symbols=_fem)
+            _bad = freeze_violations(_orders, _bq, _book)
+            if _bad:
+                _flag(flags, "CRITICAL", "CHAIRMAN_FREEZE_BUY",
+                      f"A Chairman freeze is in force ({str(_fz.get('reason', ''))[:80]}) "
+                      f"but {len(_bad)} non-First-Eagle buy order(s) reached the broker "
+                      f"today: " + ", ".join(
+                          f"{o.symbol} ({getattr(o, 'client_order_id', '') or 'no stamp'})"
+                          for o in _bad[:5]) + ". The freeze gate let them through.")
+            else:
+                logger.info(f"    ✓ Freeze in force; {len(buy_orders(_orders))} buy order(s) "
+                            f"today, none outside First Eagle or a short cover")
+        else:
+            logger.info("    ✓ No Chairman freeze in force")
+    except Exception as e:
+        logger.warning(f"    Chairman freeze check error: {e}")
+        skipped.append("CHAIRMAN_FREEZE")
 
     # ── Write report ──────────────────────────────────────────────────────
     # SORT BEFORE ANYTHING SLICES A PREFIX OFF THIS LIST. Three readers do:

@@ -1292,6 +1292,12 @@ class RDTeamLeader:
             )
         except Exception as e:
             logger.warning(f"  [R&D Leader] Research Team error: {e}")
+            # 2026-12-26: this was swallowed and the process exited 0, so on the
+            # Mac (launchd soft limit 256 fds, hit by agent 7 of 8) catch_up saw
+            # no report, counted the run as missed and reran it every 20 minutes
+            # (271 times in December). Record it so __main__ exits non-zero.
+            global RUN_FAILED
+            RUN_FAILED = f"research team: {e}"
 
         # Phase 2b: Earnings Prediction Agent
         logger.info("  [R&D Leader] Running Earnings Prediction Agent...")
@@ -1520,7 +1526,26 @@ class RDTeamLeader:
 # Entry point
 # =============================================================================
 
+RUN_FAILED: Optional[str] = None
+
+
+def _raise_fd_limit(target: int = 8192) -> None:
+    """launchd starts jobs with a soft RLIMIT_NOFILE of 256 (the Mac's
+    `launchctl limit maxfiles`). A full run of 8 research agents needs more,
+    and every later file write then fails with Errno 24. Raise the soft limit
+    toward the hard one; never lower it."""
+    try:
+        import resource
+        soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
+        want = target if hard == resource.RLIM_INFINITY else min(target, hard)
+        if soft != resource.RLIM_INFINITY and soft < want:
+            resource.setrlimit(resource.RLIMIT_NOFILE, (want, hard))
+    except Exception as e:
+        logger.warning(f"Could not raise the open-file limit: {e}")
+
+
 if __name__ == "__main__":
+    _raise_fd_limit()
     # ── Single-instance guard ─────────────────────────────────────────────
     # macOS enforces kern.maxfilesperproc=10240 regardless of ulimit.
     # A stalled previous run (slow yfinance downloads) that overlaps with a
@@ -1569,6 +1594,9 @@ if __name__ == "__main__":
         scan_only = "--scan-only" in sys.argv
         leader = RDTeamLeader()
         leader.run(scan_only=scan_only)
+        if RUN_FAILED:
+            logger.error(f"R&D run FAILED: {RUN_FAILED}")
+            sys.exit(1)
     finally:
         fcntl.flock(_lock_fh, fcntl.LOCK_UN)
         _lock_fh.close()
