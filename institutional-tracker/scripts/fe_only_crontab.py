@@ -54,11 +54,19 @@ KEEP = {
     "liveness.py", "job_failure_monitor.py",
     "kalshi_scanner.py", "kalshi_calibration.py", "kalshi_board.py",  # one chained scan line
     "kalshi_pnl_history.py", "kalshi_report_publish.py",
+    # Jack, 2026-12-26 (card "Keep R&D's picks on"): R&D keeps making PAPER picks
+    # so frozen_team_scorecard.py can judge whether it has earned a reopening.
+    # Its daily runs stay; its every-30-min --triggered runs are cut (OFF_LINES).
+    # Its picks still cannot become buys: the freeze (risk_gate) blocks them.
+    "rd_team_leader.py",
 }
+
+# Lines cut even though their script is in KEEP (matched as a substring).
+OFF_LINES = ("rd_team_leader.py --triggered",)
 
 OFF = {
     # frozen teams' research and boards
-    "rd_team_leader.py", "rd_market_event_monitor.py", "rd_price_theory_agent.py",
+    "rd_market_event_monitor.py", "rd_price_theory_agent.py",
     "rd_pod_board.py", "ml_rd_bridge_agent.py", "ml_pod_board.py", "ml_research_team_leader.py",
     "etf_research_agent.py", "etf_pod_board.py", "fi_pipeline.py", "fi_risk_monitor.py",
     "fi_position_monitor.py", "fi_cit_agent.py", "tech_short_pod.py",
@@ -113,7 +121,8 @@ def plan(text: str, step: str):
         for n in names:
             if n not in KEEP and n not in OFF:
                 unknown.add(n)
-        if step == "cut" and names and all(n in OFF for n in names):
+        if step == "cut" and names and (all(n in OFF for n in names)
+                                        or any(o in ln for o in OFF_LINES)):
             out.append(MARKER + ln)
             changes.append(("off", ln))
         else:

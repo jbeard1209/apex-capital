@@ -40816,6 +40816,18 @@ class TestFirstEagleOnlyCrontabCut(unittest.TestCase):
         self.assertEqual(st["cut_but_on"], [])
         self.assertEqual(st["kept_but_off"], [])
 
+    def test_rd_keeps_its_daily_paper_picks_but_not_the_30_minute_runs(self):
+        # Jack 2026-12-26 card: keep R&D's picks on so the frozen-team scorecard
+        # can judge it. Daily rd_team_leader lines stay; --triggered lines go.
+        new, _c, _u = self.t.plan(self.snap, "cut")
+        rd = [l for l in new.splitlines() if "rd_team_leader.py" in l
+              and (self.t.is_job(l) or l.startswith(self.t.MARKER))]
+        self.assertTrue(any(l.startswith(self.t.MARKER) for l in rd if "--triggered" in l))
+        self.assertTrue(all(l.startswith(self.t.MARKER) for l in rd if "--triggered" in l))
+        daily = [l for l in rd if "--triggered" not in l and self.t.is_job(l)]
+        self.assertGreaterEqual(len(daily), 2, "R&D's daily paper-pick runs must stay on")
+        self.assertIn("rd_ml_history.json", Path("frozen_team_scorecard.py").read_text())
+
     def test_unknown_script_stops_the_cut(self):
         _n, _c, unknown = self.t.plan(self.snap + "0 1 * * * python3 brand_new_job.py\n", "cut")
         self.assertIn("brand_new_job.py", unknown)
