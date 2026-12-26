@@ -298,16 +298,29 @@ def _pod_unspent(pod_state: dict) -> float:
 # Scoring helper (shared across board members)
 # ---------------------------------------------------------------------------
 
-def _momentum_score(etf_entry: dict) -> float:
+def _momentum_score(etf_entry: dict) -> Optional[float]:
     """
     Momentum score formula (consistent with pod_macro_agent):
       score = (ret_1m * 0.4) + (ret_3m * 0.3) + (pct_from_50ma * 0.2) - (volatility_20d * 0.1)
     """
-    r1m  = etf_entry.get("price_return_1m", 0.0)
-    r3m  = etf_entry.get("price_return_3m", 0.0)
-    p50  = etf_entry.get("pct_from_50ma", 0.0)
-    vol  = etf_entry.get("volatility_20d", 0.0)
+    # 2026-12-23: a None 1-month return crashed the whole 08:45Z board run
+    # (TypeError on None * 0.4). A missing input now means "can't score this
+    # ETF" (None), never a silent 0.0 that would rank it as neutral momentum.
+    vals = [_finite(etf_entry.get(k, 0.0)) for k in
+            ("price_return_1m", "price_return_3m", "pct_from_50ma", "volatility_20d")]
+    if any(v is None for v in vals):
+        return None
+    r1m, r3m, p50, vol = vals
     return round((r1m * 0.4) + (r3m * 0.3) + (p50 * 0.2) - (vol * 0.1), 4)
+
+
+def _finite(v) -> Optional[float]:
+    """float(v) if it is a real finite number, else None (None, NaN, inf, junk)."""
+    try:
+        f = float(v)
+    except (TypeError, ValueError):
+        return None
+    return f if math.isfinite(f) else None
 
 
 # ---------------------------------------------------------------------------
@@ -371,6 +384,9 @@ def _etf_investment_director(brief: dict) -> dict:
         if entry is None:
             continue
         score = _momentum_score(entry)
+        if score is None:
+            log.warning("Director: %s skipped — missing/NaN momentum inputs", etf)
+            continue
         scored.append((etf, score, entry))
 
     scored.sort(key=lambda x: x[1], reverse=True)
@@ -679,6 +695,7 @@ def _etf_strategist(brief: dict, proposed_etfs: List[str], risk_flags: List[str]
     else:
         # Check if one ETF has significantly better momentum (>3pt gap)
         scores = {e: _momentum_score(etfs.get(e, {})) for e in proposed_etfs}
+        scores = {e: v for e, v in scores.items() if v is not None}
         sorted_scores = sorted(scores.values(), reverse=True)
         if len(sorted_scores) >= 2 and (sorted_scores[0] - sorted_scores[1]) > 3.0:
             top_etf = max(scores, key=lambda x: scores[x])
@@ -1044,9 +1061,11 @@ def _generate_orders(
 
     for ticker in sorted(to_buy):
         entry = etfs_data.get(ticker, {})
-        price = entry.get("current_price", 0.0)
-        if price <= 0:
-            log.warning("BUY skipped for %s — no valid price (%.2f)", ticker, price)
+        # 2026-12-23: the 05:45Z run approved XLK/XLE/XLF, then crashed on
+        # math.floor(size / NaN): `NaN <= 0` is False, so this guard let NaN through.
+        price = _finite(entry.get("current_price")) or 0.0
+        if price <= 0 or not math.isfinite(position_size):
+            log.warning("BUY skipped for %s — no valid price (%s)", ticker, entry.get("current_price"))
             orders.append({
                 "action": "BUY",
                 "ticker": ticker,
@@ -1084,9 +1103,9 @@ def _generate_orders(
             "price": round(price, 2),
             "dollar_value": dollar_value,
             "reason": (
-                f"{ticker} added to rotation. momentum_score={momentum:.2f}, "
-                f"ret_1m={entry.get('price_return_1m', 0):.1f}%, "
-                f"RSI={entry.get('rsi_14', 0):.1f}, "
+                f"{ticker} added to rotation. momentum_score={_fmt1(momentum, '.2f')}, "
+                f"ret_1m={_fmt1(entry.get('price_return_1m'))}%, "
+                f"RSI={_fmt1(entry.get('rsi_14'))}, "
                 f"trend={entry.get('trend', 'unknown')}."
             ),
         })
@@ -1103,6 +1122,11 @@ def _generate_orders(
 # ---------------------------------------------------------------------------
 # Atomic write helpers
 # ---------------------------------------------------------------------------
+
+def _fmt1(v, spec: str = ".1f") -> str:
+    f = _finite(v)
+    return "n/a" if f is None else format(f, spec)
+
 
 def _write_json(path: Path, data: dict) -> None:
     # A FIXED ".json.tmp" path is shared by every concurrent writer, and

@@ -42,6 +42,14 @@ GMAIL_APP_PASSWORD = _require_env("GMAIL_APP_PASSWORD")
 # --- TRADING PARAMETERS ---
 STARTING_CAPITAL       = 100000.00    # USD — paper trading starting balance
 MAX_POSITION_SIZE_PCT  = 0.07         # Max 7% of portfolio per position (board directive: reduced from 12% — concentration risk)
+# First Eagle (2026-12-26). FE_POSITION_CAP_PCT: Jack's card "10% per company";
+# applies only to orders fe_executor places inside attributing("pod_fe").
+FE_POSITION_CAP_PCT    = 0.10
+FE_HARD_STOP           = 0.25         # First Eagle's own stop (fe_executor.HARD_STOP)
+# FE holdings follow only First Eagle's own exits (fe_holdings.py). Jack said
+# yes 2026-12-26; even then only while fe_executor --exits checks in this often.
+FE_OWN_EXITS_ENABLED   = True    # Jack, 2026-12-26 19:12Z: yes
+FE_EXITS_HEARTBEAT_HOURS = 26
 
 # Single-name cap BY TYPE, enforced at risk_gate (Jack, 2026-12-23: "Type caps:
 # 7 / 10 / 8%"). Stocks use MAX_POSITION_SIZE_PCT above (via the reconciler
@@ -63,6 +71,16 @@ ETF_SYMBOLS = frozenset({
 })
 MIN_INSTITUTIONS_SIGNAL = 2           # Minimum institutions buying same stock to trigger buy
 STOP_LOSS_PCT          = 0.07         # 7% stop loss per position
+# Resting GTC stop at the broker for every holding (broker_stops.py), so a
+# stock still gets sold if every host is down. Wider than STOP_LOSS_PCT on
+# purpose: while the VM runs, the code's -7% exit fires first. Jack chose
+# "Yes, at 15% below cost" 2026-12-26 (open-bugs A5). False = rollback.
+BROKER_STOPS_ENABLED   = True
+BROKER_STOP_PCT        = 0.15
+# Pods whose holdings get NO broker stop, so First Eagle's own exits (25% hard
+# stop + thesis breaks) can win. EMPTY until Jack approves FE skipping the
+# account-wide stops (asked 2026-12-26, unanswered): every holding gets a stop.
+BROKER_STOP_EXEMPT_PODS = ()
 TAKE_PROFIT_PCT        = 0.20         # 20% take profit per position
 MAX_OPEN_POSITIONS     = 20           # Max simultaneous open positions
                                       # TRIAL 2026-07-27 → review 2026-08-17: raised 15→20.
@@ -151,7 +169,7 @@ STOCK_UNIVERSE = [
     "BAC",  "AVGO", "MRK",   "CVX",  "LLY",  "ABBV", "COST", "PEP",
     "KO",   "TMO",  "CSCO",  "MCD",  "WMT",  "DIS",  "CRM",  "ADBE",
     "NFLX", "AMD",  "INTC",  "QCOM", "TXN",  "HON",  "UPS",  "CAT",
-    "GS",   "MS",   "BLK",   "SPGI", "CB",   "MMC",  "AXP",  "C",
+    "GS",   "MS",   "BLK",   "SPGI", "CB",   "MRSH", "AXP",  "C",
 ]
 
 # --- LONG-SHORT STRATEGY SETTINGS ---

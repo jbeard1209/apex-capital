@@ -69,6 +69,9 @@ _LIVE_STATE = (
     ("signoff_ledger", "LEDGER_PATH", "signoff_ledger.json"),
     ("signoff_ledger", "SHADOW_LOG_PATH", "signoff_shadow_log.json"),
     ("fi_credit_monitor", "CACHE_PATH", "fi_credit_conditions.json"),
+    # H8 (2026-12-26): execute_decision logs every fill, so a buy-path test
+    # wrote ZZFAKE rows into the VM's live execution_quality.json.
+    ("manager_agent", "EXECUTION_QUALITY_LOG", "execution_quality.json"),
 )
 _REAL_LIVE_STATE = []
 
@@ -87,6 +90,13 @@ def setUpModule():
         fake = Path(_DISPATCH_SANDBOX.name) / "live_state" / fname
         fake.parent.mkdir(exist_ok=True)
         setattr(mod, attr, fake if isinstance(real, Path) else str(fake))
+    # F19: the credit monitor reads spreads from FRED. No test may measure the
+    # real market, so the module default is a dead feed; a test that needs
+    # readings patches _fred_latest itself.
+    import fi_credit_monitor
+    _REAL_LIVE_STATE.append((fi_credit_monitor, "_fred_latest",
+                             fi_credit_monitor._fred_latest))
+    fi_credit_monitor._fred_latest = lambda series_id: (None, None)
 
 
 def tearDownModule():
@@ -1992,6 +2002,77 @@ class TestBigBackupsAreCompressedAndRestorable(unittest.TestCase):
         import backup_data as bd
         self.assertIn("slow_gate_logs", bd.EXCLUDE_PATTERNS)
         self.assertGreaterEqual(bd.GZIP_MIN_BYTES, 1 << 20)
+
+
+class TestTheSuiteNeverWritesLiveExecutionQuality(unittest.TestCase):
+    """H8 (2026-12-26): the VM's execution_quality.json held ZZFAKE /
+    zz-fake-order-1 rows from Nov 14 to Dec 26: the buy-path test ran in the
+    live tree and execute_decision logged its fill there."""
+
+    def test_the_log_path_points_into_the_sandbox(self):
+        import manager_agent
+        self.assertIn(_DISPATCH_SANDBOX.name, str(manager_agent.EXECUTION_QUALITY_LOG))
+
+
+class TestARepeatAlarmUpdatesItsOpenRow(unittest.TestCase):
+    """2026-12-26 (VM read): liveness:pod_orders was STALE every hour from Thu
+    12-24 21:07Z ("last outcome 73 h ago") to Fri 23:07Z, and every one was
+    dropped by submit()'s bare `continue` because a November row with the same
+    key ("ran but did 0 of 1") was still open. The Chairman's row described a
+    different failure, said times_seen=1, and had no date. A repeat must leave
+    a trace on the open row: count, last seen, and the latest wording."""
+
+    def _q(self, d):
+        return os.path.join(d, "chairman_action_required.json")
+
+    def test_a_repeat_bumps_count_date_and_latest_text(self):
+        import chairman_queue
+        with tempfile.TemporaryDirectory() as d:
+            p = self._q(d)
+            chairman_queue.submit([{"severity": "HIGH", "status": "awaiting_chairman",
+                                    "dedup_key": "liveness:pod_orders",
+                                    "description": "LIVENESS: pod_orders -- ran but did 0 of 1"}],
+                                  "liveness", path=p)
+            added, sup = chairman_queue.submit(
+                [{"severity": "HIGH", "status": "awaiting_chairman",
+                  "dedup_key": "liveness:pod_orders",
+                  "description": "LIVENESS: pod_orders -- last outcome 73.0 h ago (limit 72 h)"}],
+                "liveness", path=p)
+            self.assertEqual((added, sup), (0, 1))
+            rows = json.load(open(p))
+            self.assertEqual(len(rows), 1)
+            r = rows[0]
+            self.assertEqual(r["description"], "LIVENESS: pod_orders -- ran but did 0 of 1",
+                             "first text kept: other tools key on it")
+            self.assertEqual(r["times_seen"], 2)
+            self.assertIn("73.0 h ago", r["latest_description"])
+            self.assertTrue(r["last_seen"])
+
+    def test_the_count_stops_below_the_sync_sanitiser_ceiling(self):
+        import chairman_queue, chairman_queue_sync as cqs
+        with tempfile.TemporaryDirectory() as d:
+            p = self._q(d)
+            row = {"severity": "HIGH", "status": "awaiting_chairman", "source": "liveness",
+                   "dedup_key": "liveness:x", "description": "x",
+                   "times_seen": cqs.TIMES_SEEN_CEILING}
+            json.dump([row], open(p, "w"))
+            chairman_queue.submit([dict(row, times_seen=1)], "liveness", path=p)
+            self.assertEqual(json.load(open(p))[0]["times_seen"], cqs.TIMES_SEEN_CEILING)
+
+    def test_the_two_ceilings_agree(self):
+        import chairman_queue, chairman_queue_sync as cqs
+        self.assertEqual(chairman_queue._TIMES_SEEN_CEILING, cqs.TIMES_SEEN_CEILING)
+
+    def test_a_closed_row_does_not_swallow_a_new_alarm(self):
+        import chairman_queue
+        with tempfile.TemporaryDirectory() as d:
+            p = self._q(d)
+            json.dump([{"severity": "HIGH", "status": "resolved", "source": "liveness",
+                        "dedup_key": "liveness:x", "description": "old"}], open(p, "w"))
+            added, _ = chairman_queue.submit(
+                [{"severity": "HIGH", "status": "awaiting_chairman",
+                  "dedup_key": "liveness:x", "description": "new"}], "liveness", path=p)
+            self.assertEqual(added, 1)
 
 
 class TestChairmanQueueDedup(unittest.TestCase):
@@ -6359,6 +6440,181 @@ class TestAnUnfilledOrderIsNotAnAbsentPosition(unittest.TestCase):
         i = src.index("[CANARY RED] Checking SH")
         self.assertIn("open_buys", src[i:i + 2500],
                       "the SH hedge still checks only filled positions")
+
+
+class TestAStalePriceCacheIsNotACachedPrice(unittest.TestCase):
+    """2026-12-23: after the real price backfill, PEP and CB still had no
+    December features. data/price_cache.pkl held PEP only to 2026-06-09 and CB
+    to 2026-06-11, and both price_feature_backfill.py and
+    historical_label_builder_fast.py downloaded only tickers ABSENT from the
+    cache, so a present-but-old series was trusted and every later row was
+    skipped without a log line. 405 of 4,050 cached tickers ended before
+    December. "In the cache" has to mean "in the cache through the date we
+    need", not "in the cache at all"."""
+
+    def _series(self, last):
+        import pandas as pd
+        idx = pd.bdate_range(end=last, periods=300)
+        return pd.Series(range(300), index=idx, dtype=float)
+
+    def test_an_old_series_needs_a_refresh(self):
+        from predictive_model.price_features import needs_refresh
+        import pandas as pd
+        need = pd.Timestamp("2026-12-22")
+        self.assertTrue(needs_refresh(self._series("2026-06-09"), need),
+                        "a series ending in June cannot price a December row")
+        self.assertFalse(needs_refresh(self._series("2026-12-21"), need),
+                         "one day behind is within slop (yesterday's close)")
+        self.assertTrue(needs_refresh(None, need))
+        self.assertTrue(needs_refresh(self._series("2026-12-21").iloc[:0], need))
+
+    def test_a_tz_aware_series_compares_cleanly(self):
+        """yfinance returns America/New_York-stamped indexes."""
+        from predictive_model.price_features import needs_refresh
+        import pandas as pd
+        s = self._series("2026-12-21")
+        s.index = s.index.tz_localize("America/New_York")
+        self.assertFalse(needs_refresh(s, pd.Timestamp("2026-12-22")))
+
+    def test_the_backfill_redownloads_a_stale_ticker(self):
+        import price_feature_backfill as B
+        cache = {"PEP": self._series("2026-06-09"),
+                 "AAPL": self._series("2026-12-21")}
+        rows = {"PEP": [(1, "2026-12-22")], "AAPL": [(2, "2026-12-22")],
+                "NEW": [(3, "2026-12-22")]}
+        self.assertEqual(sorted(B.tickers_to_download(["PEP", "AAPL", "NEW"],
+                                                      cache, rows)),
+                         ["NEW", "PEP"])
+
+    def test_the_label_builder_uses_the_same_rule(self):
+        """Same cache file, same trap (historical_label_builder_fast.py:266).
+        AST, not grep: the call must exist in the function that decides what
+        to download."""
+        import ast
+        src = (Path(__file__).parent / "predictive_model" /
+               "historical_label_builder_fast.py").read_text()
+        calls = {getattr(n.func, "id", getattr(n.func, "attr", None))
+                 for n in ast.walk(ast.parse(src)) if isinstance(n, ast.Call)}
+        self.assertIn("needs_refresh", calls,
+                      "the label builder still trusts any cached series")
+
+
+class TestAMissingQuarterOfSnapshotsAlarms(unittest.TestCase):
+    """2026-12-23: the broad ~4,000-ticker snapshots for the Aug-2026 and
+    Nov-2026 13F quarters were never written (historical_label_builder_fast is
+    scheduled nowhere; last hand run May 13-17), and nothing alarmed.
+    date_continuity looked only 180 days back and the new 34-ticker daily rows
+    made every gap look like 3 days; it never counted tickers per date.
+    label_count_trend asked for 20-day labels on rows under 7 days old, which
+    cannot exist, so it was a WARNING every day that everyone learned to skip."""
+
+    def _db(self, rows):
+        conn = sqlite3.connect(":memory:")
+        conn.execute("CREATE TABLE pipeline_snapshots (snapshot_date TEXT, "
+                     "ticker TEXT, outcome_20d REAL)")
+        conn.executemany("INSERT INTO pipeline_snapshots VALUES (?,?,?)", rows)
+        return conn
+
+    def _broad(self, d, n=1500, label=None):
+        return [(d, f"T{i}", label) for i in range(n)]
+
+    def test_a_missing_broad_quarter_is_critical(self):
+        import ml_data_watchdog as W
+        from datetime import date as _d
+        rows = (self._broad("2026-02-14") + self._broad("2026-05-15")
+                + [(f"2026-12-{x:02d}", f"S{i}", None)
+                   for x in range(1, 23) for i in range(34)])
+        r = W.check_quarterly_universe(self._db(rows), today=_d(2026, 12, 23))
+        self.assertEqual(r["status"], "CRITICAL", r["detail"])
+        self.assertIn("2026-08", r["detail"])
+        self.assertIn("2026-11", r["detail"])
+
+    def test_every_quarter_present_is_ok_and_says_how_many(self):
+        import ml_data_watchdog as W
+        from datetime import date as _d
+        rows = sum((self._broad(d) for d in
+                    ("2026-02-14", "2026-05-15", "2026-08-14", "2026-11-16")), [])
+        r = W.check_quarterly_universe(self._db(rows), today=_d(2026, 12, 23))
+        self.assertEqual(r["status"], "OK", r["detail"])
+        self.assertRegex(r["detail"], r"\b[1-9]\d* quarter", "a pass must carry n_examined")
+
+    def test_a_thin_daily_universe_does_not_count_as_a_quarter(self):
+        import ml_data_watchdog as W
+        from datetime import date as _d
+        rows = (self._broad("2026-08-14", n=34) + self._broad("2026-02-14")
+                + self._broad("2026-05-15") + self._broad("2026-11-16"))
+        r = W.check_quarterly_universe(self._db(rows), today=_d(2026, 12, 23))
+        self.assertEqual(r["status"], "CRITICAL")
+        self.assertIn("2026-08", r["detail"])
+
+    def test_label_trend_judges_rows_old_enough_to_have_a_label(self):
+        import ml_data_watchdog as W
+        from datetime import date as _d, timedelta as _td
+        today = _d.today()
+        fresh  = (today - _td(days=3)).isoformat()
+        mature = (today - _td(days=40)).isoformat()
+        # Fresh rows unlabelled is normal: must not warn on that alone.
+        ok = W.check_label_count_trend(self._db(
+            [(fresh, "A", None), (mature, "A", 0.01)]))
+        self.assertEqual(ok["status"], "OK", ok["detail"])
+        # Matured rows with no label at all: the labeller has stopped.
+        bad = W.check_label_count_trend(self._db(
+            [(fresh, "A", None), (mature, "A", None), (mature, "B", None)]))
+        self.assertEqual(bad["status"], "CRITICAL", bad["detail"])
+
+
+class TestMissingPriceHistoryIsNotABuyReason(unittest.TestCase):
+    """2026-12-23 (found by the Skeena-process test): the Dec 22 research
+    report gave picks such as AMGN "RSI 50 — momentum sweet spot" with empty
+    50/200-day figures; 58 of 586 December picks. When the price download
+    failed, _momentum returned a placeholder RSI of 50.0 and trend "unknown",
+    _conviction scored that 50 as a sweet-spot point, the thesis printed it as
+    a reason, and the tie-break sort put a missing RSI FIRST (it ranked 99
+    under reverse=True). PR 107 did not touch this path."""
+
+    def _agent(self):
+        import research_team as R
+        a = R.SectorResearchAgent({"agent_id": "t", "sector_name": "Health",
+                                   "description": "", "watchlist": ["AMGN"]})
+        a._fundamentals = lambda t: {"short_name": t, "current_price": 300.0}
+        a._fetch = lambda t: None            # the price download failed
+        return a
+
+    def test_no_history_earns_no_momentum_point_and_no_sweet_spot(self):
+        a = self._agent()
+        mom = a._momentum(None)
+        self.assertIsNone(mom["rsi_14"], "a missing RSI is not a neutral 50")
+        self.assertEqual(a._conviction(mom, {}), 1, "nothing measured, minimum score")
+        pick = a._analyse_ticker("AMGN")
+        if pick:
+            text = " ".join(pick.get("reasons", [])) + pick.get("thesis", "")
+            self.assertNotIn("sweet spot", text)
+            self.assertIn("no price history", text.lower())
+
+    def test_a_missing_rsi_sorts_last_not_first(self):
+        import research_team as R
+        a = self._agent()
+        known = {"ticker": "X", "conviction": 1,
+                 "momentum": {"rsi_14": 80.0}}
+        unknown = {"ticker": "Y", "conviction": 1, "momentum": {"rsi_14": None}}
+        ranked = sorted([unknown, known], key=R._pick_sort_key, reverse=True)
+        self.assertEqual(ranked[0]["ticker"], "X")
+
+    def test_reports_print_a_missing_rsi(self):
+        import research_team as R
+        self.assertEqual(R.fmt_rsi(None).strip(), "n/a")
+        self.assertEqual(R.fmt_rsi(55.04).strip(), "55.0")
+
+
+class TestMarshMcLennanIsMRSH(unittest.TestCase):
+    """Marsh & McLennan now trades as MRSH; Yahoo returns nothing for MMC
+    ("possibly delisted"), so every daily MMC row lost its price features."""
+
+    def test_no_universe_names_the_dead_ticker(self):
+        import config, signal_engine
+        self.assertNotIn("MMC", config.STOCK_UNIVERSE)
+        self.assertIn("MRSH", config.STOCK_UNIVERSE)
+        self.assertEqual(signal_engine.CUSIP_TO_TICKER.get("571748102"), "MRSH")
 
 
 class TestLiveSnapshotsCarryPriceFeatures(unittest.TestCase):
@@ -25682,6 +25938,57 @@ class TestStalenessIsPricedInFires(unittest.TestCase):
                       "argv must be whitelisted, not blacklisted: an unknown "
                       "flag has to land in DRY_RUN, not in live trading")
 
+    def test_a_dry_run_starts_no_recovery_job(self):
+        """2026-12-23: `deputy_monitor.py --help` (an unknown flag, so a dry run)
+        on the VM found capital_efficiency_report.json stale and RAN
+        capital_efficiency_agent.py, which rewrote the report. The dry run
+        silenced the monitor's own post and report but not the job it started.
+        The hand-kept list above never named _check_stale_agents, so the test
+        passed while the gap stood."""
+        import deputy_monitor as D
+        from unittest import mock
+        data_file = next(f for f in D._STALE_THRESHOLDS_H
+                         if D._RECOVERY_SCRIPTS.get(f))
+        calls = []
+        with mock.patch.object(D, "DRY_RUN", True), \
+             mock.patch.object(D, "_STALE_THRESHOLDS_H", {data_file: 1}), \
+             mock.patch.object(D, "_output_age_h", return_value=float("inf")), \
+             mock.patch.object(D, "_schedule_verdict", return_value={}), \
+             mock.patch.object(D.subprocess, "run",
+                               side_effect=lambda *a, **k: calls.append(a)):
+            actions, errors = [], []
+            D._check_stale_agents(actions, errors)
+        self.assertEqual(calls, [], "a dry run launched a recovery script")
+        self.assertTrue(any(a.get("status") == "DRY_RUN" for a in actions),
+                        "the dry run should still say what it would have run")
+
+    def test_every_function_that_acts_checks_dry_run(self):
+        """Derived from the side effects, not from a list someone remembers:
+        any function here that starts a process, writes a shared queue, or
+        sends an order must read DRY_RUN."""
+        import ast
+        src = open(os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                                "deputy_monitor.py")).read()
+        tree = ast.parse(src)
+        acts = {"run", "Popen", "submit_order", "submit_sell", "write",
+                "_upsert_chairman_row", "_save_alert_state"}
+        funcs = {f.name: f for f in ast.walk(tree)
+                 if isinstance(f, ast.FunctionDef)}
+        # Primitives that are only called from guarded sites.
+        primitives = {"_save_alert_state", "_upsert_chairman_row"}
+        offenders = []
+        for name, f in funcs.items():
+            if name in primitives or name == "run_deputy_monitor":
+                continue
+            called = {getattr(c.func, "attr", getattr(c.func, "id", None))
+                      for c in ast.walk(f) if isinstance(c, ast.Call)}
+            reads = any(isinstance(n, ast.Name) and n.id == "DRY_RUN"
+                        for n in ast.walk(f))
+            if called & acts and not reads:
+                offenders.append(f"{name} calls {sorted(called & acts)}")
+        self.assertEqual(offenders, [],
+                         "these act on the world without checking DRY_RUN")
+
 
 class TestAWakeIsNotAPipelineRun(unittest.TestCase):
     """wake_agent's --inbox-only contract, enforced instead of documented.
@@ -38435,6 +38742,52 @@ class TestKalshiCopytradeManagerCatchesWhatWentWrong(unittest.TestCase):
             self.assertIn("ARMED_BUT_PAPER", kinds)
             self.assertNotIn("COPIER_NOT_RUNNING", kinds)
 
+    def test_a_halt_jack_chose_does_not_page_him(self):
+        """2026-12-22 Jack chose "Stop Kalshi trading" and removed the arm
+        files; the manager then emailed CRITICAL "halted, delete the halt file
+        to resume" every 6 h (G5, >=24 in a week). Halted and not armed is
+        reported to the digest without resume advice; armed and halted still
+        pages."""
+        with tempfile.TemporaryDirectory() as td:
+            ct, km = self._sandbox(td)
+            ct.HALT_FILE.write_text(json.dumps({"reason": "3 order errors"}))
+            f, _, _ = km.check_health(now=datetime.now(timezone.utc), rows=[],
+                                      balance=10.0, market=lambda t: None,
+                                      fetch=lambda n: {"trades": []})
+            hit = [x for x in f if x["kind"].startswith("HALTED")]
+            self.assertEqual([(x["kind"], x["severity"]) for x in hit],
+                             [("HALTED_NOT_ARMED", "MEDIUM")])
+            self.assertNotIn("Delete", hit[0]["detail"])
+            ct.ARM_FILE.write_text(json.dumps({"env": "live", "armed": True}))
+            with patch.dict(os.environ, {"KALSHI_ENV": "shadow"}), \
+                 patch.object(kc_mod(), "_ensure_env_loaded", lambda: None):
+                f, _, _ = km.check_health(now=datetime.now(timezone.utc), rows=[],
+                                          balance=10.0, market=lambda t: None,
+                                          fetch=lambda n: {"trades": []})
+            self.assertIn(("HALTED", "CRITICAL"),
+                          [(x["kind"], x["severity"]) for x in f])
+
+    def test_weather_paper_under_the_chairman_stop_does_not_page(self):
+        import kalshi_weather_edge as wx
+        with tempfile.TemporaryDirectory() as td:
+            ct, km = self._sandbox(td)
+            saved = (wx.ARM_FILE, wx.AUTO_ARM_FILE, wx.STATE_FILE)
+            wx.ARM_FILE, wx.AUTO_ARM_FILE, wx.STATE_FILE = (Path(td) / "wa", Path(td) / "wauto",
+                                                            Path(td) / "ws")
+            self.addCleanup(lambda: setattr(wx, "ARM_FILE", saved[0]) or
+                            setattr(wx, "AUTO_ARM_FILE", saved[1]) or
+                            setattr(wx, "STATE_FILE", saved[2]))
+            wx.AUTO_ARM_FILE.write_text(json.dumps({"decision": "armed"}))
+            wx.STATE_FILE.write_text(json.dumps({"last_run": datetime.now(timezone.utc).isoformat()}))
+            with patch.object(wx, "load_config", return_value={"auto_arm_enabled": True}):
+                ct.HALT_FILE.write_text(json.dumps({"reason": "loss breaker"}))
+                stopped = [x for x in wx.health() if x["kind"] == "WEATHER_ARMED_BUT_PAPER"]
+                ct.HALT_FILE.unlink()
+                with patch.object(ct, "armed", return_value=(False, "KALSHI_ENV not live")):
+                    armed = [x for x in wx.health() if x["kind"] == "WEATHER_ARMED_BUT_PAPER"]
+            self.assertEqual([x["severity"] for x in stopped], ["MEDIUM"])
+            self.assertEqual([x["severity"] for x in armed], ["CRITICAL"])
+
     def test_following_nobody_is_reported_but_does_not_page(self):
         """2026-11-20: the scout now follows only proven, consistent records,
         and none may exist. Nobody to copy spends nothing; it is reported,
@@ -40683,6 +41036,309 @@ class TestKalshiWeatherEdgeIsSafeAndShared(unittest.TestCase):
         self.assertGreater(perf["all_time"]["total_usd"], 1.9)
 
 
+class TestTheEtfBoardSurvivesMissingPrices(unittest.TestCase):
+    """2026-12-23 VM, logs/etf_board_20261223.log: the 05:45Z run approved
+    XLK/XLE/XLF, then _generate_orders crashed on math.floor(size / NaN)
+    because `NaN <= 0` is False, so the "no valid price" guard let it through.
+    The 08:45Z run crashed one step earlier: _momentum_score multiplied a
+    None 1-month return. Both runs produced no orders and no summary, every
+    run. A board with a missing input must skip that ETF and say so."""
+
+    def _brief(self, **etfs):
+        return {"etfs": etfs}
+
+    def test_a_none_return_gives_no_score_instead_of_a_crash(self):
+        import etf_pod_board as b
+        self.assertIsNone(b._momentum_score({"price_return_1m": None,
+                                             "price_return_3m": 2.0}))
+        self.assertIsNone(b._momentum_score({"price_return_1m": float("nan")}))
+        self.assertEqual(b._momentum_score({"price_return_1m": 1.0, "price_return_3m": 1.0,
+                                            "pct_from_50ma": 1.0, "volatility_20d": 1.0}), 0.8)
+
+    def test_the_director_skips_an_etf_it_cannot_score(self):
+        import etf_pod_board as b
+        etfs = {e: {"price_return_1m": 1.0, "price_return_3m": 1.0, "pct_from_50ma": 1.0,
+                    "volatility_20d": 1.0} for e in b.ETF_UNIVERSE[:4]}
+        etfs[b.ETF_UNIVERSE[0]]["price_return_1m"] = None
+        with patch.object(b, "_etf_llm_vote", return_value=("", "")):
+            out = b._etf_investment_director({"etfs": etfs, "market": {}})
+        self.assertNotIn(b.ETF_UNIVERSE[0], out.get("etfs", out.get("recommended", [])))
+
+    def test_a_nan_price_is_skipped_not_floored(self):
+        import etf_pod_board as b
+        brief = self._brief(XLK={"current_price": float("nan")},
+                            XLE={"current_price": None},
+                            XLF={"current_price": 50.0, "price_return_1m": None, "rsi_14": None})
+        with patch.object(b, "_pod_unspent", return_value=5091.0), \
+             patch.object(b, "_pod_budget", return_value=5091.0):
+            orders = b._generate_orders(["XLK", "XLE", "XLF"], {"positions": {}}, brief)
+        by = {o["ticker"]: o for o in orders}
+        self.assertTrue(by["XLK"].get("skipped"))
+        self.assertTrue(by["XLE"].get("skipped"))
+        self.assertEqual(by["XLF"]["qty"], 33)
+
+
+class TestTheVixCheckReadsTheColumnTheCacheWrites(unittest.TestCase):
+    """2026-12-23 VM data_quality_report.json: vix_sanity CRITICAL "vix_level
+    column not found in macro_cache.parquet" (and a CRITICAL email). The cache
+    is written by predictive_model/macro_features.py with one column per raw
+    ticker ("^VIX", "SPY", ...); "vix_level" is a derived feature name that
+    the cache has never held, so the check could only ever cry wolf."""
+
+    def _run(self, df):
+        import tempfile, ml_data_watchdog as w
+        with tempfile.TemporaryDirectory() as d:
+            p = Path(d) / "macro_cache.parquet"
+            df.to_parquet(p)
+            with patch.object(w, "MACRO_CACHE_PATH", p):
+                return w.check_vix_sanity()
+
+    def test_a_cache_in_the_producers_shape_passes(self):
+        import pandas as pd
+        r = self._run(pd.DataFrame({"^VIX": [14.2, 16.8, 15.1], "SPY": [600.0, 601.0, 602.0]}))
+        self.assertEqual(r["status"], "OK", r.get("detail"))
+
+    def test_an_absurd_vix_still_alarms(self):
+        import pandas as pd
+        r = self._run(pd.DataFrame({"^VIX": [14.2, 900.0]}))
+        self.assertEqual(r["status"], "CRITICAL")
+
+    def test_a_cache_with_no_vix_at_all_still_alarms(self):
+        import pandas as pd
+        r = self._run(pd.DataFrame({"SPY": [600.0]}))
+        self.assertEqual(r["status"], "CRITICAL")
+
+
+class TestAClosedTradeReachesThePerformanceLedger(unittest.TestCase):
+    """2026-12-23 mass-fix audit: main.py's manager-exit path calls
+    record_outcome(ticker=, outcome=, pnl_pct=, exit_reason=, agents=), but
+    record_outcome took only (ticker, outcome, pnl_pct). Every call raised
+    TypeError, swallowed at DEBUG, so data/performance_ledger.json had 0
+    outcomes ever and every agent's win rate read as no data."""
+
+    def test_the_call_main_py_makes_is_accepted_and_recorded(self):
+        import tempfile, performance_ledger as pl
+        with tempfile.TemporaryDirectory() as d:
+            path = os.path.join(d, "ledger.json")
+            with patch.object(pl, "LEDGER_PATH", path):
+                pl.record_pick("TechSectorAnalyst", "NVDA", 4.0, "BUY")
+                ok = pl.record_outcome(ticker="NVDA", outcome="WIN", pnl_pct=6.5,
+                                       exit_reason="SELL", agents=["rd_team"])
+                self.assertTrue(ok)
+                out = pl.get_recent_outcomes(5)
+        self.assertEqual(len(out), 1)
+        self.assertEqual(out[0]["exit_reason"], "SELL")
+        self.assertIn("TechSectorAnalyst", out[0]["agents"])
+        self.assertIn("rd_team", out[0]["agents"])
+
+    def test_the_source_still_gets_credit_when_its_pick_aged_out(self):
+        import tempfile, performance_ledger as pl
+        with tempfile.TemporaryDirectory() as d:
+            path = os.path.join(d, "ledger.json")
+            with patch.object(pl, "LEDGER_PATH", path):
+                pl.record_outcome(ticker="ABBV", outcome="LOSS", pnl_pct=-3.0,
+                                  exit_reason="SELL", agents=["pod1_rd"])
+                out = pl.get_recent_outcomes(5)
+        self.assertEqual(out[0]["agents"], ["pod1_rd"])
+        self.assertEqual(out[0]["picks_attributed"], 0)
+
+    def test_main_py_calls_it_with_keywords_it_accepts(self):
+        import ast, inspect, performance_ledger as pl
+        params = set(inspect.signature(pl.record_outcome).parameters)
+        tree = ast.parse(Path(__file__).with_name("main.py").read_text())
+        calls = [n for n in ast.walk(tree) if isinstance(n, ast.Call)
+                 and getattr(n.func, "id", "") == "_rec_outcome"]
+        self.assertTrue(calls)
+        for c in calls:
+            self.assertLessEqual({k.arg for k in c.keywords}, params)
+
+
+class TestHeldStocksKeepAStopAtTheBroker(unittest.TestCase):
+    """2026-12-24, open-bugs A5: every exit (the -7% stop, take-profit, the
+    60-day sale, canary's -8%) is code on the VM, so a VM outage means nothing
+    sells however far a stock falls. broker_stops.py keeps one GTC stop per
+    holding resting at Alpaca, wider than the code's stop so the code still
+    exits first. A resting stop reserves the shares, so order_ledger must free
+    them before any other exit or that exit is rejected."""
+
+    def _pos(self, sym, qty, entry, price):
+        return type("P", (), {"symbol": sym, "qty": str(qty),
+                              "avg_entry_price": str(entry), "current_price": str(price)})()
+
+    def _order(self, sym, qty, stop, side="sell", source="broker_stops", oid="o1"):
+        # A REAL stamp, as order_ledger writes it (F14: _clean strips "_", so a
+        # hand-built "apex-vm-broker_stops-..." fixture hid that no real stop matched).
+        import order_ledger
+        return type("O", (), {"id": oid, "symbol": sym, "qty": str(qty), "stop_price": str(stop),
+                              "side": side,
+                              "client_order_id": order_ledger.make_stamp(source)})()
+
+    def test_a_long_gets_a_sell_stop_below_entry_and_a_short_a_buy_stop_above(self):
+        import broker_stops as B
+        rows = {r["symbol"]: r for r in B.plan(
+            [self._pos("ABBV", 21, 200.0, 210.0), self._pos("INTC", -50, 20.0, 19.0)], [], 0.15)}
+        self.assertEqual((rows["ABBV"]["action"], rows["ABBV"]["side"], rows["ABBV"]["stop_price"],
+                          rows["ABBV"]["abs_qty"]), ("place", "sell", 170.0, 21.0))
+        self.assertEqual((rows["INTC"]["side"], rows["INTC"]["stop_price"], rows["INTC"]["abs_qty"]),
+                         ("buy", 23.0, 50.0))
+
+    def test_a_stop_already_through_the_market_is_not_placed(self):
+        import broker_stops as B
+        r = B.plan([self._pos("NEM", 10, 100.0, 80.0)], [], 0.15)[0]
+        self.assertEqual(r["action"], "skip")
+
+    def test_a_matching_stop_is_left_alone_and_a_stale_one_replaced(self):
+        import broker_stops as B
+        ok = B.plan([self._pos("ABBV", 21, 200.0, 210.0)], [self._order("ABBV", 21, 170.0)], 0.15)
+        self.assertEqual(ok[0]["action"], "ok")
+        trimmed = B.plan([self._pos("ABBV", 12, 200.0, 210.0)], [self._order("ABBV", 21, 170.0)], 0.15)
+        self.assertEqual(trimmed[0]["action"], "replace")
+        gone = B.plan([], [self._order("ABBV", 21, 170.0)], 0.15)
+        self.assertEqual(gone[0]["action"], "cancel")
+
+    def test_someone_elses_order_is_never_touched(self):
+        import broker_stops as B
+        rows = B.plan([], [self._order("ABBV", 21, 170.0, source="manager_agent")], 0.15)
+        self.assertEqual(rows, [])
+        c = MagicMock()
+        c.get_orders.return_value = [self._order("ABBV", 21, 170.0, source="manager_agent")]
+        self.assertEqual(B.release(c, "ABBV"), 0)
+        c.cancel_order_by_id.assert_not_called()
+
+    def test_release_cancels_only_our_stop(self):
+        import broker_stops as B
+        c = MagicMock()
+        c.get_orders.return_value = [self._order("ABBV", 21, 170.0, oid="mine"),
+                                     self._order("ABBV", 5, 1.0, source="canary_agent", oid="theirs")]
+        with patch("time.sleep"):
+            self.assertEqual(B.release(c, "ABBV"), 1)
+        c.cancel_order_by_id.assert_called_once_with("mine")
+
+    def _through_the_choke_point(self, side, src="main"):
+        import order_ledger as OL, risk_gate, single_writer, broker_stops
+        OL.install()
+        from alpaca.trading.client import TradingClient
+        req = type("R", (), {"symbol": "ABBV", "side": side, "qty": 21, "client_order_id": None})()
+        verdict = "ALLOW_EXIT" if side == "sell" else "ALLOW_WITHIN_LIMITS"
+        with patch.object(single_writer, "check", return_value=(True, "ALLOW_SHADOW", "")), \
+             patch.object(risk_gate, "snapshot", return_value={}), \
+             patch.object(risk_gate, "check", return_value=(True, verdict, "")), \
+             patch.object(risk_gate, "log"), patch.object(risk_gate, "reserve"), \
+             patch.object(risk_gate, "_order_cost", return_value=0.0), \
+             patch.object(OL, "_position_cap_gate"), \
+             patch.object(OL, "_caller_module", return_value=src), \
+             patch.object(broker_stops, "release") as rel:
+            try:
+                TradingClient.submit_order(object(), req)   # no real client: fails after the gate
+            except Exception:
+                pass
+        return rel
+
+    def test_an_exit_frees_the_reserved_shares_first(self):
+        self._through_the_choke_point("sell").assert_called_once()
+
+    def test_a_buy_or_the_stop_itself_releases_nothing(self):
+        self._through_the_choke_point("buy").assert_not_called()
+        import order_ledger
+        self._through_the_choke_point(
+            "sell", src=order_ledger._clean("broker_stops", 24)).assert_not_called()
+
+    def test_a_real_stamp_from_this_module_is_recognised(self):
+        """F14: make_stamp() from inside broker_stops.py must read as ours."""
+        import order_ledger, broker_stops as B
+        o = type("O", (), {"client_order_id": order_ledger.make_stamp("broker_stops")})()
+        self.assertTrue(B.is_ours(o))
+        self.assertEqual(order_ledger.parse_stamp(o.client_order_id)["source"], B.STAMP_SOURCE)
+
+    def test_a_replace_waits_for_the_cancel_before_placing(self):
+        import broker_stops as B
+        c = MagicMock()
+        c.get_all_positions.return_value = [self._pos("ABBV", 12, 200.0, 210.0)]
+        c.get_orders.return_value = [self._order("ABBV", 21, 170.0, oid="old")]
+        seq = []
+        c.cancel_order_by_id.side_effect = lambda oid: seq.append("cancel")
+        c.submit_order.side_effect = lambda r: seq.append("submit")
+        with patch.object(B, "_cfg", return_value=(True, 0.15)), \
+             patch.object(B, "exempt_symbols", return_value=set()), \
+             patch("time.sleep", side_effect=lambda s: seq.append("sleep")):
+            B.refresh(c, apply=True)
+        self.assertEqual(seq, ["cancel", "sleep", "submit"])
+
+    def test_a_code_exit_still_sells_when_our_stop_holds_the_shares(self):
+        """F1 (found by the unlisted-bugs thread): submit_sell sized from
+        qty_available, which a resting stop sets to 0, and returned None before
+        ever reaching order_ledger, so every code exit went silent."""
+        import pandas as pd, alpaca_trader, broker_stops
+        t = alpaca_trader.AlpacaTrader.__new__(alpaca_trader.AlpacaTrader)
+        t.client = MagicMock()
+        t._MarketOrderRequest = lambda **kw: type("R", (), kw)()
+        t._OrderSide = type("S", (), {"SELL": "sell", "BUY": "buy"})
+        t._TimeInForce = type("T", (), {"DAY": "day"})
+        held = pd.DataFrame([{"ticker": "CLOV", "qty": 100.0, "qty_available": 0.0}])
+        freed = pd.DataFrame([{"ticker": "CLOV", "qty": 100.0, "qty_available": 100.0}])
+        t.get_positions = MagicMock(side_effect=[held, freed])
+        t.client.submit_order.return_value = type("O", (), {"id": "x", "status": "new"})()
+        with patch.object(broker_stops, "release", return_value=1) as rel:
+            out = t.submit_sell("CLOV", reason="stop_loss")
+        rel.assert_called_once()
+        self.assertIsNotNone(out)
+        self.assertEqual(t.client.submit_order.call_args[0][0].qty, 100)
+
+    def test_shares_held_by_someone_elses_order_are_still_left_alone(self):
+        import pandas as pd, alpaca_trader, broker_stops
+        t = alpaca_trader.AlpacaTrader.__new__(alpaca_trader.AlpacaTrader)
+        t.client = MagicMock()
+        t.get_positions = MagicMock(return_value=pd.DataFrame(
+            [{"ticker": "CLOV", "qty": 100.0, "qty_available": 0.0}]))
+        with patch.object(broker_stops, "release", return_value=0):
+            self.assertIsNone(t.submit_sell("CLOV"))
+        t.client.submit_order.assert_not_called()
+
+    def test_no_holding_is_exempt_until_jack_approves(self):
+        """FE skipping the account-wide stops is not approved (2026-12-26), so
+        a First Eagle name gets the 15% stop like any other."""
+        import broker_stops as B, config, pod_ledger
+        self.assertEqual(tuple(config.BROKER_STOP_EXEMPT_PODS), ())
+        with patch.object(pod_ledger, "attribution_map",
+                          return_value={"MSCI": "pod_fe", "ABBV": "pod1_rd"}):
+            self.assertEqual(B.exempt_symbols(), set())
+
+    def test_an_exempt_pod_holding_gets_no_15pct_stop(self):
+        """Once a pod is exempted, its names get no stop and an existing stop
+        of ours on one is removed; other teams' names keep theirs."""
+        import broker_stops as B, config, pod_ledger
+        with patch.object(config, "BROKER_STOP_EXEMPT_PODS", ("pod_fe",)), \
+             patch.object(pod_ledger, "attribution_map",
+                          return_value={"MSCI": "pod_fe", "ABBV": "pod1_rd"}):
+            ex = B.exempt_symbols()
+        self.assertEqual(ex, {"MSCI"})
+        rows = {r["symbol"]: r for r in B.plan(
+            [self._pos("MSCI", 10, 500.0, 510.0), self._pos("ABBV", 21, 200.0, 210.0)],
+            [self._order("MSCI", 10, 425.0)], 0.15, exempt=ex)}
+        self.assertEqual(rows["MSCI"]["action"], "cancel")
+        self.assertEqual(rows["ABBV"]["action"], "place")
+
+    def test_it_runs_at_the_level_jack_chose(self):
+        """Jack, 2026-12-26: "Yes, at 15% below cost"."""
+        import config
+        self.assertTrue(config.BROKER_STOPS_ENABLED)
+        self.assertEqual(config.BROKER_STOP_PCT, 0.15)
+        self.assertGreater(config.BROKER_STOP_PCT, config.STOP_LOSS_PCT)
+
+    def test_a_stop_above_a_short_does_not_lock_up_cash(self):
+        import risk_gate
+        c = MagicMock()
+        ours = self._order("INTC", 77, 70.52, side="buy")
+        ours.filled_qty, ours.notional, ours.limit_price = "0", None, None
+        theirs = type("O", (), {"symbol": "SPY", "qty": "2", "side": "buy", "filled_qty": "0",
+                                "notional": None, "limit_price": "600",
+                                "client_order_id": "apex-vm-manager_agent-abc123abc123"})()
+        c.get_orders.return_value = [ours, theirs]
+        out = risk_gate._open_buys(c, {"INTC": {"price": 58.0}})
+        self.assertNotIn("INTC", out)
+        self.assertIn("SPY", out)
+
+
 class TestDailySnapshotsGetTheir20DayLabel(unittest.TestCase):
     """2026-12-26, open-bugs D4/D5: data_collector._fill_price_outcomes marked a
     snapshot outcome_filled=1 as soon as its 1-day price existed, with
@@ -41366,6 +42022,22 @@ class TestBackupsKeepHistoriesAndGoodSnapshots(unittest.TestCase):
         self.assertTrue(all((b / d / "_manifest.json").exists() for d in left))
 
 
+    def test_same_day_reruns_do_not_evict_older_days(self):
+        """G7. Three hand runs on Dec 25 evicted the dailies, so the oldest
+        backup was 25 h old. Keep the newest snapshot of each of the last
+        MAX_BACKUPS days, not the last MAX_BACKUPS runs."""
+        b = self.data / "backups"
+        b.mkdir()
+        for d in ("2026-12-23_030000", "2026-12-24_030000", "2026-12-25_030000",
+                  "2026-12-25_180000", "2026-12-25_190000"):
+            (b / d).mkdir(); (b / d / "_manifest.json").write_text("{}")
+        r = self.bd.run_backup(quiet=True)
+        left = sorted(d.name for d in b.iterdir())
+        self.assertEqual(len(left), 3, left)
+        self.assertIn("2026-12-24_030000", left)   # the older day survives
+        self.assertIn("2026-12-25_190000", left)   # newest of its day
+        self.assertIn(r["backup_timestamp"], left)
+
 class TestACrashedGateStillHoldsTheFreeze(unittest.TestCase):
     """F5. risk_gate.check catches every exception and returned
     ALLOW_UNVERIFIED, and its try covers the exit test and the pause test. So
@@ -41592,6 +42264,42 @@ class TestTheErrorFloodCountsErrorsNotVerdicts(unittest.TestCase):
         self.assertEqual(self._count(["12:00:00  ERROR  x -- boom"] * 60), 60)
 
 
+
+class TestAStopLossBreachEmailIsUrgent(unittest.TestCase):
+    """Reconciliation's CRITICAL email subject was a bare count, so the
+    STOP_LOSS_BREACH it reported missed email_buffer's "stop-loss breach"
+    urgent pattern and waited for the evening digest."""
+
+    def test_breach_goes_now_other_criticals_wait(self):
+        import reconciliation_check as rc
+        from email_buffer import _is_urgent
+        sl = {"severity": "CRITICAL", "check": "STOP_LOSS_BREACH"}
+        cro = {"severity": "CRITICAL", "check": "CRO_CRITICAL_BUY_VIOLATION"}
+        self.assertTrue(_is_urgent(rc.critical_alert_subject([sl, cro])))
+        self.assertFalse(_is_urgent(rc.critical_alert_subject([cro])))
+        self.assertIn("2 flag(s)", rc.critical_alert_subject([sl, cro]))
+
+    def test_premarket_breach_goes_before_the_open(self):
+        import premarket_check as pm
+        from email_buffer import _is_urgent
+        seen = []
+        rep = {"alerts": [{"severity": "CRITICAL", "category": "STOP_LOSS",
+                           "ticker": "CLX", "message": "x"}],
+               "overall_status": "CRITICAL",
+               "severity_counts": {"CRITICAL": 1, "HIGH": 0},
+               "vix": {"data_available": False}, "spy_proxy": {"data_available": False},
+               "portfolio_value": 94000.0, "n_positions": 14,
+               "generated_at": "2026-12-28T12:30:00"}
+        with patch("creative_agent.polish_email", side_effect=lambda h, *a, **k: h), \
+             patch("email_sender.send_daily_report",
+                   side_effect=lambda **k: seen.append(k["subject"]) or True):
+            pm._email_premarket_alerts(rep)
+        self.assertTrue(seen and _is_urgent(seen[0]), seen)
+
+    def test_the_email_uses_it(self):
+        src = (Path(__file__).parent / "reconciliation_check.py").read_text()
+        self.assertIn("subject = critical_alert_subject(flags)", src)
+
 if __name__ == "__main__":
     os.chdir(Path(__file__).parent)  # ensure relative paths resolve correctly
     # Load EVERY TestCase in this module.
@@ -41615,6 +42323,201 @@ if __name__ == "__main__":
     result = runner.run(suite)
     sys.exit(0 if result.wasSuccessful() else 1)
 
+
+class TestRDBreadthReadsTheScoresItWasGiven(unittest.TestCase):
+    """F18 (2026-12-26): the R&D ML snapshot read each assignment's
+    ``score_data``, but ``scan_and_assign`` stores the score under
+    ``momentum_data`` (``score_data`` only exists in ``all_scored``). Every
+    sector scored 0, so breadth was 0% and ``rd_macro_regime`` was -1 (BEAR)
+    on every run, and ml_regime_trainer learned from an all-BEAR label."""
+
+    def _assignment(self, score):
+        return {"sector_name": "S%d" % score, "sector_etf": "X",
+                "momentum_data": {"score": score, "trend": "bullish",
+                                  "rsi_14": 55.0, "ret_1m_pct": 2.0,
+                                  "ret_3m_pct": 4.0}}
+
+    def test_strong_sectors_count(self):
+        import rd_team_leader as rtl
+        rows, breadth, regime = rtl.sector_breadth([self._assignment(s)
+                                                    for s in (12, 11, 10, 9)])
+        self.assertEqual([r["score"] for r in rows], [12, 11, 10, 9])
+        self.assertEqual(breadth, 1.0)
+        self.assertEqual(regime, 1)
+
+    def test_weak_sectors_are_bear(self):
+        import rd_team_leader as rtl
+        _, breadth, regime = rtl.sector_breadth([self._assignment(s)
+                                                 for s in (1, 2, 3, 9)])
+        self.assertEqual(breadth, 0.25)
+        self.assertEqual(regime, -1)
+
+    def test_the_snapshot_uses_it(self):
+        src = open(os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                                "rd_team_leader.py")).read()
+        self.assertIn("sector_breadth(assignments)", src)
+
+
+class TestFICreditReadsRealSpreads(unittest.TestCase):
+    """F19 (2026-12-26): the FI credit monitor guessed spreads from ETF price
+    levels (HY = 350 + (79 - HYG) * 50bps) and the curve slope from a constant
+    (10yr - 5.3). On Dec 26 it said HY 481bps / IG 219bps / curve inverted
+    -0.27, regime WIDE with BUY signals; the published ICE BofA OAS (FRED) was
+    HY 355bps / IG 96bps and 10y-2y +0.17: NORMAL, no inversion. HYG is a
+    distributing ETF whose price drifts with rates and payouts, so its level is
+    not a spread. Spreads and slope now come from FRED; no reading is None."""
+
+    REAL = {"HYG": 76.55, "LQD": 108.4, "TLT": 86.0,
+            "IEF": 95.1, "SHY": 82.5, "^TNX": 5.03}
+
+    def _run(self, fred):
+        import fi_credit_monitor as m
+        patch_yfinance(self, dict(self.REAL))
+        saved = m._fred_latest
+        m._fred_latest = lambda sid: fred.get(sid, (None, None))
+        self.addCleanup(lambda: setattr(m, "_fred_latest", saved))
+        return m.run_credit_monitor(force_refresh=True)
+
+    def test_spreads_come_from_published_oas(self):
+        r = self._run({"BAMLH0A0HYM2": (3.55, "2026-12-23"),
+                       "BAMLC0A0CM": (0.96, "2026-12-23"),
+                       "T10Y2Y": (0.17, "2026-12-23")})
+        s = r["spreads"]
+        self.assertEqual(s["hy_spread_bps"], 355)
+        self.assertEqual(s["ig_spread_bps"], 96)
+        self.assertAlmostEqual(s["yield_curve_slope"], 0.17)
+        self.assertEqual(s["spread_regime"], "NORMAL")
+        types = {x["type"] for x in r["signals"]}
+        self.assertNotIn("INVERTED_CURVE", types)
+        self.assertNotIn("IG_OPPORTUNITY", types)
+        self.assertEqual(r["data_quality"], "LIVE")
+
+    def test_no_oas_is_unknown_not_an_etf_guess(self):
+        r = self._run({})
+        s = r["spreads"]
+        self.assertIsNone(s["hy_spread_bps"])
+        self.assertIsNone(s["ig_spread_bps"])
+        self.assertIsNone(s["yield_curve_slope"])
+        self.assertEqual(s["spread_regime"], "UNKNOWN")
+        self.assertEqual(r["data_quality"], "DEGRADED")
+
+    def test_a_stale_or_absurd_series_is_rejected(self):
+        import fi_credit_monitor as m
+        self.assertFalse(m._oas_plausible("BAMLH0A0HYM2", 0.0))
+        self.assertFalse(m._oas_plausible("BAMLH0A0HYM2", 99.0))
+        self.assertTrue(m._oas_plausible("BAMLH0A0HYM2", 3.55))
+        self.assertTrue(m._oas_plausible("T10Y2Y", -0.5))
+        self.assertTrue(m._fred_row_fresh("2026-12-23", today="2026-12-26"))
+        self.assertFalse(m._fred_row_fresh("2026-11-01", today="2026-12-26"))
+
+
+class TestTheMacGuardTrustsARunningVM(unittest.TestCase):
+    """G2 (2026-12-26). writer_silence_verdict returns HIGH when the writer
+    has been quiet and no other host traded after it: "a market closure cannot
+    be told apart from an outage from here. Verify the host directly." The Mac
+    guard treated that HIGH as CERTAIN and ran canary every 20 minutes as a
+    second exit path, because the freeze plus the holiday meant 51 h with no
+    orders, while GCP said the VM was RUNNING. GCP is the direct check the
+    verdict asks for: HIGH with the VM RUNNING stands down; CRITICAL (the
+    market was open and a buy would have been allowed) or a stopped VM still
+    arm."""
+
+    def _guard(self, state):
+        import catch_up, tempfile, json as _json
+        ran = []
+        with tempfile.TemporaryDirectory() as d:
+            f = Path(d) / "vm_state_monitor.json"
+            f.write_text(_json.dumps(state))
+            with patch.object(catch_up, "VM_STATE_FILE", f), \
+                    patch.object(catch_up, "EXIT_GUARD_STAMP", Path(d) / "stamp"), \
+                    patch.object(catch_up, "_run",
+                                 lambda job: ran.append(job["script"]) or (True, "")):
+                armed = catch_up._mac_exit_guard()
+        return armed, ran
+
+    def test_quiet_writer_on_a_running_vm_stands_down(self):
+        armed, ran = self._guard({"power": "PASS", "gcp_status": "RUNNING",
+                                  "writer": "HIGH",
+                                  "writer_msg": "silent 51h, no other host traded"})
+        self.assertFalse(armed)
+        self.assertEqual(ran, [])
+
+    def test_a_critical_writer_still_arms(self):
+        armed, ran = self._guard({"power": "PASS", "gcp_status": "RUNNING",
+                                  "writer": "CRITICAL", "writer_msg": "absent"})
+        self.assertTrue(armed)
+        self.assertEqual(ran, ["canary_agent.py"])
+
+    def test_a_stopped_vm_still_arms(self):
+        armed, ran = self._guard({"power": "CRITICAL", "gcp_status": "TERMINATED",
+                                  "writer": "HIGH", "writer_msg": "silent"})
+        self.assertTrue(armed)
+
+    def test_quiet_writer_with_power_unknown_is_uncertain(self):
+        armed, ran = self._guard({"power": "UNKNOWN", "gcp_status": None,
+                                  "writer": "HIGH", "writer_msg": "silent",
+                                  "detail": "no creds"})
+        self.assertTrue(armed)   # first time: no cooldown stamp yet
+
+
+class TestCITDoesNotPauseBuysOverItsOwnLogs(unittest.TestCase):
+    """G3 (2026-12-26). CIT's stale-issue audit called an emergency board for
+    any HIGH/CRITICAL issue escalated 3+ times. Its own "N ERROR lines —
+    dominant: unclassified" finding (a CODE_BUG about log volume) qualified
+    almost daily: the board scored it Risk 9/10 and paused buys for 24 h (498
+    BLOCK_BOARD_PAUSE refusals in 30 days). A buy pause cannot fix code or
+    logs, so engineering issues no longer call one."""
+
+    def _iss(self, cat, title="x"):
+        return {"issue_id": "ISS-1", "severity": "HIGH", "escalation_count": 5,
+                "category": cat, "title": title, "description": ""}
+
+    def test_code_and_pipeline_issues_do_not_call_a_board(self):
+        import cit_director as cd
+        self.assertEqual(cd.emergency_board_issues([
+            self._iss("CODE_BUG", "142 ERROR lines — dominant: `unclassified`"),
+            self._iss("PIPELINE")]), [])
+
+    def test_a_risk_issue_still_does(self):
+        import cit_director as cd
+        got = cd.emergency_board_issues([self._iss("RISK"),
+                                         dict(self._iss("RISK"), escalation_count=1),
+                                         dict(self._iss("RISK"), severity="MEDIUM")])
+        self.assertEqual(len(got), 1)
+
+    def test_phase_d_uses_it(self):
+        src = open(os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                                "cit_director.py")).read()
+        self.assertIn("emergency_board_issues(_stale_now)", src)
+
+
+class TestTheBoardOnlyCallsARealStopBreach(unittest.TestCase):
+    """G9 (2026-12-26). Three board position papers (Chief of Staff, CRO,
+    IRM) proposed "SELL <worst position> — stop-loss breach" for whatever the
+    worst holding was, at any P&L. Every main.py run's automatic board
+    proposed selling MAR/CLX at -4% and then vetoed it, 4x a day since Dec 21;
+    had it passed, a stock nowhere near its stop would have been sold. Only the
+    Manager's paper checked the -7% stop."""
+
+    PAPERS = ("_position_manager_agent", "_position_chief_of_staff",
+              "_position_risk_manager", "_position_independent_risk_manager")
+
+    def _closes(self, pnl):
+        import board_meeting as bm
+        with patch("board_rememberer.main", return_value={"reminders": []}):
+            b = bm._build_anonymous_briefing({})
+        b["report_a"]["performance"]["worst_position"] = {"ticker": "MAR",
+                                                          "pnl_pct": pnl}
+        return {n: [a["id"] for a in getattr(bm, n)(b).get("actions", [])
+                    if a["id"].startswith("CLOSE_")] for n in self.PAPERS}
+
+    def test_a_holding_above_the_stop_is_not_sold(self):
+        for paper, closes in self._closes(-4.0).items():
+            self.assertEqual(closes, [], paper)
+
+    def test_a_real_breach_is_still_closed_by_every_paper(self):
+        for paper, closes in self._closes(-9.0).items():
+            self.assertEqual(closes, ["CLOSE_MAR"], paper)
 
 class TestFrozenTeamsEarnTheirWayBack(unittest.TestCase):
     """frozen_team_scorecard.py (2026-12-26). Jack: freeze every team but First

@@ -32,6 +32,7 @@ import hashlib
 import json
 import logging
 import os
+from datetime import datetime, timezone
 
 import atomic_json as aj
 
@@ -42,6 +43,10 @@ DEFAULT_MAX_ENTRIES = 20
 
 #: statuses that mean "the Chairman has not dealt with this yet"
 OPEN_STATUSES = frozenset({"awaiting_chairman", "open"})
+
+#: chairman_queue_sync.TIMES_SEEN_CEILING: above it a count is treated as
+#: merge wreckage and floored to 1, so a real count must stop here.
+_TIMES_SEEN_CEILING = 1000
 
 #: Eviction order when a source exceeds its cap — least severe goes first.
 SEVERITY_RANK = {"LOW": 0, "MEDIUM": 1, "HIGH": 2, "CRITICAL": 3}
@@ -232,10 +237,11 @@ def submit(new_entries, source, path=DEFAULT_PATH,
 def _submit_locked(new_entries, source, path, max_entries):
     existing = _load(path)
 
-    open_keys = {
-        _derive_dedup_key(e) for e in existing
-        if e.get("source") == source and e.get("status") in OPEN_STATUSES
-    }
+    open_rows = {}
+    for e in existing:
+        if e.get("source") == source and e.get("status") in OPEN_STATUSES:
+            open_rows.setdefault(_derive_dedup_key(e), e)
+    open_keys = set(open_rows)
 
     added, suppressed = [], 0
     for entry in new_entries:
@@ -243,6 +249,24 @@ def _submit_locked(new_entries, source, path, max_entries):
         key = _derive_dedup_key(entry)
         entry.setdefault("dedup_key", key)
         if key in open_keys:
+            # A repeat leaves a trace on the open row (2026-12-26). This was a
+            # bare `continue`: liveness:pod_orders went STALE every hour on
+            # 12-24/25 and each alarm vanished into a November row that still
+            # read "ran but did 0 of 1", times_seen 1, no date. `description`
+            # is kept (problem_lifecycle_sentinel keys on the text); the new
+            # wording goes in latest_description. The count stops at the sync
+            # sanitiser's ceiling, which would otherwise floor it to 1.
+            row = open_rows.get(key)
+            if row is not None:
+                try:
+                    n = int(row.get("times_seen") or 1)
+                except (TypeError, ValueError):
+                    n = 1
+                row["times_seen"] = min(n + 1, _TIMES_SEEN_CEILING)
+                row["last_seen"] = datetime.now(timezone.utc).isoformat(timespec="seconds")
+                latest = entry.get("description") or entry.get("title")
+                if latest and latest != (row.get("description") or row.get("title")):
+                    row["latest_description"] = latest
             suppressed += 1
             continue
         open_keys.add(key)
