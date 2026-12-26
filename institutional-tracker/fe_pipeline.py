@@ -438,9 +438,11 @@ def _run_multi_factor_analysis(picks: list) -> list:
                 mgmt_result  = assess_management(ticker)
                 moat_result  = analyze_moat(ticker)
             else:
-                fraud_result = {"risk_level": "LOW",  "recommendation": "CLEAR"}
-                mgmt_result  = {"category":   "FAIR", "score": 50}
-                moat_result  = {"moat_width": "NONE", "score": 0}
+                # Placeholders, not measurements: fe_board blocks any pick that
+                # carries one ("fraud LOW" here used to read as a clean check).
+                fraud_result = {"risk_level": "LOW",  "recommendation": "CLEAR", "placeholder": True}
+                mgmt_result  = {"category":   "FAIR", "score": 50, "placeholder": True}
+                moat_result  = {"moat_width": "NONE", "score": 0, "placeholder": True}
 
             conviction_score, conviction_position = calculate_conviction(
                 mos, fraud_result, mgmt_result, moat_result
