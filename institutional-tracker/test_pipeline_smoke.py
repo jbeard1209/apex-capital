@@ -40608,6 +40608,36 @@ class TestHeldStocksKeepAStopAtTheBroker(unittest.TestCase):
         self._through_the_choke_point("buy").assert_not_called()
         self._through_the_choke_point("sell", src="broker_stops").assert_not_called()
 
+    def test_a_code_exit_still_sells_when_our_stop_holds_the_shares(self):
+        """F1 (found by the unlisted-bugs thread): submit_sell sized from
+        qty_available, which a resting stop sets to 0, and returned None before
+        ever reaching order_ledger, so every code exit went silent."""
+        import pandas as pd, alpaca_trader, broker_stops
+        t = alpaca_trader.AlpacaTrader.__new__(alpaca_trader.AlpacaTrader)
+        t.client = MagicMock()
+        t._MarketOrderRequest = lambda **kw: type("R", (), kw)()
+        t._OrderSide = type("S", (), {"SELL": "sell", "BUY": "buy"})
+        t._TimeInForce = type("T", (), {"DAY": "day"})
+        held = pd.DataFrame([{"ticker": "CLOV", "qty": 100.0, "qty_available": 0.0}])
+        freed = pd.DataFrame([{"ticker": "CLOV", "qty": 100.0, "qty_available": 100.0}])
+        t.get_positions = MagicMock(side_effect=[held, freed])
+        t.client.submit_order.return_value = type("O", (), {"id": "x", "status": "new"})()
+        with patch.object(broker_stops, "release", return_value=1) as rel:
+            out = t.submit_sell("CLOV", reason="stop_loss")
+        rel.assert_called_once()
+        self.assertIsNotNone(out)
+        self.assertEqual(t.client.submit_order.call_args[0][0].qty, 100)
+
+    def test_shares_held_by_someone_elses_order_are_still_left_alone(self):
+        import pandas as pd, alpaca_trader, broker_stops
+        t = alpaca_trader.AlpacaTrader.__new__(alpaca_trader.AlpacaTrader)
+        t.client = MagicMock()
+        t.get_positions = MagicMock(return_value=pd.DataFrame(
+            [{"ticker": "CLOV", "qty": 100.0, "qty_available": 0.0}]))
+        with patch.object(broker_stops, "release", return_value=0):
+            self.assertIsNone(t.submit_sell("CLOV"))
+        t.client.submit_order.assert_not_called()
+
     def test_it_runs_at_the_level_jack_chose(self):
         """Jack, 2026-12-26: "Yes, at 15% below cost"."""
         import config
