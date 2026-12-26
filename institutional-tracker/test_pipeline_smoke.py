@@ -40779,7 +40779,8 @@ class TestScoreboardReconcilesToTheBroker(unittest.TestCase):
             cmd = argv[-1]
             return R("date,book\n" if "--history-csv" in cmd else "APEX SCOREBOARD x\n")
         got = krp.fetch_scoreboard(run=run, local=True)
-        self.assertEqual(set(got), {krp.SCOREBOARD_TXT, krp.SCOREBOARD_CSV})
+        # frozen_team_scorecard.txt (2026-12-26) rides the same fetch.
+        self.assertEqual(set(got), {krp.SCOREBOARD_TXT, krp.SCOREBOARD_CSV, krp.FROZEN_TXT})
         self.assertIn("extra.update(fetch_scoreboard(", Path("kalshi_report_publish.py").read_text())
         # not recorded yet -> nothing published, the old copy stays up
         self.assertEqual(krp.fetch_scoreboard(run=lambda a, **k: R("no scoreboard yet at x"),
@@ -41257,3 +41258,175 @@ if __name__ == "__main__":
     runner = unittest.TextTestRunner(verbosity=2)
     result = runner.run(suite)
     sys.exit(0 if result.wasSuccessful() else 1)
+
+
+class TestFrozenTeamsEarnTheirWayBack(unittest.TestCase):
+    """frozen_team_scorecard.py (2026-12-26). Jack: freeze every team but First
+    Eagle, fix the others "so that one day we can reopen those ones too". Fixing
+    bugs does not make picks good (R&D Jul-Dec 2026: +0.27% vs SPY but -0.02% vs
+    its own sector ETF), so a frozen team comes back only by beating SPY on paper.
+    The scorecard must (1) count one bet per stock per month, (2) enter the day
+    AFTER the pick, (3) judge only post-freeze picks, (4) hold stock pickers to
+    their sector ETF too, (5) never place an order or touch the freeze."""
+
+    def setUp(self):
+        import frozen_team_scorecard as fts
+        self.f = fts
+        # 70 weekday closes from 2027-01-04; SPY flat, so vs SPY == the pick's return.
+        d0, self.days = datetime(2027, 1, 4), []
+        while len(self.days) < 70:
+            if d0.weekday() < 5:
+                self.days.append(d0.strftime("%Y-%m-%d"))
+            d0 += timedelta(days=1)
+
+    def _closes(self, **paths):
+        out = {"SPY": {d: 100.0 for d in self.days}}
+        for sym, fn in paths.items():
+            out[sym] = {d: fn(i) for i, d in enumerate(self.days)}
+        return out
+
+    def test_entry_is_the_next_trading_day_and_exit_twenty_later(self):
+        a, z = self.f.window({d: 1 for d in self.days}, self.days[0])
+        self.assertEqual(a, self.days[1])
+        self.assertEqual(z, self.days[21])
+        a, z = self.f.window({d: 1 for d in self.days}, self.days[-5])
+        self.assertIsNone(z, "fewer than 20 days left must be PENDING, not scored")
+
+    def test_score_vs_spy_and_vs_sector(self):
+        closes = self._closes(AAA=lambda i: 100.0 + i, XLK=lambda i: 100.0 + i / 2)
+        s = self.f.score_pick(self.f.pick("R&D", "AAA", self.days[0], "t", "XLK"), closes)
+        self.assertEqual(s["status"], "SCORED")
+        r = (121.0 / 101.0 - 1) * 100
+        self.assertAlmostEqual(s["vs_spy_pct"], round(r, 3), places=3)
+        self.assertAlmostEqual(s["vs_sector_pct"], round(r - (110.5 / 100.5 - 1) * 100, 3), places=3)
+        s = self.f.score_pick(self.f.pick("R&D", "ZZZ", self.days[0], "t"), closes)
+        self.assertEqual(s["status"], "NO_PRICE", "an unpriced pick is shown, never scored as 0")
+
+    def test_one_bet_per_stock_per_month_and_the_freeze_splits_eras(self):
+        F = self.f.FREEZE_DATE
+        p = self.f.pick
+        got = self.f.merge([], [p("R&D", "AAA", "2026-12-10", "t"), p("R&D", "AAA", "2026-12-11", "t"),
+                                p("R&D", "AAA", F, "t", "XLK"), p("R&D", "AAA", "2026-12-24", "t")])
+        self.assertEqual([g["pick_date"] for g in got], ["2026-12-10", F])
+        self.assertEqual(got[1]["sector_etf"], "XLK")
+
+    def test_rd_reads_buys_and_maps_sectors(self):
+        uni = {"Technology": {"etf": "XLK", "watchlist": ["MSFT"]},
+               "Defense & Aerospace": {"etf": "ITA", "watchlist": []}}
+        hist = [{"date": "2026-12-24", "top_picks": [
+            {"ticker": "MSFT", "action": "BUY_NEW"}, {"ticker": "HII", "action": "BUY_NEW"},
+            {"ticker": "CLOV", "action": "BUY_NEW"}, {"ticker": "XOM", "action": "SELL"}]}]
+        rep = {"recommendations": [{"ticker": "HII", "specialty": "Defense & Aerospace"}]}
+        got = {x["symbol"]: x["sector_etf"] for x in self.f.collect_rd(hist, rep, uni)}
+        self.assertEqual(got, {"MSFT": "XLK", "HII": "ITA", "CLOV": None})
+        # The real file's SECTOR_UNIVERSE parses (AST, no import of the agent).
+        self.assertGreaterEqual(len(self.f.sector_universe()), 10)
+
+    def test_ml_below_its_gate_is_no_picks_not_a_score(self):
+        log = {"picks": [{"model": "shortterm", "pick_date": "2027-01-04",
+                          "status": "model_below_gate", "picks": []}]}
+        self.assertEqual(self.f.collect_ml(log), [])
+        st, _ = self.f.verdict("ML", [], [])
+        self.assertEqual(st, "NO_PICKS")
+
+    def _scored(self, team, vals, months=("2027-01", "2027-02", "2027-03"), sector=None):
+        out = []
+        for i, v in enumerate(vals):
+            out.append({"team": team, "pick_date": f"{months[i % len(months)]}-05",
+                        "status": "SCORED", "vs_spy_pct": v,
+                        "vs_sector_pct": v if sector is None else sector})
+        return out
+
+    def test_the_reopening_test(self):
+        V = self.f.verdict
+        good = [3.0 + (1 if i % 2 else -1) for i in range(40)]      # mean +3, sd ~1
+        self.assertEqual(V("R&D", self._scored("R&D", good[:39]), [1])[0], "COLLECTING")
+        self.assertEqual(V("R&D", self._scored("R&D", good, months=("2027-01", "2027-02")), [1])[0],
+                         "COLLECTING", "two months is not enough, however many picks")
+        self.assertEqual(V("R&D", self._scored("R&D", good), [1])[0], "PASSED_ASK_JACK")
+        # Beat SPY only by owning the sector: a stock picker does not pass ...
+        st, why = V("R&D", self._scored("R&D", good, sector=-0.5), [1])
+        self.assertEqual(st, "NOT_EARNED")
+        self.assertIn("sector", why[0])
+        # ... an ETF team has no sector benchmark to beat.
+        self.assertEqual(V("Macro", self._scored("Macro", good, sector=-0.5), [1])[0],
+                         "PASSED_ASK_JACK")
+        # Noise does not pass: R&D's real pre-freeze record (+0.6%, t 1.1).
+        noisy = [0.6 + (11 if i % 2 else -11) for i in range(40)]
+        self.assertEqual(V("R&D", self._scored("R&D", noisy), [1])[0], "NOT_EARNED")
+        # One hot month cannot carry two cold ones.
+        hot = [12.0] * 14 + [-0.2] * 26
+        months = ["2027-01"] * 14 + ["2027-02"] * 13 + ["2027-03"] * 13
+        rows = [{"pick_date": f"{m}-05", "status": "SCORED", "vs_spy_pct": v, "vs_sector_pct": v}
+                for m, v in zip(months, hot)]
+        st, why = V("R&D", rows, [1])
+        self.assertEqual(st, "NOT_EARNED")
+        self.assertTrue(any("months beat SPY" in w for w in why), why)
+
+    def test_record_judges_post_freeze_only_and_writes_only_its_files(self):
+        import tempfile, shutil
+        tmp = Path(tempfile.mkdtemp())
+        try:
+            (tmp / "buy_pause.json").write_text('{"freeze": true}')
+            (tmp / "rd_ml_history.json").write_text(json.dumps([
+                {"date": "2026-12-01", "top_picks": [{"ticker": "OLD", "action": "BUY_NEW"}]},
+                {"date": self.days[0], "top_picks": [{"ticker": "AAA", "action": "BUY_NEW"}]}]))
+            (tmp / "etf_pod_orders.json").write_text(json.dumps(
+                {"generated_at": self.days[0] + "T20:00:00", "target_holdings": ["XLV"]}))
+            before = {p.name: p.read_bytes() for p in tmp.iterdir()}
+            closes = self._closes(AAA=lambda i: 100.0 + i, XLV=lambda i: 100.0,
+                                  OLD=lambda i: 100.0)
+            card = self.f.record(today=self.days[-1], data=tmp,
+                                 closes_fn=lambda syms, start: closes)
+            self.assertEqual(card["teams"]["R&D"]["since_freeze"]["recorded"], 1)
+            self.assertEqual(card["teams"]["R&D"]["before_freeze"]["recorded"], 1)
+            self.assertEqual(card["teams"]["Macro"]["since_freeze"]["vs_spy"]["n"], 1)
+            self.assertEqual(card["teams"]["FI"]["status"], "NO_PICKS")
+            self.assertFalse(card["places_orders"])
+            after = {p.name for p in tmp.iterdir()}
+            self.assertEqual(after - set(before), {"frozen_team_picks.json", "frozen_team_scorecard.json"})
+            for name, raw in before.items():
+                self.assertEqual((tmp / name).read_bytes(), raw, f"{name} was modified")
+            # The picks file keeps a target list after the team's own file is overwritten.
+            (tmp / "etf_pod_orders.json").write_text("{}")
+            card = self.f.record(today=self.days[-1], data=tmp, closes_fn=lambda s, st: closes)
+            self.assertEqual(card["teams"]["Macro"]["since_freeze"]["recorded"], 1)
+            self.assertIn("FROZEN-TEAM SCORECARD", self.f.render(card))
+        finally:
+            shutil.rmtree(tmp)
+
+    def test_it_cannot_place_orders(self):
+        src = Path("frozen_team_scorecard.py").read_text()
+        tree = ast.parse(src)
+        mods = {n.module or "" for n in ast.walk(tree) if isinstance(n, ast.ImportFrom)}
+        mods |= {a.name for n in ast.walk(tree) if isinstance(n, ast.Import) for a in n.names}
+        for bad in ("alpaca.trading", "alpaca_trader", "order_ledger", "risk_gate", "manager_agent"):
+            self.assertFalse(any(m.startswith(bad) for m in mods), f"imports {bad}")
+        called = {getattr(n.func, "attr", getattr(n.func, "id", ""))
+                  for n in ast.walk(tree) if isinstance(n, ast.Call)}
+        for call in ("submit_order", "place_order", "clear_pause", "set_pause"):
+            self.assertNotIn(call, called)
+
+    def test_the_daily_scoreboard_run_feeds_it_and_publishes_it(self):
+        import scoreboard as sb
+        import kalshi_report_publish as krp
+        calls = []
+        fake = type("M", (), {"record": staticmethod(lambda: calls.append(1) or {}),
+                              "render": staticmethod(lambda c: "")})
+        with patch.dict(sys.modules, {"frozen_team_scorecard": fake}):
+            sb._frozen_team_scorecard()
+        self.assertEqual(calls, [1])
+        boom = type("M", (), {"record": staticmethod(lambda: 1 / 0)})
+        with patch.dict(sys.modules, {"frozen_team_scorecard": boom}):
+            sb._frozen_team_scorecard()          # must not raise into the scoreboard
+        self.assertIn("_frozen_team_scorecard()", Path("scoreboard.py").read_text())
+
+        class R:
+            def __init__(self, out):
+                self.returncode, self.stdout = 0, out
+        got = krp.fetch_scoreboard(run=lambda a, **k: R(
+            "APEX FROZEN-TEAM SCORECARD x\n" if "frozen_team" in a[-1] else "board\n"), local=True)
+        self.assertIn(krp.FROZEN_TXT, got)
+        got = krp.fetch_scoreboard(run=lambda a, **k: R(
+            "no frozen-team scorecard yet at x" if "frozen_team" in a[-1] else "board\n"), local=True)
+        self.assertNotIn(krp.FROZEN_TXT, got)
