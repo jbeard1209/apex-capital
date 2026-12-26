@@ -33,6 +33,7 @@ import argparse
 import glob
 import json
 import logging
+import re
 import sys
 from datetime import datetime, timedelta
 from pathlib import Path
@@ -129,6 +130,26 @@ def _count_picks(path: Path) -> int:
     return 0
 
 
+def _count_recent_errors(lines) -> int:
+    """ERROR-level lines from the last 30h.
+
+    Whole word, because "ERROR" is inside "DATA_ERROR": on 2026-12-26 First
+    Eagle was escalated for 102 errors and all 102 were INFO lines reporting a
+    DATA_ERROR verdict. By line date, because fe_research_scheduler.log is
+    undated and appended nightly, so its total only ever grew. A line with no
+    date (a traceback, a time-only format) takes the last dated line's age.
+    """
+    cutoff = datetime.now() - timedelta(hours=30)
+    recent, n = True, 0
+    for line in lines:
+        m = re.match(r"\[?(\d{4}-\d\d-\d\d[ T]\d\d:\d\d:\d\d)", line)
+        if m:
+            recent = datetime.fromisoformat(m.group(1)) >= cutoff
+        if recent and re.search(r"\bERROR\b", line):
+            n += 1
+    return n
+
+
 def _todays_error_count(log_glob: str) -> int:
     files = sorted(glob.glob(str(BASE_DIR / log_glob)))
     if not files:
@@ -139,7 +160,7 @@ def _todays_error_count(log_glob: str) -> int:
         return 0
     try:
         with open(newest, errors="ignore") as f:
-            return sum(1 for line in f if "ERROR" in line)
+            return _count_recent_errors(f)
     except Exception:
         return 0
 
