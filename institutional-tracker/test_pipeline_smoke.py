@@ -68,6 +68,7 @@ _LIVE_STATE = (
     ("hedge_exemption_outcomes", "STATE_PATH", "hedge_carveout_state.json"),
     ("signoff_ledger", "LEDGER_PATH", "signoff_ledger.json"),
     ("signoff_ledger", "SHADOW_LOG_PATH", "signoff_shadow_log.json"),
+    ("fi_credit_monitor", "CACHE_PATH", "fi_credit_conditions.json"),
 )
 _REAL_LIVE_STATE = []
 
