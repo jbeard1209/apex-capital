@@ -81,6 +81,11 @@ SCOREBOARD_COMMAND = ("cd ~/institutional-tracker && "
                       "~/venv/bin/python3 scoreboard.py --report")
 SCOREBOARD_CSV_COMMAND = ("cd ~/institutional-tracker && "
                           "~/venv/bin/python3 scoreboard.py --history-csv")
+# Frozen teams' paper scorecard (frozen_team_scorecard.py, 2026-12-26): how each
+# frozen team's would-be buys did vs SPY, and whether it has earned a reopening.
+FROZEN_TXT = "frozen_team_scorecard.txt"
+FROZEN_COMMAND = ("cd ~/institutional-tracker && "
+                  "~/venv/bin/python3 frozen_team_scorecard.py --report")
 CSV_COLS = ("date", "orders_filled", "orders_errored", "orders_paper", "spent_usd",
             "realised_usd", "cum_spent_usd", "cum_realised_usd", "marked",
             "unrealised_usd", "total_usd", "balance_total_usd")
@@ -167,10 +172,12 @@ def fetch_scoreboard(run=_run, local=False):
     Like the histories, a failure never blocks the Kalshi text report."""
     out = {}
     for name, cmd in ((SCOREBOARD_TXT, SCOREBOARD_COMMAND),
-                      (SCOREBOARD_CSV, SCOREBOARD_CSV_COMMAND)):
+                      (SCOREBOARD_CSV, SCOREBOARD_CSV_COMMAND),
+                      (FROZEN_TXT, FROZEN_COMMAND)):
         try:
             r = run(_vm(cmd, local))
-            if r.returncode == 0 and r.stdout.strip() and "no scoreboard yet" not in r.stdout:
+            if (r.returncode == 0 and r.stdout.strip() and "no scoreboard yet" not in r.stdout
+                    and "no frozen-team scorecard yet" not in r.stdout):
                 out[name] = r.stdout if r.stdout.endswith("\n") else r.stdout + "\n"
         except (OSError, subprocess.SubprocessError):
             pass

@@ -745,8 +745,11 @@ def _mac_exit_guard() -> bool:
     logger.warning(f"  ⚠ Exit guard ARMED ({'certain' if certain else 'uncertain'}): {reason}")
     logger.warning("    Running canary_agent.py for stop/take-profit enforcement. "
                    "This host places no entries; single_writer blocks those.")
-    ok, _out = _run({"name": "mac_exit_guard", "script": "canary_agent.py",
-                     "args": [], "timeout_s": 300})
+    # 2026-12-26: was `ok, _out = _run(...)`, but _run returns one bool, so this
+    # raised TypeError after every canary run and the cooldown stamp below was
+    # never written (the 4h cooldown never took effect).
+    ok = _run({"name": "mac_exit_guard", "script": "canary_agent.py",
+               "args": [], "timeout_s": 300})
     try:
         EXIT_GUARD_STAMP.touch()
     except OSError:

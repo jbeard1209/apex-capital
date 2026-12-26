@@ -484,6 +484,23 @@ class AlpacaTrader:
             # Use qty_available (not held for pending orders) to avoid error 40310000
             qty_avail_col = "qty_available" if "qty_available" in pos_row.columns else "qty"
             qty = int(pos_row[qty_avail_col].values[0])
+            # 2026-12-26 (open-bugs F1): a resting broker stop (broker_stops.py)
+            # holds the whole position, so qty_available reads 0 and this returned
+            # "held for pending orders" BEFORE submit_order, i.e. before the
+            # order_ledger hook that frees the shares. Every code exit (-7% stop,
+            # take-profit, 60-day sale, manager/board sells) would have gone
+            # silent. Free our stop here and re-read.
+            total = int(pos_row["qty"].values[0]) if "qty" in pos_row.columns else qty
+            if total > 0 and qty < total:
+                try:
+                    import broker_stops
+                    if broker_stops.release(self.client, ticker):
+                        positions = self.get_positions()
+                        pos_row = positions[positions["ticker"] == ticker]
+                        if not pos_row.empty:
+                            qty = int(pos_row[qty_avail_col].values[0])
+                except Exception as _bse:
+                    logger.warning(f"  broker stop release for {ticker} failed: {_bse}")
 
             # A SHORT position carries a NEGATIVE qty, and closing it means BUYING
             # to cover — not selling, which would double the short. This branch was
