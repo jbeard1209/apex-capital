@@ -44,6 +44,7 @@
 import fcntl
 import os
 import sys
+import contextlib
 import json
 import logging
 import argparse
@@ -377,6 +378,14 @@ def run_daily(send_email: bool = True, include_backtest: bool = False):
                     _tk = _sr.get("ticker", "")
                     _ap = _open_pos.get(_tk)
                     if not _ap:
+                        continue
+                    from alpaca_trader import stale_exit_still_due as _due
+                    if not _due(getattr(_ap, "unrealized_plpc", None)):
+                        logger.info(
+                            f"  Stale-exit skipped for {_tk}: review said "
+                            f"{_sr.get('unrealized_pnl_pct', 0):+.1f}% but it is "
+                            f"{float(_ap.unrealized_plpc) * 100:+.1f}% now; Step 2 "
+                            f"still applies the live stop/take-profit")
                         continue
                     _qty = int(float(_ap.qty))
                     _side = _OS.SELL if _qty > 0 else _OS.BUY
@@ -1364,7 +1373,7 @@ def run_daily(send_email: bool = True, include_backtest: bool = False):
                                 agents    = [_src] if _src else [],
                             )
                         except Exception as _ple:
-                            logger.debug("  [Ledger] record_outcome failed: %s", _ple)
+                            logger.warning("  [Ledger] record_outcome failed: %s", _ple)
                     elif d["manager_action"] in ("ADD", "BUY_NEW"):
                         state["entry_dates"][d["ticker"]] = datetime.now().strftime("%Y-%m-%d")
                         # Compute Kelly multiplier for attribution (CIT-2026-204)
@@ -1507,7 +1516,9 @@ def run_daily(send_email: bool = True, include_backtest: bool = False):
                                         symbol=_p3tk, qty=_p3qty,
                                         side=_ETFOS.SELL, time_in_force=_ETFTIF.DAY
                                     )
-                                    trader.client.submit_order(_etf_req)
+                                    with _etf_pl.attributing("pod3_macro") if _etf_pl_ok \
+                                            else contextlib.nullcontext():
+                                        trader.client.submit_order(_etf_req)
                                     logger.warning(f"  [EMERGENCY_EXIT] Sold {_p3qty} {_p3tk}")
                                 except Exception as _p3e:
                                     logger.warning(f"  [EMERGENCY_EXIT] {_p3tk} sell failed: {_p3e}")
@@ -1600,7 +1611,9 @@ def run_daily(send_email: bool = True, include_backtest: bool = False):
                             symbol=_etf_tk, qty=_etf_qty,
                             side=_alpaca_side, time_in_force=_ETFTIF2.DAY
                         )
-                        _etf_filled = trader.client.submit_order(_etf_req)
+                        with _etf_pl.attributing("pod3_macro") if _etf_pl_ok \
+                                else contextlib.nullcontext():
+                            _etf_filled = trader.client.submit_order(_etf_req)
                         _etf_fill_price = (
                             float(_etf_filled.filled_avg_price)
                             if getattr(_etf_filled, "filled_avg_price", None)

@@ -27,7 +27,12 @@ def check_smart_money(ticker) -> dict:
     ticker = ticker.upper().strip()
 
     try:
-        conn = sqlite3.connect(DB_PATH)
+        # Read-only. A plain connect() CREATES an empty file when the DB is
+        # missing, which then passes every `.exists()` check (fe_pipeline's 13F
+        # funnel) and fails later as "no such table: holdings" (2026-12-26).
+        # mode=ro raises "unable to open database file" instead and leaves the
+        # disk alone; the except below reports it as the note.
+        conn = sqlite3.connect(f"file:{DB_PATH}?mode=ro", uri=True)
         conn.row_factory = sqlite3.Row
         cur = conn.cursor()
 

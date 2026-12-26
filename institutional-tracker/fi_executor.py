@@ -427,7 +427,14 @@ def run_fi_executor() -> dict:
                 side=OrderSide.BUY,
                 time_in_force=TimeInForce.DAY,
             )
-            order = client.submit_order(order_req)
+            try:
+                import pod_ledger as _pl
+                _team = _pl.attributing("fi")
+            except Exception:
+                import contextlib as _cl
+                _team = _cl.nullcontext()
+            with _team:
+                order = client.submit_order(order_req)
             order_id = str(order.id)
             logger.info(f"  ✅ ORDER SUBMITTED: {ticker} id={order_id}")
 
