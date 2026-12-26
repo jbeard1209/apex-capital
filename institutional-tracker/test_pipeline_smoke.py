@@ -41642,10 +41642,129 @@ class TestScoreboardReconcilesToTheBroker(unittest.TestCase):
             sb.record(b2, j, h)
             sb.record(self._board(99940.0), j, h)   # same day again: upsert, not append
             rows = sb.read_history(h)
-            self.assertEqual(len(rows), 4)
-            self.assertEqual(sorted({r["book"] for r in rows}), ["First Eagle", "Legacy"])
+            books = [r for r in rows if not r["book"].startswith(sb.TEAM_PREFIX)]
+            self.assertEqual(len(books), 4)
+            self.assertEqual(sorted({r["book"] for r in books}), ["First Eagle", "Legacy"])
+            # one row per team per day too (2026-12-26), Unknown included
+            self.assertEqual(len(rows) - len(books), 2 * len(sb.TEAM_ROWS))
+            self.assertIn(sb.TEAM_PREFIX + "Unknown", {r["book"] for r in rows})
             saved = json.loads(j.read_text())
-            self.assertEqual(saved["month_to_date_usd"], {"First Eagle": 0.0, "Legacy": 0.0})
+            self.assertEqual(saved["month_to_date_usd"]["First Eagle"], 0.0)
+            self.assertEqual(saved["month_to_date_usd"]["Legacy"], 0.0)
+            self.assertEqual(saved["month_to_date_usd"][sb.TEAM_PREFIX + "Unknown"], 0.0)
+
+    # ── team rows (2026-12-26) ──────────────────────────────────────────────
+    def test_team_of_rules(self):
+        import scoreboard as sb
+        f = lambda i, sym, side, coid="": dict(id=i, symbol=sym, side=side, client_order_id=coid)
+        hist = {"h1": ["R&D", "likely", "CLOV", "2026-09-01"]}
+        # the trace wins, with its confidence, even over a ledger tag
+        self.assertEqual(sb.team_of(f("h1", "CLOV", "buy"), hist, ledger_team="pod3_macro"),
+                         ("R&D", "likely", None))
+        # a trace row for a different symbol is ignored, loudly
+        t, _c, w = sb.team_of(f("h1", "NNN", "buy"), hist)
+        self.assertEqual(t, sb.UNKNOWN)
+        self.assertIn("ignored", w)
+        # every order-ledger value on main has a row
+        for team, row in (("pod1_rd", "R&D"), ("pod2_ml", "ML"), ("pod3_macro", "Macro/ETF"),
+                          ("fi", "FI"), ("pod_fe", "First Eagle"), ("hedge", "SH hedge"),
+                          ("board", "Board"), ("manager_review", "Manager's own picks")):
+            self.assertEqual(sb.team_of(f("x", "ABC", "buy"), {}, ledger_team=team),
+                             (row, "proven", None), team)
+        # an unmapped value is Unknown and named, never quietly R&D (G13)
+        t, c, w = sb.team_of(f("x", "ABC", "buy"), {}, ledger_team="pod9_new")
+        self.assertEqual((t, c), (sb.UNKNOWN, "unknown"))
+        self.assertIn("pod9_new", w)
+        # "unattributed" falls through to the stamp rules
+        self.assertEqual(sb.team_of(f("x", "NNN", "buy", "apex-vm-feexecutor-aaaaaaaaaaaa"), {},
+                                    ledger_team="unattributed")[0], "First Eagle")
+        self.assertEqual(sb.team_of(f("x", "SH", "buy", "apex-vm-main-aaaaaaaaaaaa"), {})[0],
+                         "SH hedge")
+        self.assertEqual(sb.team_of(f("x", "XLE", "buy", "apex-vm-main-aaaaaaaaaaaa"), {}),
+                         ("Macro/ETF", "likely", None))
+        self.assertEqual(sb.team_of(f("x", "SMCI", "sell", "apex-vm-main-aaaaaaaaaaaa"), {}),
+                         ("Momentum shorts", "likely", None))
+        # a Manager order with no team is Unknown, not R&D
+        self.assertEqual(sb.team_of(f("x", "CLOV", "buy", "apex-vm-manageragent-aaaaaaaaaaaa"), {}),
+                         (sb.UNKNOWN, "unknown", None))
+
+    def test_team_rows_add_up_to_the_books_and_unknown_has_its_own_row(self):
+        import scoreboard as sb
+        b = self._board(99940.0)
+        self.assertEqual(b["status"], "RECONCILED", b["problems"])
+        self.assertEqual(list(b["teams"]), list(sb.TEAM_ROWS))
+        self.assertAlmostEqual(sum(r["total_usd"] for r in b["teams"].values()),
+                               b["account"]["lots_total_usd"], 2)
+        self.assertEqual(b["teams"]["First Eagle"]["total_usd"], 40.0)
+        # the untagged Manager buy is Unknown, shown as its own row
+        self.assertEqual(b["teams"]["Unknown"]["total_usd"], -100.0)
+        self.assertEqual(b["teams"]["Unknown"]["unknown"], 1)
+        self.assertEqual(b["teams"]["R&D"]["trades"], 0)
+        self.assertEqual(b["team_warnings"], [])
+        txt = sb.render(b)
+        self.assertIn("By team", txt)
+        self.assertIn("Unknown", txt)
+
+    def test_team_rows_that_do_not_add_up_do_not_reconcile(self):
+        import scoreboard as sb
+        fills = [self._f(1, "CLOV", "buy", 100, 3.0, "2026-06-01")]
+        lots, oq = sb.build_lots(fills, lambda f: sb.LEGACY,
+                                 lambda f: ("Made-up team", "proven", None))
+        sb.mark(lots, {"CLOV": 2.0})
+        b = sb.score(lots, 99900.0, self.SPY, "2026-12-22", {"CLOV": 100.0}, oq)
+        self.assertEqual(b["status"], "DOES_NOT_RECONCILE")
+        self.assertTrue(any("no row" in p for p in b["problems"]), b["problems"])
+
+    def test_every_order_ledger_team_writer_has_a_row(self):
+        """Producer -> consumer: every pod_ledger.attributing("x") literal in the
+        code must be a key of LEDGER_TEAM_ROWS, or its orders land in Unknown."""
+        import re
+        import scoreboard as sb
+        pat = re.compile(r"attributing\(\s*[\"']([A-Za-z0-9_]+)[\"']")
+        found, examined = {}, 0
+        root = Path(__file__).parent
+        for p in sorted(root.glob("*.py")):
+            if p.name.startswith("test_"):
+                continue
+            examined += 1
+            for v in pat.findall(p.read_text(encoding="utf-8", errors="replace")):
+                found.setdefault(v, p.name)
+        import fe_executor
+        found.setdefault(fe_executor.POD_ID, "fe_executor.py")
+        # poison pill: the scan must see the known writers, or it proves nothing
+        self.assertGreater(examined, 100)
+        for known in ("pod3_macro", "fi", "hedge", "board", "pod_fe"):
+            self.assertIn(known, found, f"scan missed {known}")
+        missing = {v: f for v, f in found.items() if v not in sb.LEDGER_TEAM_ROWS}
+        self.assertEqual(missing, {}, "order-ledger team values with no scoreboard row")
+        import manager_agent
+        src = Path(manager_agent.__file__).read_text()
+        for pod in re.findall(r"[\"'](pod[0-9]_[a-z]+)[\"']", src):
+            if pod != "pod_fe":
+                self.assertIn(pod, sb.LEDGER_TEAM_ROWS, f"manager_agent pod {pod} has no row")
+
+    def test_team_history_is_the_12_26_trace(self):
+        """trade_team_history.json must say what the trace's lots CSV says,
+        and the CSV's totals are the ones reported to Jack on 2026-12-26."""
+        import csv as _csv
+        import scoreboard as sb
+        hist = sb.load_team_history()
+        self.assertEqual(len(hist), 587)
+        self.assertEqual({v[0] for v in hist.values()} - set(sb.TEAM_ROWS), set())
+        p = Path(__file__).parent.parent / "docs" / "audit" / "2026-12-26-trade-trace-lots.csv"
+        if not p.exists():
+            self.skipTest("trace CSV not shipped with this checkout")
+        rows = list(_csv.DictReader(open(p)))
+        self.assertEqual({r["order_id"] for r in rows}, set(hist))
+        tot = {}
+        for r in rows:
+            self.assertEqual(hist[r["order_id"]][2], r["symbol"])
+            t = hist[r["order_id"]][0]
+            tot[t] = tot.get(t, 0.0) + float(r["total"])
+        want = {"Macro/ETF": 945, "R&D": -1172, "FI": -122, "First Eagle": -10,
+                "Manager's own picks": -2655, "SH hedge": -2674, "Momentum shorts": 233,
+                "Unknown": -226}
+        self.assertEqual({k: round(v) for k, v in tot.items()}, want)
 
     def test_scoreboard_is_published_with_the_reports(self):
         import kalshi_report_publish as krp
