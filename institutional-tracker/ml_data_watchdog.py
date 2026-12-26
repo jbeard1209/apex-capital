@@ -313,19 +313,25 @@ def check_vix_sanity() -> CheckResult:
             )
         df = pd.read_parquet(MACRO_CACHE_PATH)
 
-        if "vix_level" not in df.columns:
+        # 2026-12-23: this looked for "vix_level", a derived feature name the
+        # cache has never held. predictive_model/macro_features.py writes one
+        # column per raw ticker ("^VIX"), so the check was CRITICAL (and emailed)
+        # on a healthy cache. Read the producer's column; keep "vix_level" as a
+        # fallback in case a future writer stores the derived name.
+        vix_col = next((c for c in ("^VIX", "vix_level") if c in df.columns), None)
+        if vix_col is None:
             return CheckResult(
                 check_name=name,
                 status="CRITICAL",
-                detail="vix_level column not found in macro_cache.parquet.",
+                detail="no ^VIX column in macro_cache.parquet.",
             )
 
-        vix = df["vix_level"].dropna()
+        vix = df[vix_col].dropna()
         if len(vix) == 0:
             return CheckResult(
                 check_name=name,
                 status="CRITICAL",
-                detail="vix_level column is entirely null in macro_cache.parquet.",
+                detail=f"{vix_col} column is entirely null in macro_cache.parquet.",
             )
 
         out_of_range = vix[(vix < VIX_MIN) | (vix > VIX_MAX)]

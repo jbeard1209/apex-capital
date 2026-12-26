@@ -41,6 +41,10 @@ def piotroski_score(ticker) -> dict:
     signals = {}
     score = 0
 
+    from fe_edgar_fundamentals import aligned as _aligned  # `years` contract, 2026-12-23
+
+    data = _aligned(data)
+
     years = data.get("years", [])
     net_income = data.get("net_income", [])
     operating_cf = data.get("operating_cf", [])

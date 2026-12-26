@@ -160,9 +160,27 @@ def _is_recent(timestamp_unix: Any, cutoff_hours: int = 24) -> bool:
         return True  # treat unparse-able timestamps as recent (conservative)
 
 
+def _fetch_news_items(ticker: str) -> list[dict]:
+    """
+    Headlines for one ticker from Yahoo's search endpoint.
+
+    Not `Ticker.news`: that endpoint failed for every ticker on every run from
+    at least 2026-11-20 to 2026-12-26 ("YAHOO! FINANCE IS CURRENTLY DOWN") while
+    prices and search worked from the same VM. Search is a text match, so items
+    that name other tickers and not this one are dropped. Raises on failure.
+    """
+    items = yf.Search(ticker, max_results=1, news_count=10).news or []
+    return [i for i in items
+            if not i.get("relatedTickers") or ticker in i["relatedTickers"]]
+
+
 def fetch_news_sentiment(watchlist: list[str]) -> dict[str, Any]:
     """
     Fetch recent news for each ticker via yfinance and score headlines.
+
+    A failed fetch is None, never 0.0: zero is a reading ("neutral"), and
+    storing it for a failure hid a total outage for five weeks. Failures are
+    left out of the market average, which is None when nothing was fetched.
 
     Returns:
         {
@@ -172,13 +190,12 @@ def fetch_news_sentiment(watchlist: list[str]) -> dict[str, Any]:
         }
     """
     log.info("=== Source 1: Yahoo Finance News Sentiment ===")
-    ticker_sentiment: dict[str, float] = {}
+    ticker_sentiment: dict[str, Optional[float]] = {}
     errors: list[str] = []
 
     for ticker in watchlist:
         try:
-            obj = yf.Ticker(ticker)
-            news_items = obj.news or []
+            news_items = _fetch_news_items(ticker)
 
             recent_scores: list[int] = []
             for item in news_items:
@@ -202,16 +219,19 @@ def fetch_news_sentiment(watchlist: list[str]) -> dict[str, Any]:
             msg = f"{ticker}: {exc}"
             log.warning("News fetch failed for %s: %s", ticker, exc)
             errors.append(msg)
-            ticker_sentiment[ticker] = 0.0  # neutral fallback
+            ticker_sentiment[ticker] = None  # unknown, not neutral
 
         # Small delay to be polite to Yahoo Finance
         time.sleep(0.2)
 
-    # Market-wide average
-    scores = list(ticker_sentiment.values())
-    market_sentiment = round(float(sum(scores)) / len(scores), 4) if scores else 0.0
-    log.info("News sentiment complete — %d tickers, market avg: %.3f",
-             len(ticker_sentiment), market_sentiment)
+    # Market-wide average over the tickers whose fetch worked
+    scores = [v for v in ticker_sentiment.values() if v is not None]
+    market_sentiment = round(float(sum(scores)) / len(scores), 4) if scores else None
+    if watchlist and not scores:
+        log.error("News sentiment unavailable — all %d ticker fetches failed", len(watchlist))
+    else:
+        log.info("News sentiment complete — %d/%d tickers fetched, market avg: %s",
+                 len(scores), len(ticker_sentiment), market_sentiment)
 
     return {
         "ticker_sentiment": ticker_sentiment,

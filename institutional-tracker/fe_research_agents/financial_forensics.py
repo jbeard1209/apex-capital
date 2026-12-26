@@ -108,6 +108,10 @@ def run_financial_forensics(ticker: str) -> dict:
             json.dump(result, fh, indent=2, default=str)
         return result
 
+    from fe_edgar_fundamentals import aligned as _aligned  # `years` contract, 2026-12-23
+
+    f = _aligned(f)
+
     years     = f.get("years", [])
     revenue   = f.get("revenue", [])
     net_inc   = f.get("net_income", [])

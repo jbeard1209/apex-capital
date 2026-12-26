@@ -42,8 +42,37 @@ GMAIL_APP_PASSWORD = _require_env("GMAIL_APP_PASSWORD")
 # --- TRADING PARAMETERS ---
 STARTING_CAPITAL       = 100000.00    # USD — paper trading starting balance
 MAX_POSITION_SIZE_PCT  = 0.07         # Max 7% of portfolio per position (board directive: reduced from 12% — concentration risk)
+
+# Single-name cap BY TYPE, enforced at risk_gate (Jack, 2026-12-23: "Type caps:
+# 7 / 10 / 8%"). Stocks use MAX_POSITION_SIZE_PCT above (via the reconciler
+# mirror). Replay of every paper buy since 2026-03-23: blocks 135 of 547, the
+# blocked buys lost $4,037, and it stops both the Nov 20-23 SH burst and the
+# May 6 repeat-basket burst. docs/audit/2026-12-23-position-cap-replay.md.
+POSITION_CAP_ENFORCE = True      # False = log SHADOW_BLOCK_POSITION_PCT only (rollback)
+ETF_POSITION_CAP_PCT   = 0.10
+HEDGE_POSITION_CAP_PCT = 0.08
+HEDGE_SYMBOLS = frozenset({"SH"})
+# Every ETF the pods trade. A symbol missing here is judged at the 7% stock cap
+# (fail safe); test_pipeline_smoke pins that the ETF pod's universe and
+# position_aging_agent.ETF_TICKERS are all listed.
+ETF_SYMBOLS = frozenset({
+    "SPY", "QQQ", "IWM", "XLK", "XLE", "XLY", "XLF", "XLV", "XLI", "XLP",
+    "XLU", "XLB", "XLRE", "XLC", "SMH", "IBB", "IEF", "TLT", "LQD", "HYG",
+    "GLD", "SLV", "USO", "VNQ", "VEA", "VWO", "EFA", "EEM", "MDY", "BNDX",
+    "MCHI", "EWJ", "PFFD",
+})
 MIN_INSTITUTIONS_SIGNAL = 2           # Minimum institutions buying same stock to trigger buy
 STOP_LOSS_PCT          = 0.07         # 7% stop loss per position
+# Resting GTC stop at the broker for every holding (broker_stops.py), so a
+# stock still gets sold if every host is down. Wider than STOP_LOSS_PCT on
+# purpose: while the VM runs, the code's -7% exit fires first. Jack chose
+# "Yes, at 15% below cost" 2026-12-26 (open-bugs A5). False = rollback.
+BROKER_STOPS_ENABLED   = True
+BROKER_STOP_PCT        = 0.15
+# Pods whose holdings get NO broker stop, so First Eagle's own exits (25% hard
+# stop + thesis breaks) can win. EMPTY until Jack approves FE skipping the
+# account-wide stops (asked 2026-12-26, unanswered): every holding gets a stop.
+BROKER_STOP_EXEMPT_PODS = ()
 TAKE_PROFIT_PCT        = 0.20         # 20% take profit per position
 MAX_OPEN_POSITIONS     = 20           # Max simultaneous open positions
                                       # TRIAL 2026-07-27 → review 2026-08-17: raised 15→20.

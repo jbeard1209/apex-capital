@@ -51,6 +51,9 @@ logger = logging.getLogger("order_ledger")
 
 DATA = Path(__file__).parent / "data"
 LEDGER = DATA / "order_ledger.json"
+# risk_gate.PAUSE_PATH, read here directly so the freeze survives risk_gate
+# itself failing to import or run (see _frozen_fallback).
+PAUSE_FILE = DATA / "buy_pause.json"
 
 # Orders submitted at/after this instant MUST carry an apex stamp or they are
 # foreign. Set to the moment this shipped to BOTH hosts. Orders older than it
@@ -206,6 +209,14 @@ def _load_ledger() -> list:
         return []
 
 
+def _declared_team() -> str:
+    try:
+        import pod_ledger
+        return pod_ledger.current_attribution() or pod_ledger.UNATTRIBUTED
+    except Exception:
+        return "unattributed"
+
+
 def record(order_id, client_order_id, symbol, side, qty, source=""):
     """Append one placed order. Never raises — a ledger failure must not stop a
     trade, and a missing entry still gets caught by the stamp check."""
@@ -218,6 +229,9 @@ def record(order_id, client_order_id, symbol, side, qty, source=""):
             "side": str(side),
             "qty": str(qty),
             "source": source or (parse_stamp(client_order_id) or {}).get("source", ""),
+            # The team that CHOSE the order (pod_ledger.attributing), not the
+            # program that placed it. 81% of trades had no team on 2026-12-23.
+            "team": _declared_team(),
             "host": _host_tag(),
             "ts": datetime.now(timezone.utc).isoformat(),
         })
@@ -236,6 +250,83 @@ def known_order_ids() -> set:
             if v:
                 ids.add(str(v))
     return ids
+
+
+def _frozen_fallback(client, req) -> None:
+    """Used only when risk_gate raised or could not be imported. If a pause
+    or freeze is in force, refuse new exposure; otherwise do nothing.
+
+    2026-12-23: the Chairman freeze ("nothing but the first eagle team should
+    run") was enforced by risk_gate.check, and this module let the order
+    through whenever that check crashed. Reads the pause file with plain json
+    (no risk_gate import). An unreadable file counts as in force, the same
+    reading risk_gate.pause_state uses. A sell passes only when the broker
+    confirms at least that many shares are held, or when the broker cannot be
+    read at all (an exit matters more than a rare short open)."""
+    try:
+        if not PAUSE_FILE.exists():
+            return
+        try:
+            rec = json.loads(PAUSE_FILE.read_text())
+            if not rec.get("active"):
+                return
+            exp = datetime.fromisoformat(str(rec.get("expires_at")))
+            if exp.tzinfo is None:
+                exp = exp.replace(tzinfo=timezone.utc)
+            if datetime.now(timezone.utc) >= exp:
+                return
+        except Exception:
+            rec = {"reason": "pause file unreadable"}
+    except Exception:
+        return
+    sym = str(getattr(req, "symbol", "")).upper()
+    side = str(getattr(req, "side", "")).lower()
+    why = (f"BLOCK_BOARD_PAUSE: risk gate unavailable and a pause/freeze is in "
+           f"force ({str(rec.get('reason', ''))[:80]})")
+    if "sell" in side:
+        try:
+            held = {str(p.symbol).upper(): float(p.qty)
+                    for p in client.get_all_positions()}
+        except Exception:
+            return                       # cannot tell: let the exit through
+        try:
+            qty = float(getattr(req, "qty", 0) or 0)
+        except (TypeError, ValueError):
+            qty = 0.0
+        if held.get(sym, 0.0) >= qty > 0:
+            return
+    logger.warning(f"  [order_ledger] BLOCKED {side} {sym}: {why}")
+    raise RiskLimitBlocked(why)
+
+
+def _position_cap_gate(req, snap) -> None:
+    """Refuse an entry that would take one name past its type's cap (stocks
+    7%, ETFs 10%, SH 8%; risk_gate.position_cap_for). Raises RiskLimitBlocked
+    with a BLOCK_ verdict, which manager_agent reports as blocked_by_design.
+
+    Shadow from 2026-12-19 to 12-23: the log and a replay of every paper buy
+    since March showed what it would stop (the Nov 20-23 SH burst to 80% of
+    equity, the May 6 repeat-basket burst). config.POSITION_CAP_ENFORCE=False
+    puts it back to logging only."""
+    import risk_gate
+    sym, side, qty = (getattr(req, "symbol", ""), getattr(req, "side", ""),
+                      getattr(req, "qty", 0))
+    pct = risk_gate.position_pct_check(sym, side, qty,
+                                       getattr(req, "limit_price", None), snap)
+    if not pct:
+        return
+    try:
+        import config
+        enforce = bool(getattr(config, "POSITION_CAP_ENFORCE", True))
+    except Exception:
+        enforce = True
+    if not enforce:
+        risk_gate.log(sym, side, qty, "SHADOW_BLOCK_POSITION_PCT",
+                      pct["reason"] + " (shadow: logged, not blocked)", True)
+        return
+    risk_gate.log(sym, side, qty, "BLOCK_POSITION_PCT", pct["reason"], False)
+    logger.warning(f"  [risk_gate] BLOCKED {side} {qty} {sym}: {pct['reason']}")
+    raise RiskLimitBlocked(f"BLOCK_POSITION_PCT: {pct['reason']}")
 
 
 def install():
@@ -318,16 +409,20 @@ def install():
                 # verdict names the rule that fired (BLOCK_CASH_FLOOR, …), so
                 # one prefix classifies the whole family.
                 raise RiskLimitBlocked(f"{verdict}: {reason}")
+            if verdict == "ALLOW_EXIT" and src != _clean("broker_stops", 24):
+                # A resting broker stop (broker_stops.py) reserves the shares,
+                # so this exit would be rejected "insufficient qty available".
+                # Free them first; broker_stops.refresh() re-places a stop for
+                # whatever is still held afterwards. Never blocks the exit.
+                try:
+                    import broker_stops
+                    broker_stops.release(self, getattr(req, "symbol", ""))
+                except Exception as _bse:
+                    logger.warning(f"  [order_ledger] broker stop release failed: {_bse}")
             if allowed and verdict not in ("ALLOW_EXIT", "ALLOW_UNVERIFIED"):
-                # Single-name cap, SHADOW only (risk_gate.position_pct_shadow):
-                # measured on every path to the broker, logged, never raised.
-                _pct = risk_gate.position_pct_shadow(
-                    getattr(req, "symbol", ""), getattr(req, "side", ""),
-                    getattr(req, "qty", 0), getattr(req, "limit_price", None), _snap)
-                if _pct:
-                    risk_gate.log(getattr(req, "symbol", ""), getattr(req, "side", ""),
-                                  getattr(req, "qty", 0), "SHADOW_BLOCK_POSITION_PCT",
-                                  _pct["reason"], True)
+                # Single-name cap by type, ENFORCED (Jack, 2026-12-23). Was
+                # shadow-only from 2026-12-19; see _position_cap_gate.
+                _position_cap_gate(req, _snap)
             if verdict not in ("ALLOW_EXIT", "ALLOW_UNVERIFIED"):
                 # An entry: it takes a slot. Only a BUY also takes cash — a
                 # short open raises it, so reserving its notional would tighten
@@ -341,6 +436,9 @@ def install():
             raise
         except Exception as e:
             logger.warning(f"  [order_ledger] risk gate unavailable: {e}")
+            # Fail open in general (a crashed gate must not take the firm
+            # offline), but never through a Chairman freeze.
+            _frozen_fallback(self, req)
         try:
             existing = getattr(req, "client_order_id", None)
             if req is not None and not existing:

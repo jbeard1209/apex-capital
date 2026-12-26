@@ -200,6 +200,8 @@ def run_moat_research(ticker: str) -> dict:
         return result
 
     cik    = f.get("cik")
+    from fe_edgar_fundamentals import aligned as _aligned  # `years` contract, 2026-12-23
+    f = _aligned(f)
     years  = f.get("years", [])
     revenue  = f.get("revenue", [])
     gp       = f.get("gross_profit", [])
