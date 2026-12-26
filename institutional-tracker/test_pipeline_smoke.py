@@ -40757,6 +40757,50 @@ class TestKalshiWeatherEdgeIsSafeAndShared(unittest.TestCase):
         self.assertGreater(perf["all_time"]["total_usd"], 1.9)
 
 
+class TestAClosedTradeReachesThePerformanceLedger(unittest.TestCase):
+    """2026-12-23 mass-fix audit: main.py's manager-exit path calls
+    record_outcome(ticker=, outcome=, pnl_pct=, exit_reason=, agents=), but
+    record_outcome took only (ticker, outcome, pnl_pct). Every call raised
+    TypeError, swallowed at DEBUG, so data/performance_ledger.json had 0
+    outcomes ever and every agent's win rate read as no data."""
+
+    def test_the_call_main_py_makes_is_accepted_and_recorded(self):
+        import tempfile, performance_ledger as pl
+        with tempfile.TemporaryDirectory() as d:
+            path = os.path.join(d, "ledger.json")
+            with patch.object(pl, "LEDGER_PATH", path):
+                pl.record_pick("TechSectorAnalyst", "NVDA", 4.0, "BUY")
+                ok = pl.record_outcome(ticker="NVDA", outcome="WIN", pnl_pct=6.5,
+                                       exit_reason="SELL", agents=["rd_team"])
+                self.assertTrue(ok)
+                out = pl.get_recent_outcomes(5)
+        self.assertEqual(len(out), 1)
+        self.assertEqual(out[0]["exit_reason"], "SELL")
+        self.assertIn("TechSectorAnalyst", out[0]["agents"])
+        self.assertIn("rd_team", out[0]["agents"])
+
+    def test_the_source_still_gets_credit_when_its_pick_aged_out(self):
+        import tempfile, performance_ledger as pl
+        with tempfile.TemporaryDirectory() as d:
+            path = os.path.join(d, "ledger.json")
+            with patch.object(pl, "LEDGER_PATH", path):
+                pl.record_outcome(ticker="ABBV", outcome="LOSS", pnl_pct=-3.0,
+                                  exit_reason="SELL", agents=["pod1_rd"])
+                out = pl.get_recent_outcomes(5)
+        self.assertEqual(out[0]["agents"], ["pod1_rd"])
+        self.assertEqual(out[0]["picks_attributed"], 0)
+
+    def test_main_py_calls_it_with_keywords_it_accepts(self):
+        import ast, inspect, performance_ledger as pl
+        params = set(inspect.signature(pl.record_outcome).parameters)
+        tree = ast.parse(Path(__file__).with_name("main.py").read_text())
+        calls = [n for n in ast.walk(tree) if isinstance(n, ast.Call)
+                 and getattr(n.func, "id", "") == "_rec_outcome"]
+        self.assertTrue(calls)
+        for c in calls:
+            self.assertLessEqual({k.arg for k in c.keywords}, params)
+
+
 class TestHeldStocksKeepAStopAtTheBroker(unittest.TestCase):
     """2026-12-24, open-bugs A5: every exit (the -7% stop, take-profit, the
     60-day sale, canary's -8%) is code on the VM, so a VM outage means nothing
