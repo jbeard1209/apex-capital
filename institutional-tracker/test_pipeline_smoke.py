@@ -49,18 +49,53 @@ _REAL_DISPATCH_DATA = None
 _DISPATCH_SANDBOX = None
 
 
+# ── No test may write live state the firm acts on (2026-12-26) ─────────────
+# The pre-push gate runs this suite twice in the Mac's LIVE tree, and an audit
+# hook on one run showed tests writing these real files:
+#   fi_executor.ARM_FILE          a test writes '{"armed": true}' to data/.fi_armed
+#                                 (cleaned up only if the run is not killed first)
+#   vm_state_monitor.STATE_FILE   fixtures write power TERMINATED/STOPPED, which
+#                                 email_buffer and catch_up read as "the VM is
+#                                 down": the Mac then sends the digest / runs exits
+#   hedge_exemption_outcomes      fixture SH exemptions feed the hedge carve-out's
+#                                 auto-disable failure rate
+#   signoff_ledger                fixture sign-offs land in the real ledger
+# Redirected for the whole module, like board_dispatch above.
+_LIVE_STATE = (
+    ("fi_executor", "ARM_FILE", ".fi_armed"),
+    ("vm_state_monitor", "STATE_FILE", "vm_state_monitor.json"),
+    ("hedge_exemption_outcomes", "OUTCOMES_PATH", "hedge_exemption_outcomes.json"),
+    ("hedge_exemption_outcomes", "STATE_PATH", "hedge_carveout_state.json"),
+    ("signoff_ledger", "LEDGER_PATH", "signoff_ledger.json"),
+    ("signoff_ledger", "SHADOW_LOG_PATH", "signoff_shadow_log.json"),
+    ("fi_credit_monitor", "CACHE_PATH", "fi_credit_conditions.json"),
+)
+_REAL_LIVE_STATE = []
+
+
 def setUpModule():
     global _REAL_DISPATCH_DATA, _DISPATCH_SANDBOX
     import board_dispatch
+    import importlib
     _DISPATCH_SANDBOX = tempfile.TemporaryDirectory(prefix="dispatch_sandbox_")
     _REAL_DISPATCH_DATA = board_dispatch.DATA
     board_dispatch.DATA = Path(_DISPATCH_SANDBOX.name)
+    for mod_name, attr, fname in _LIVE_STATE:
+        mod = importlib.import_module(mod_name)
+        real = getattr(mod, attr)
+        _REAL_LIVE_STATE.append((mod, attr, real))
+        fake = Path(_DISPATCH_SANDBOX.name) / "live_state" / fname
+        fake.parent.mkdir(exist_ok=True)
+        setattr(mod, attr, fake if isinstance(real, Path) else str(fake))
 
 
 def tearDownModule():
     import board_dispatch
     if _REAL_DISPATCH_DATA is not None:
         board_dispatch.DATA = _REAL_DISPATCH_DATA
+    while _REAL_LIVE_STATE:
+        mod, attr, real = _REAL_LIVE_STATE.pop()
+        setattr(mod, attr, real)
     if _DISPATCH_SANDBOX is not None:
         _DISPATCH_SANDBOX.cleanup()
 
@@ -1911,6 +1946,9 @@ class TestBackupRetentionCountsOnlySnapshots(unittest.TestCase):
             (bdir / "cit_inline").mkdir(parents=True)
             for name in ("2026-10-14_090001", "2026-10-15_090001", "2026-10-16_090001"):
                 (bdir / name).mkdir()
+                # complete dailies: run_backup writes a manifest last (2026-12-26:
+                # a folder without one is a run that died mid-copy)
+                (bdir / name / "_manifest.json").write_text("{}")
             (data / "x.json").write_text("{}")
             with patch.object(bd, "DATA_DIR", data), patch.object(bd, "BACKUP_DIR", bdir):
                 bd.run_backup(quiet=True)
@@ -40892,6 +40930,270 @@ class TestFirstEagleOnlyCrontabCut(unittest.TestCase):
         for keep in ("canary", "cro_buy_block", "short_covers", "backup", "job_failure_monitor"):
             self.assertIn(keep, alarmed, keep)
 
+
+
+
+# ── Section F (2026-12-26): bugs found in what still runs during the freeze ──
+
+class TestReconciliationSeesBuysAndTheFreeze(unittest.TestCase):
+    """F3. reconciliation_check's CRO_CRITICAL_BUY_VIOLATION compared
+    `str(o.side).lower() == "buy"`, but alpaca-py's OrderSide str() is
+    "OrderSide.BUY", so no order ever counted as a buy and the CRITICAL could
+    not fire. And nothing checked the broker for buys during the Chairman
+    freeze (Jack, 2026-12-23)."""
+
+    def _o(self, sym, side, coid=""):
+        from alpaca.trading.enums import OrderSide
+        return type("O", (), {"symbol": sym, "id": f"id-{sym}",
+                              "client_order_id": coid,
+                              "side": OrderSide.BUY if side == "buy" else OrderSide.SELL})()
+
+    def test_a_real_alpaca_buy_is_a_buy(self):
+        import reconciliation_check as rc
+        orders = [self._o("SPY", "buy"), self._o("CLOV", "sell")]
+        self.assertEqual([o.symbol for o in rc.buy_orders(orders)], ["SPY"])
+
+    def test_the_cro_check_uses_the_helper(self):
+        src = (Path(__file__).parent / "reconciliation_check.py").read_text()
+        self.assertNotIn('if str(o.side).lower() == "buy"]', src)
+        self.assertIn("today_buys = buy_orders(orders)", src)
+
+    def test_a_legacy_buy_under_a_freeze_is_a_violation(self):
+        import reconciliation_check as rc
+        orders = [self._o("SPY", "buy", "apex-vm-manageragent-abc123abc123")]
+        bad = rc.freeze_violations(orders, {"SPY": 10}, lambda o: "Legacy")
+        self.assertEqual([o.symbol for o in bad], ["SPY"])
+
+    def test_first_eagle_and_short_covers_are_not(self):
+        import reconciliation_check as rc
+        fe = self._o("NNN", "buy", "apex-vm-feexecutor-abc123abc123")
+        cover = self._o("XLE", "buy", "apex-vm-alpacatrader-abc123abc123")
+        sell = self._o("CLOV", "sell")
+        book = lambda o: "First Eagle" if o.symbol == "NNN" else "Legacy"
+        self.assertEqual(rc.freeze_violations([fe, cover, sell],
+                                              {"NNN": 5, "XLE": 0, "CLOV": 3}, book), [])
+
+    def test_the_freeze_check_is_on_the_checklist(self):
+        import reconciliation_check as rc
+        self.assertIn("CHAIRMAN_FREEZE", rc._CHECKS)
+
+
+class TestCanaryUnderAFreezeOnlyExits(unittest.TestCase):
+    """F2. canary ORANGE fires when any one holding is 5% under cost, and its
+    cascade woke the CRO, Review, Manager, board and IRM (emails, votes,
+    orders) every 45 minutes. Under the Chairman freeze those teams are
+    frozen; only the exit enforcer may run."""
+
+    def _run(self, frozen):
+        import canary_agent as ca
+        calls = []
+        fake = {n: MagicMock() for n in ("risk_manager_agent", "review_agent",
+                                          "manager_agent", "board_meeting",
+                                          "irm_review_agent")}
+        for n, m in fake.items():
+            for attr in ("run_risk_manager", "run_review", "run_manager",
+                         "run_board_meeting", "run_irm_daily"):
+                getattr(m, attr).side_effect = (lambda *a, _n=n, **k: calls.append(_n) or {})
+        pause = ({"active": True, "freeze": True, "reason": "test"} if frozen else None)
+        with patch.dict(sys.modules, fake), \
+             patch("risk_gate.pause_state", return_value=pause), \
+             patch.object(ca, "_enforce_canary_exits",
+                          side_effect=lambda a: calls.append("exits")), \
+             patch("single_writer.designated_host", return_value=""), \
+             patch("single_writer.this_host", return_value="vm"):
+            ca._emergency_response_cascade({"level": "RED", "triggers": ["x"]})
+        return calls
+
+    def test_frozen_runs_exits_only(self):
+        self.assertEqual(self._run(frozen=True), ["exits"])
+
+    def test_POISON_PILL_unfrozen_runs_the_cascade(self):
+        calls = self._run(frozen=False)
+        self.assertIn("exits", calls)
+        self.assertIn("board_meeting", calls)
+        self.assertIn("manager_agent", calls)
+
+    def test_red_skips_the_emergency_board_under_a_freeze(self):
+        """run_canary's RED branch also called board_meeting directly."""
+        import canary_agent as ca
+        tree = ast.parse((Path(__file__).parent / "canary_agent.py").read_text())
+        fn = next(n for n in ast.walk(tree)
+                  if isinstance(n, ast.FunctionDef) and n.name == "run_canary")
+        guarded = False
+        for n in ast.walk(fn):
+            if isinstance(n, ast.If) and "_chairman_freeze_active" in ast.unparse(n.test):
+                if "call_emergency_board_meeting" in ast.unparse(n):
+                    guarded = True
+        self.assertTrue(guarded, "call_emergency_board_meeting is not behind the freeze check")
+
+    def test_a_market_holiday_is_closed(self):
+        """2026-12-25 was a Friday; the clock rule said open all session."""
+        import canary_agent as ca
+        with patch.object(ca, "_broker_clock_is_open", return_value=False):
+            self.assertFalse(ca._is_market_open())
+        with patch.object(ca, "_broker_clock_is_open", return_value=True):
+            self.assertTrue(ca._is_market_open())
+
+    def test_the_alert_says_from_cost_not_today(self):
+        src = (Path(__file__).parent / "canary_agent.py").read_text()
+        self.assertNotIn("down {pnl:.1f}% today", src)
+
+
+class TestBackupsKeepHistoriesAndGoodSnapshots(unittest.TestCase):
+    """F4. backup_data copied top-level *.json only, so the .jsonl/.csv
+    histories (reconciliation, scoreboard, P&L, the real-money Kalshi ledger)
+    were never backed up; and a run that died mid-copy left a dated folder that
+    counted as one of the three kept snapshots."""
+
+    def setUp(self):
+        import backup_data as bd
+        self.bd = bd
+        self.root = Path(tempfile.mkdtemp())
+        self.data = self.root / "data"
+        self.data.mkdir()
+        for name in ("state.json", "reconciliation_history.jsonl",
+                     "scoreboard_history.csv", "kalshi_copytrade_ledger.jsonl"):
+            (self.data / name).write_text("x\n")
+        for p in (patch.object(bd, "DATA_DIR", self.data),
+                  patch.object(bd, "BACKUP_DIR", self.data / "backups")):
+            p.start(); self.addCleanup(p.stop)
+        self.addCleanup(shutil.rmtree, self.root, True)
+
+    def test_histories_are_in_the_snapshot(self):
+        r = self.bd.run_backup(quiet=True)
+        for name in ("state.json", "reconciliation_history.jsonl",
+                     "scoreboard_history.csv", "kalshi_copytrade_ledger.jsonl"):
+            self.assertIn(name, r["files_copied"])
+
+    def test_broken_snapshots_never_push_out_good_ones(self):
+        b = self.data / "backups"
+        b.mkdir()
+        for d in ("2026-12-01_090000", "2026-12-02_090000"):      # complete
+            (b / d).mkdir(); (b / d / "_manifest.json").write_text("{}")
+        for d in ("2026-12-03_090000", "2026-12-04_090000",
+                  "2026-12-05_090000"):                            # died mid-copy
+            (b / d).mkdir(); (b / d / "state.json").write_text("x")
+        self.bd.run_backup(quiet=True)
+        left = sorted(d.name for d in b.iterdir())
+        self.assertIn("2026-12-01_090000", left)
+        self.assertIn("2026-12-02_090000", left)
+        self.assertEqual(len(left), 3, left)
+        self.assertTrue(all((b / d / "_manifest.json").exists() for d in left))
+
+
+class TestACrashedGateStillHoldsTheFreeze(unittest.TestCase):
+    """F5. risk_gate.check catches every exception and returned
+    ALLOW_UNVERIFIED, and its try covers the exit test and the pause test. So
+    anything raising before the pause was read let a BUY through a Chairman
+    freeze, and order_ledger's PR-125 fallback never ran (check never
+    raises)."""
+
+    def _check(self, side, frozen=True):
+        import risk_gate as rg
+        pause = {"active": True, "freeze": True, "source": "chairman_freeze:test",
+                 "reason": "freeze"} if frozen else None
+        snap = {"cash": 50000.0, "portfolio_value": 100000.0,
+                "positions": {}, "open_buys": {}}
+        with patch("single_writer.is_risk_reducing", side_effect=RuntimeError("boom")), \
+             patch.object(rg, "pause_state", return_value=pause):
+            return rg.check("SPY", side, 1, 500.0, snap=snap)
+
+    def test_a_buy_is_blocked(self):
+        allowed, verdict, _ = self._check("buy")
+        self.assertFalse(allowed)
+        self.assertEqual(verdict, "BLOCK_BOARD_PAUSE")
+
+    def test_a_sell_still_goes(self):
+        allowed, _, _ = self._check("sell")
+        self.assertTrue(allowed)
+
+    def test_POISON_PILL_no_freeze_fails_open_as_before(self):
+        allowed, verdict, _ = self._check("buy", frozen=False)
+        self.assertTrue(allowed)
+        self.assertEqual(verdict, "ALLOW_UNVERIFIED")
+
+
+class TestSmartMoneyDoesNotCreateAnEmptyDb(unittest.TestCase):
+    """fe_smart_money opened historical_13f.db with a plain connect(), which
+    creates an empty file when the DB is missing; fe_pipeline's 13F funnel
+    then saw `.exists()` true and failed on "no such table"."""
+
+    def test_missing_db_stays_missing(self):
+        import fe_smart_money as sm
+        d = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, d, True)
+        db = d / "historical_13f.db"
+        with patch.object(sm, "DB_PATH", str(db)):
+            r = sm.check_smart_money("NNN")
+        self.assertFalse(db.exists(), "check_smart_money created an empty DB")
+        self.assertEqual(r["smart_money_signal"], "NEUTRAL")
+        self.assertIn("DB query failed", r.get("note", ""))
+
+
+class TestTheSuiteCannotWriteLiveState(unittest.TestCase):
+    """F12. The suite runs in the Mac's live tree on every push; these files
+    change what the firm does (arm file, VM-down signal, hedge kill switch,
+    sign-off ledger). setUpModule must keep every one of them in a sandbox."""
+
+    def test_every_live_state_path_is_sandboxed(self):
+        import importlib
+        real_data = (Path(__file__).resolve().parent / "data").resolve()
+        self.assertTrue(_LIVE_STATE)
+        for mod_name, attr, _ in _LIVE_STATE:
+            p = Path(getattr(importlib.import_module(mod_name), attr)).resolve()
+            self.assertNotEqual(p.parent, real_data, f"{mod_name}.{attr} is live: {p}")
+
+
+class TestExitsRoundTwo(unittest.TestCase):
+    """F9/F10/F11 (2026-12-26)."""
+
+    def _trader(self, plpc, sent):
+        import alpaca_trader as AT
+        from types import SimpleNamespace as NS
+        from alpaca.trading.requests import MarketOrderRequest
+        from alpaca.trading.enums import OrderSide, TimeInForce
+        t = AT.AlpacaTrader.__new__(AT.AlpacaTrader)
+        class C:
+            def get_all_positions(self):
+                return [NS(symbol="OLD", qty="10", qty_available="10",
+                           avg_entry_price="10", current_price="10",
+                           market_value="100", unrealized_pl="0",
+                           unrealized_plpc=str(plpc), side="long")]
+            def submit_order(self, r):
+                sent.append(r); return NS(id="x", status="accepted")
+        t.client = C()
+        t._MarketOrderRequest, t._OrderSide, t._TimeInForce = \
+            MarketOrderRequest, OrderSide, TimeInForce
+        return t
+
+    def test_an_undated_position_is_reported_not_called_one_day_old(self):
+        sent = []
+        t = self._trader(0.0, sent)
+        with self.assertLogs("alpaca_trader", level="WARNING") as cm:
+            self.assertEqual(t.enforce_risk_rules({}), [])
+        self.assertIn("no entry date", " ".join(cm.output))
+
+    def test_an_undated_position_still_gets_its_stop(self):
+        sent = []
+        t = self._trader(-0.10, sent)
+        with self.assertLogs("alpaca_trader", level="WARNING"):
+            out = t.enforce_risk_rules({})
+        self.assertEqual([o["ticker"] for o in out], ["OLD"])
+
+    def test_step0_uses_the_live_mark(self):
+        from alpaca_trader import stale_exit_still_due as due
+        self.assertTrue(due("-0.08"))
+        self.assertTrue(due(0.25))
+        self.assertFalse(due("-0.03"), "a recovered name was force-sold")
+        self.assertTrue(due(None))
+        src = (Path(__file__).parent / "main.py").read_text()
+        self.assertIn("stale_exit_still_due", src)
+
+    def test_no_scoreboard_row_on_a_market_holiday(self):
+        import scoreboard as sb
+        with patch.object(sb, "broker_trading_day", return_value=False), \
+             patch.object(sb, "compute", side_effect=AssertionError("computed")):
+            self.assertEqual(sb.main(["--record"]), 0)
 
 
 class TestARefusedValuationDoesNotHogTheResearchQueue(unittest.TestCase):

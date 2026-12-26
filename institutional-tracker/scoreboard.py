@@ -422,9 +422,30 @@ def render(board):
     return "\n".join(lines) + "\n"
 
 
+def broker_trading_day(day=None):
+    """True/False from Alpaca's market calendar for `day` (UTC date), or None
+    when the calendar cannot be read."""
+    try:
+        from dotenv import load_dotenv
+        load_dotenv(BASE / ".env")
+        from alpaca.trading.client import TradingClient
+        from alpaca.trading.requests import GetCalendarRequest
+        day = day or datetime.now(timezone.utc).date()
+        c = TradingClient(os.environ["ALPACA_API_KEY"], os.environ["ALPACA_SECRET_KEY"],
+                          paper=True)
+        return bool(c.get_calendar(GetCalendarRequest(start=day, end=day)))
+    except Exception:
+        return None
+
+
 def main(argv=None):
     argv = sys.argv[1:] if argv is None else argv
     if "--record" in argv:
+        # Not on a market holiday (2026-12-25 wrote a Friday row with no
+        # trading in it). Unreadable calendar -> record as before.
+        if "--force" not in argv and broker_trading_day() is False:
+            print("market closed today (broker calendar): no scoreboard row recorded")
+            return 0
         board = record(compute())
         print(render(board), end="")
         return 0 if board["status"] == "RECONCILED" else 1
