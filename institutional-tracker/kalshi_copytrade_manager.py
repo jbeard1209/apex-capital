@@ -213,9 +213,10 @@ def breaker_reset_at():
 
 
 def breaker_window_start(now):
-    """Settled copies opened at or after this count toward the breaker: the
-    last 7 days, or since `--reset-breaker` if that is more recent. Open
-    positions count regardless of age (only a reset drops them)."""
+    """Settled copies that SETTLED at or after this count toward the breaker:
+    the last 7 days, or since `--reset-breaker` if that is more recent. Open
+    positions count regardless of age (only a reset drops them, and a reset
+    drops everything opened before it)."""
     reset = breaker_reset_at()
     week_ago = now - timedelta(days=7)
     return max(week_ago, reset) if reset else week_ago
@@ -342,8 +343,12 @@ def check_health(now=None, rows=None, balance=None, market=None, fetch=None):
         # old: a 2028 market must not age out of the breaker after a week
         # (the first version of this did; caught before deploy, 2026-11-09).
         # Settled losses count for 7 days, so one bad week does not pause
-        # copying forever.
-        if not settled or opened >= since:
+        # copying forever. The 7 days run from SETTLEMENT: until 2026-12-10
+        # they ran from the opening date, so a position held over a week was
+        # counted while open and vanished the moment it settled as a loss.
+        ended = (ct._parse_ts(mk.get("settlement_ts") or mk.get("close_time") or "")
+                 or opened)
+        if not settled or ended >= since:
             real7 += realised + unrealised
     if unreadable:
         add("MARKS_UNREADABLE", f"could not price {len(unreadable)} market(s) "
