@@ -338,6 +338,21 @@ def _build_anonymous_briefing(reports: dict) -> dict:
 # domain perspective. Returns a structured Position dict.
 # =============================================================================
 
+# G9 (2026-12-26). The Chief of Staff, CRO and IRM papers proposed "SELL
+# <worst position> — stop-loss breach" for whatever the worst holding was, at
+# any P&L; only the Manager's paper checked the stop. Every automatic board
+# proposed selling MAR/CLX at -4% (then vetoed it), 4x a day from Dec 21.
+STOP_LOSS_BREACH_PCT = -7.0
+
+
+def _stop_breached(worst: dict) -> bool:
+    """Is the worst holding actually past the -7% stop?"""
+    try:
+        return bool(worst) and float(worst.get("pnl_pct", 0) or 0) < STOP_LOSS_BREACH_PCT
+    except (TypeError, ValueError):
+        return False
+
+
 def _position_manager_agent(briefing: dict) -> dict:
     """Manager Agent: execution & capital allocation perspective."""
     ra = briefing["report_a"]
@@ -353,7 +368,7 @@ def _position_manager_agent(briefing: dict) -> dict:
     worst_pnl    = worst.get("pnl_pct", 0) if worst else 0
 
     # Position on BA
-    if worst_pnl < -7:
+    if _stop_breached(worst):
         positions.append(
             f"The worst position ({worst_ticker}, {worst_pnl:+.1f}%) has already "
             f"breached our stop-loss policy. This is non-negotiable — exit immediately. "
@@ -477,20 +492,21 @@ def _position_chief_of_staff(briefing: dict) -> dict:
 
     # Position on the stop-loss breach
     worst = ra["performance"].get("worst_position") or {}
-    positions.append(
-        f"The worst position at {worst.get('pnl_pct', 0):+.1f}% is a policy breach. "
-        f"I support the Manager Agent closing it immediately. Strategically, this also "
-        f"suggests the stop-loss enforcement step in the pipeline may need a dedicated "
-        f"pre-market check — not just end-of-day."
-    )
-    _cos_close_id = f"CLOSE_{worst.get('ticker', 'UNKNOWN')}"
-    actions.append({
-        "id":       _cos_close_id,
-        "action":   f"SELL {worst.get('ticker', 'UNKNOWN')} — stop-loss breach",
-        "urgency":  "IMMEDIATE",
-        "executor": "Manager Agent",
-    })
-    vote_weight[_cos_close_id] = "STRONG"
+    if _stop_breached(worst):
+        positions.append(
+            f"The worst position at {worst.get('pnl_pct', 0):+.1f}% is a policy breach. "
+            f"I support the Manager Agent closing it immediately. Strategically, this also "
+            f"suggests the stop-loss enforcement step in the pipeline may need a dedicated "
+            f"pre-market check — not just end-of-day."
+        )
+        _cos_close_id = f"CLOSE_{worst.get('ticker', 'UNKNOWN')}"
+        actions.append({
+            "id":       _cos_close_id,
+            "action":   f"SELL {worst.get('ticker', 'UNKNOWN')} — stop-loss breach",
+            "urgency":  "IMMEDIATE",
+            "executor": "Manager Agent",
+        })
+        vote_weight[_cos_close_id] = "STRONG"
 
     # Position on R&D expansion
     positions.append(
@@ -545,20 +561,21 @@ def _position_risk_manager(briefing: dict) -> dict:
 
     # Hard line on stop-loss
     worst = ra["performance"].get("worst_position") or {}
-    positions.append(
-        f"Stop-loss is not a recommendation — it is a rule. {worst.get('ticker','BA')} "
-        f"at {worst.get('pnl_pct', 0):+.1f}% should have been closed automatically. "
-        f"The fact that it wasn't means either the rule didn't fire or the pipeline "
-        f"didn't run. Either way: close it now, then diagnose why it wasn't caught."
-    )
-    _crm_close_id = f"CLOSE_{worst.get('ticker','UNKNOWN')}"
-    actions.append({
-        "id":       _crm_close_id,
-        "action":   f"SELL {worst.get('ticker','UNKNOWN')} — stop-loss rule enforcement",
-        "urgency":  "IMMEDIATE",
-        "executor": "Manager Agent",
-    })
-    vote_weight[_crm_close_id] = "STRONG"
+    if _stop_breached(worst):
+        positions.append(
+            f"Stop-loss is not a recommendation — it is a rule. {worst.get('ticker','BA')} "
+            f"at {worst.get('pnl_pct', 0):+.1f}% should have been closed automatically. "
+            f"The fact that it wasn't means either the rule didn't fire or the pipeline "
+            f"didn't run. Either way: close it now, then diagnose why it wasn't caught."
+        )
+        _crm_close_id = f"CLOSE_{worst.get('ticker','UNKNOWN')}"
+        actions.append({
+            "id":       _crm_close_id,
+            "action":   f"SELL {worst.get('ticker','UNKNOWN')} — stop-loss rule enforcement",
+            "urgency":  "IMMEDIATE",
+            "executor": "Manager Agent",
+        })
+        vote_weight[_crm_close_id] = "STRONG"
 
     # Hard line on concentration — trim each breaching position
     positions.append(
@@ -713,21 +730,22 @@ def _position_independent_risk_manager(briefing: dict) -> dict:
 
     # Position on the stop-loss breach
     worst = ra["performance"].get("worst_position") or {}
-    positions.append(
-        f"The {worst.get('ticker','BA')} position at {worst.get('pnl_pct',0):+.1f}% "
-        f"is a policy violation. I agree with closing it immediately. But I want to "
-        f"flag the systemic issue: the stop-loss rule apparently did not fire automatically. "
-        f"That enforcement gap needs a root-cause review — was the pipeline not running, "
-        f"or did the rule misfire?"
-    )
-    _irm_close_id = f"CLOSE_{worst.get('ticker','UNKNOWN')}"
-    actions.append({
-        "id":       _irm_close_id,
-        "action":   f"SELL {worst.get('ticker','UNKNOWN')} immediately. Post-close: diagnose why stop-loss did not auto-execute.",
-        "urgency":  "IMMEDIATE",
-        "executor": "Manager Agent",
-    })
-    vote_weight[_irm_close_id] = "STRONG"
+    if _stop_breached(worst):
+        positions.append(
+            f"The {worst.get('ticker','BA')} position at {worst.get('pnl_pct',0):+.1f}% "
+            f"is a policy violation. I agree with closing it immediately. But I want to "
+            f"flag the systemic issue: the stop-loss rule apparently did not fire automatically. "
+            f"That enforcement gap needs a root-cause review — was the pipeline not running, "
+            f"or did the rule misfire?"
+        )
+        _irm_close_id = f"CLOSE_{worst.get('ticker','UNKNOWN')}"
+        actions.append({
+            "id":       _irm_close_id,
+            "action":   f"SELL {worst.get('ticker','UNKNOWN')} immediately. Post-close: diagnose why stop-loss did not auto-execute.",
+            "urgency":  "IMMEDIATE",
+            "executor": "Manager Agent",
+        })
+        vote_weight[_irm_close_id] = "STRONG"
 
     # Measured support on cash deployment
     positions.append(

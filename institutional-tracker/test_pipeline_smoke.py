@@ -41569,3 +41569,32 @@ class TestCITDoesNotPauseBuysOverItsOwnLogs(unittest.TestCase):
         src = open(os.path.join(os.path.dirname(os.path.abspath(__file__)),
                                 "cit_director.py")).read()
         self.assertIn("emergency_board_issues(_stale_now)", src)
+
+
+class TestTheBoardOnlyCallsARealStopBreach(unittest.TestCase):
+    """G9 (2026-12-26). Three board position papers (Chief of Staff, CRO,
+    IRM) proposed "SELL <worst position> — stop-loss breach" for whatever the
+    worst holding was, at any P&L. Every main.py run's automatic board
+    proposed selling MAR/CLX at -4% and then vetoed it, 4x a day since Dec 21;
+    had it passed, a stock nowhere near its stop would have been sold. Only the
+    Manager's paper checked the -7% stop."""
+
+    PAPERS = ("_position_manager_agent", "_position_chief_of_staff",
+              "_position_risk_manager", "_position_independent_risk_manager")
+
+    def _closes(self, pnl):
+        import board_meeting as bm
+        with patch("board_rememberer.main", return_value={"reminders": []}):
+            b = bm._build_anonymous_briefing({})
+        b["report_a"]["performance"]["worst_position"] = {"ticker": "MAR",
+                                                          "pnl_pct": pnl}
+        return {n: [a["id"] for a in getattr(bm, n)(b).get("actions", [])
+                    if a["id"].startswith("CLOSE_")] for n in self.PAPERS}
+
+    def test_a_holding_above_the_stop_is_not_sold(self):
+        for paper, closes in self._closes(-4.0).items():
+            self.assertEqual(closes, [], paper)
+
+    def test_a_real_breach_is_still_closed_by_every_paper(self):
+        for paper, closes in self._closes(-9.0).items():
+            self.assertEqual(closes, ["CLOSE_MAR"], paper)
