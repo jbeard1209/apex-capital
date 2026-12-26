@@ -14965,7 +14965,8 @@ class TestCoherenceLaws(unittest.TestCase):
         real = cl._scheduled_pipeline_runs_today
         try:
             cl._scheduled_pipeline_runs_today = lambda now: 0
-            with patch.object(cl, "_this_host", lambda: "apexcapitalc"), \
+            with patch.object(cl, "_pipeline_cron_entries", lambda: []), \
+                 patch.object(cl, "_this_host", lambda: "apexcapitalc"), \
                  patch.object(cl, "_designated_pipeline_host", lambda: "apexcapitalc"):
                 r = cl.law_runs_match_schedule()
             self.assertEqual(r.verdict, cl.VIOLATED, r.detail)
@@ -16128,6 +16129,73 @@ class TestCoherenceLaws(unittest.TestCase):
                           "without this the job logs a failure on every run and "
                           "stops being read")
 
+
+
+class TestAWeekdayPipelineIsScheduledOnSaturday(unittest.TestCase):
+    """`runs_match_schedule` said "main.py ZERO times ... not scheduled anywhere"
+    every weekend, about a crontab holding four `* * 1-5` main.py lines. "Not
+    today" and "not at all" both came back as 0 and only one is a fault.
+    """
+
+    WEEKDAY_CRON = (
+        "45 13 * * 1-5 cd /x && python3 main.py >> logs/c.log 2>&1\n"
+        "0 16 * * 1-5 cd /x && python3 main.py >> logs/c.log 2>&1\n"
+        "0 18 * * 1-5 cd /x && python3 main.py >> logs/c.log 2>&1\n"
+        "15 20 * * 1-5 cd /x && python3 main.py >> logs/c.log 2>&1\n")
+    FRI = datetime(2026, 12, 25, 23, 30)
+    SAT = datetime(2026, 12, 26, 14, 30)
+
+    def _run(self, cron, now, starts):
+        import tempfile
+        import coherence_laws as cl
+        import schedule_expectations as se
+        with tempfile.TemporaryDirectory() as td:
+            (Path(td) / "pipeline_heartbeat.json").write_text(
+                json.dumps({"starts": [s.isoformat() for s in starts]}))
+            # Both routes to the crontab, so this pins behaviour, not plumbing.
+            done = subprocess.CompletedProcess(["crontab", "-l"], 0, cron, "")
+            with patch.object(cl, "DATA_DIR", Path(td)), \
+                 patch.object(cl, "_this_host", lambda: "vm"), \
+                 patch.object(cl, "_designated_pipeline_host", lambda: "vm"), \
+                 patch.object(se.subprocess, "run", lambda *a, **k: done):
+                return cl, cl.law_runs_match_schedule(now=now)
+
+    def _friday(self):
+        return [self.FRI.replace(hour=h, minute=0) for h in (13, 16, 18, 20)]
+
+    def test_a_weekend_with_no_runs_holds(self):
+        for day in (self.SAT, self.SAT + timedelta(days=1)):
+            cl, r = self._run(self.WEEKDAY_CRON, day, self._friday())
+            self.assertEqual(r.verdict, cl.HOLDS, r.detail)
+            self.assertEqual(r.n_examined, 4)
+
+    def test_a_crontab_that_lost_main_py_is_still_a_violation(self):
+        for day in (self.FRI, self.SAT):
+            for cron in ("5 * * * * python3 canary_agent.py\n",
+                         "#" + self.WEEKDAY_CRON.replace("\n", "\n#")):
+                cl, r = self._run(cron, day, self._friday())
+                self.assertEqual(r.verdict, cl.VIOLATED, r.detail)
+                self.assertIn("ZERO times", r.detail)
+
+    def test_a_weekend_run_nobody_scheduled_is_an_overrun(self):
+        cl, r = self._run(self.WEEKDAY_CRON, self.SAT, self._friday() + [self.SAT])
+        self.assertEqual(r.verdict, cl.VIOLATED, r.detail)
+        self.assertEqual(r.evidence, [{"observed": 1, "intended": 0}])
+
+    def test_the_weekday_count_is_unchanged(self):
+        cl, r = self._run(self.WEEKDAY_CRON, self.FRI, self._friday())
+        self.assertEqual(r.verdict, cl.HOLDS, r.detail)
+        self.assertIn("4 start(s) today, 4 scheduled", r.detail)
+        cl, r = self._run(self.WEEKDAY_CRON, self.FRI, self._friday()[:3])
+        self.assertEqual(r.verdict, cl.VIOLATED, "a missed weekday run")
+
+    def test_the_day_field_is_read_not_guessed(self):
+        """`0,6` ran on no weekend and every weekday under the old check."""
+        cron = "0 9 * * 0,6 python3 main.py\n"
+        cl, r = self._run(cron, self.SAT, [self.SAT])
+        self.assertEqual(r.verdict, cl.HOLDS, r.detail)
+        cl, r = self._run(cron, self.FRI, [self.FRI])
+        self.assertEqual(r.verdict, cl.VIOLATED, "Friday is not in 0,6")
 
 
 class TestTheSuiteDoesNotWriteLiveState(unittest.TestCase):
