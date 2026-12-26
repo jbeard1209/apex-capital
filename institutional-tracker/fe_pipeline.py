@@ -909,10 +909,6 @@ def run_pipeline() -> dict:
     return pipeline_log
 
 
-if __name__ == "__main__":
-    run_pipeline()
-
-
 # ============================================================================
 # STEP 0 -- RESEARCH LIBRARY INTEGRATION
 # ============================================================================
@@ -1198,3 +1194,9 @@ def run_pipeline_v2() -> dict:
 
     logger.info("[Pipeline] Done.")
     return pipeline_log
+
+
+# Keep this LAST: it runs where it stands, so anything defined below it does not
+# exist yet when cron runs this file (TestTheMainBlockRunsLast).
+if __name__ == "__main__":
+    run_pipeline()
