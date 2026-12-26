@@ -35,6 +35,11 @@ from datetime import datetime
 from pathlib import Path
 from typing import Optional
 
+
+def _fmt_rsi(rsi) -> str:
+    """Width-5 RSI; 'n/a' when research_team had no price history (rsi None)."""
+    return f"{rsi:>5.1f}" if isinstance(rsi, (int, float)) else f"{'n/a':>5}"
+
 import numpy as np
 import pandas as pd
 import yfinance as yf
@@ -837,7 +842,7 @@ class RDTeamLeader:
                     lines.append(
                         f"    • {pick['ticker']:<7} {conv:<5}  "
                         f"Trend:{mom.get('trend','?'):<9}  "
-                        f"RSI:{mom.get('rsi_14', 0):>5.1f}  "
+                        f"RSI:{_fmt_rsi(mom.get('rsi_14'))}  "
                         f"1M vs 50MA:{mom.get('pct_from_50ma', 0):>+6.1f}%"
                     )
                     reasons = pick.get("reasons", [])
@@ -861,7 +866,7 @@ class RDTeamLeader:
                 lines.append(
                     f"  {p['ticker']:<7} {p.get('specialty','?'):<26} "
                     f"{conv:<5} {p.get('investment_horizon','?'):<12} "
-                    f"{mom.get('trend','?'):<10} {mom.get('rsi_14',0):>5.1f}"
+                    f"{mom.get('trend','?'):<10} {_fmt_rsi(mom.get('rsi_14'))}"
                 )
                 if p.get("reasons"):
                     lines.append(f"    → {p['reasons'][0][:70]}")
@@ -1105,7 +1110,7 @@ class RDTeamLeader:
               <td style="padding:9px 8px;color:#f0c000;">{conv}</td>
               <td style="padding:9px 8px;">{horizon_badge}</td>
               <td style="padding:9px 8px;color:{trend_c};">{mom.get('trend','—')}</td>
-              <td style="padding:9px 8px;color:#c9d1d9;">{mom.get('rsi_14',0):.0f}</td>
+              <td style="padding:9px 8px;color:#c9d1d9;">{_fmt_rsi(mom.get('rsi_14')).strip()}</td>
             </tr>
             <tr>
               <td colspan="6" style="padding:0 8px 9px 8px;color:#8b949e;font-size:12px;
