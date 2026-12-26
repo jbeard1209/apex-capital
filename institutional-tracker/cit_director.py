@@ -386,6 +386,30 @@ _ERROR_CLASS_RE = re.compile(
 UNCLASSIFIED_ERROR = "unclassified"
 
 
+# Stale issues of these categories never call an emergency board. G3
+# (2026-12-26): CIT's own "N ERROR lines — dominant: unclassified" finding is a
+# CODE_BUG about log volume; escalated 3+ times it called an emergency board
+# almost daily, which scored it Risk 9/10 and paused buys for 24 h (498
+# BLOCK_BOARD_PAUSE refusals in 30 days). A board's levers are buy pauses and
+# exposure cuts, and neither fixes code. Engineering issues stay with CIT and
+# the Chairman queue.
+_NO_EMERGENCY_BOARD_CATEGORIES = frozenset({"CODE_BUG", "PIPELINE"})
+_EMERGENCY_META_KW = ("CoS meeting request", "Stale issue ISS-",
+                      "BOARD VOTE", "Market alert:")
+
+
+def emergency_board_issues(stale_issues) -> list:
+    """Stale HIGH/CRITICAL issues, escalated 3+ times, that a board can act on."""
+    return [
+        i for i in (stale_issues or [])
+        if i.get("severity") in ("CRITICAL", "HIGH")
+        and i.get("escalation_count", 0) >= 3
+        and str(i.get("category", "")).upper() not in _NO_EMERGENCY_BOARD_CATEGORIES
+        and not any(kw in i.get("title", "") + i.get("description", "")
+                    for kw in _EMERGENCY_META_KW)
+    ]
+
+
 def _error_key(sample: str) -> str:
     """Component tag, else exception class, else UNCLASSIFIED_ERROR.
 
@@ -4769,15 +4793,7 @@ class CITDirector:
 
             # ── Phase D: Stale issue audit and emergency check ────────────────
             _stale_now = _it.get_stale_issues(hours=48)
-            _meta_kw   = ("CoS meeting request", "Stale issue ISS-",
-                          "BOARD VOTE", "Market alert:")
-            _hi_stale  = [
-                i for i in _stale_now
-                if i.get("severity") in ("CRITICAL", "HIGH")
-                and i.get("escalation_count", 0) >= 3
-                and not any(kw in i.get("title", "") + i.get("description", "")
-                            for kw in _meta_kw)
-            ]
+            _hi_stale  = emergency_board_issues(_stale_now)
             if _hi_stale:
                 logger.warning(
                     f"  [CIT Stale Audit] {len(_hi_stale)} HIGH/CRITICAL issue(s) with "
