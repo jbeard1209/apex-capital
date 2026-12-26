@@ -49,18 +49,52 @@ _REAL_DISPATCH_DATA = None
 _DISPATCH_SANDBOX = None
 
 
+# ── No test may write live state the firm acts on (2026-12-26) ─────────────
+# The pre-push gate runs this suite twice in the Mac's LIVE tree, and an audit
+# hook on one run showed tests writing these real files:
+#   fi_executor.ARM_FILE          a test writes '{"armed": true}' to data/.fi_armed
+#                                 (cleaned up only if the run is not killed first)
+#   vm_state_monitor.STATE_FILE   fixtures write power TERMINATED/STOPPED, which
+#                                 email_buffer and catch_up read as "the VM is
+#                                 down": the Mac then sends the digest / runs exits
+#   hedge_exemption_outcomes      fixture SH exemptions feed the hedge carve-out's
+#                                 auto-disable failure rate
+#   signoff_ledger                fixture sign-offs land in the real ledger
+# Redirected for the whole module, like board_dispatch above.
+_LIVE_STATE = (
+    ("fi_executor", "ARM_FILE", ".fi_armed"),
+    ("vm_state_monitor", "STATE_FILE", "vm_state_monitor.json"),
+    ("hedge_exemption_outcomes", "OUTCOMES_PATH", "hedge_exemption_outcomes.json"),
+    ("hedge_exemption_outcomes", "STATE_PATH", "hedge_carveout_state.json"),
+    ("signoff_ledger", "LEDGER_PATH", "signoff_ledger.json"),
+    ("signoff_ledger", "SHADOW_LOG_PATH", "signoff_shadow_log.json"),
+)
+_REAL_LIVE_STATE = []
+
+
 def setUpModule():
     global _REAL_DISPATCH_DATA, _DISPATCH_SANDBOX
     import board_dispatch
+    import importlib
     _DISPATCH_SANDBOX = tempfile.TemporaryDirectory(prefix="dispatch_sandbox_")
     _REAL_DISPATCH_DATA = board_dispatch.DATA
     board_dispatch.DATA = Path(_DISPATCH_SANDBOX.name)
+    for mod_name, attr, fname in _LIVE_STATE:
+        mod = importlib.import_module(mod_name)
+        real = getattr(mod, attr)
+        _REAL_LIVE_STATE.append((mod, attr, real))
+        fake = Path(_DISPATCH_SANDBOX.name) / "live_state" / fname
+        fake.parent.mkdir(exist_ok=True)
+        setattr(mod, attr, fake if isinstance(real, Path) else str(fake))
 
 
 def tearDownModule():
     import board_dispatch
     if _REAL_DISPATCH_DATA is not None:
         board_dispatch.DATA = _REAL_DISPATCH_DATA
+    while _REAL_LIVE_STATE:
+        mod, attr, real = _REAL_LIVE_STATE.pop()
+        setattr(mod, attr, real)
     if _DISPATCH_SANDBOX is not None:
         _DISPATCH_SANDBOX.cleanup()
 
@@ -41020,6 +41054,72 @@ class TestSmartMoneyDoesNotCreateAnEmptyDb(unittest.TestCase):
         self.assertFalse(db.exists(), "check_smart_money created an empty DB")
         self.assertEqual(r["smart_money_signal"], "NEUTRAL")
         self.assertIn("DB query failed", r.get("note", ""))
+
+
+class TestTheSuiteCannotWriteLiveState(unittest.TestCase):
+    """F12. The suite runs in the Mac's live tree on every push; these files
+    change what the firm does (arm file, VM-down signal, hedge kill switch,
+    sign-off ledger). setUpModule must keep every one of them in a sandbox."""
+
+    def test_every_live_state_path_is_sandboxed(self):
+        import importlib
+        real_data = (Path(__file__).resolve().parent / "data").resolve()
+        self.assertTrue(_LIVE_STATE)
+        for mod_name, attr, _ in _LIVE_STATE:
+            p = Path(getattr(importlib.import_module(mod_name), attr)).resolve()
+            self.assertNotEqual(p.parent, real_data, f"{mod_name}.{attr} is live: {p}")
+
+
+class TestExitsRoundTwo(unittest.TestCase):
+    """F9/F10/F11 (2026-12-26)."""
+
+    def _trader(self, plpc, sent):
+        import alpaca_trader as AT
+        from types import SimpleNamespace as NS
+        from alpaca.trading.requests import MarketOrderRequest
+        from alpaca.trading.enums import OrderSide, TimeInForce
+        t = AT.AlpacaTrader.__new__(AT.AlpacaTrader)
+        class C:
+            def get_all_positions(self):
+                return [NS(symbol="OLD", qty="10", qty_available="10",
+                           avg_entry_price="10", current_price="10",
+                           market_value="100", unrealized_pl="0",
+                           unrealized_plpc=str(plpc), side="long")]
+            def submit_order(self, r):
+                sent.append(r); return NS(id="x", status="accepted")
+        t.client = C()
+        t._MarketOrderRequest, t._OrderSide, t._TimeInForce = \
+            MarketOrderRequest, OrderSide, TimeInForce
+        return t
+
+    def test_an_undated_position_is_reported_not_called_one_day_old(self):
+        sent = []
+        t = self._trader(0.0, sent)
+        with self.assertLogs("alpaca_trader", level="WARNING") as cm:
+            self.assertEqual(t.enforce_risk_rules({}), [])
+        self.assertIn("no entry date", " ".join(cm.output))
+
+    def test_an_undated_position_still_gets_its_stop(self):
+        sent = []
+        t = self._trader(-0.10, sent)
+        with self.assertLogs("alpaca_trader", level="WARNING"):
+            out = t.enforce_risk_rules({})
+        self.assertEqual([o["ticker"] for o in out], ["OLD"])
+
+    def test_step0_uses_the_live_mark(self):
+        from alpaca_trader import stale_exit_still_due as due
+        self.assertTrue(due("-0.08"))
+        self.assertTrue(due(0.25))
+        self.assertFalse(due("-0.03"), "a recovered name was force-sold")
+        self.assertTrue(due(None))
+        src = (Path(__file__).parent / "main.py").read_text()
+        self.assertIn("stale_exit_still_due", src)
+
+    def test_no_scoreboard_row_on_a_market_holiday(self):
+        import scoreboard as sb
+        with patch.object(sb, "broker_trading_day", return_value=False), \
+             patch.object(sb, "compute", side_effect=AssertionError("computed")):
+            self.assertEqual(sb.main(["--record"]), 0)
 
 if __name__ == "__main__":
     os.chdir(Path(__file__).parent)  # ensure relative paths resolve correctly
