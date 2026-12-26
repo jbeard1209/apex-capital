@@ -1400,6 +1400,11 @@ def run_daily(send_email: bool = True, include_backtest: bool = False):
                             "ticker":                  d["ticker"],
                             "conviction":              _conv,
                             "source":                  _classify_signal_source(d.get("source_agent", "")),
+                            # H2 (2026-12-26): `source` is a 4-way category
+                            # (scoreboard and _lookup_buy_source read it), so 90
+                            # Manager buys said only "Manager" and the trade trace
+                            # could not name who proposed them. Keep the agent.
+                            "source_agent":            d.get("source_agent", ""),
                             "conviction_size_multiplier": _kelly_mult,
                             "order_id":                ex.get("order_id", ""),
                         })
