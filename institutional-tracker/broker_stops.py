@@ -62,7 +62,22 @@ def is_ours(order) -> bool:
         return False
 
 
-def plan(positions, open_orders, pct: float) -> List[dict]:
+def exempt_symbols() -> set:
+    """Symbols owned by a pod whose own exit rules must win (config
+    BROKER_STOP_EXEMPT_PODS). First Eagle holds for years with a 25% hard stop
+    and thesis breaks; a 15% broker stop would sell its names first
+    (2026-12-26, raised by the First Eagle thread; FE exit policy pending
+    Jack). Unknown -> empty set, i.e. every holding keeps its stop."""
+    try:
+        import config, pod_ledger
+        pods = set(getattr(config, "BROKER_STOP_EXEMPT_PODS", ()) or ())
+        return {s for s, p in pod_ledger.attribution_map().items() if p in pods}
+    except Exception as e:
+        logger.warning(f"  [broker_stops] exempt list unavailable: {e}")
+        return set()
+
+
+def plan(positions, open_orders, pct: float, exempt=None) -> List[dict]:
     """Pure: what each holding needs. Sends nothing.
 
     positions: broker position objects (symbol, qty, avg_entry_price, current_price).
@@ -81,6 +96,11 @@ def plan(positions, open_orders, pct: float) -> List[dict]:
         price = _f(getattr(p, "current_price", None))
         row = {"symbol": sym, "qty": qty, "entry": entry, "price": price,
                "existing": [str(o.id) for o in ours.get(sym, [])]}
+        if sym in (exempt or set()):
+            row.update(action="cancel" if row["existing"] else "skip",
+                       reason="exempt pod (own exit rules)")
+            out.append(row)
+            continue
         if not qty or not entry or entry <= 0:
             row.update(action="skip", reason="no qty or entry price")
             out.append(row)
@@ -137,7 +157,7 @@ def refresh(client, apply: bool = False) -> List[dict]:
     from alpaca.trading.enums import QueryOrderStatus, OrderSide, TimeInForce
     positions = client.get_all_positions()
     orders = client.get_orders(GetOrdersRequest(status=QueryOrderStatus.OPEN, limit=500))
-    rows = plan(positions, orders, pct)
+    rows = plan(positions, orders, pct, exempt=exempt_symbols())
     if not (apply and enabled):
         return rows
     for r in rows:

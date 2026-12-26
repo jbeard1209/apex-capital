@@ -40639,6 +40639,21 @@ class TestHeldStocksKeepAStopAtTheBroker(unittest.TestCase):
             self.assertIsNone(t.submit_sell("CLOV"))
         t.client.submit_order.assert_not_called()
 
+    def test_a_first_eagle_holding_gets_no_15pct_stop(self):
+        """First Eagle holds for years with its own 25% stop; a 15% broker stop
+        would sell its names first. An existing stop of ours on one is removed."""
+        import broker_stops as B, config, pod_ledger
+        self.assertIn("pod_fe", config.BROKER_STOP_EXEMPT_PODS)
+        with patch.object(pod_ledger, "attribution_map",
+                          return_value={"MSCI": "pod_fe", "ABBV": "pod1_rd"}):
+            ex = B.exempt_symbols()
+        self.assertEqual(ex, {"MSCI"})
+        rows = {r["symbol"]: r for r in B.plan(
+            [self._pos("MSCI", 10, 500.0, 510.0), self._pos("ABBV", 21, 200.0, 210.0)],
+            [self._order("MSCI", 10, 425.0)], 0.15, exempt=ex)}
+        self.assertEqual(rows["MSCI"]["action"], "cancel")
+        self.assertEqual(rows["ABBV"]["action"], "place")
+
     def test_it_runs_at_the_level_jack_chose(self):
         """Jack, 2026-12-26: "Yes, at 15% below cost"."""
         import config
