@@ -409,7 +409,7 @@ def install():
                 # verdict names the rule that fired (BLOCK_CASH_FLOOR, …), so
                 # one prefix classifies the whole family.
                 raise RiskLimitBlocked(f"{verdict}: {reason}")
-            if verdict == "ALLOW_EXIT" and src != "broker_stops":
+            if verdict == "ALLOW_EXIT" and src != _clean("broker_stops", 24):
                 # A resting broker stop (broker_stops.py) reserves the shares,
                 # so this exit would be rejected "insufficient qty available".
                 # Free them first; broker_stops.refresh() re-places a stop for

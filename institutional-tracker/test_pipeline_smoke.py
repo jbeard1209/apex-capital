@@ -40536,10 +40536,12 @@ class TestHeldStocksKeepAStopAtTheBroker(unittest.TestCase):
                               "avg_entry_price": str(entry), "current_price": str(price)})()
 
     def _order(self, sym, qty, stop, side="sell", source="broker_stops", oid="o1"):
+        # A REAL stamp, as order_ledger writes it (F14: _clean strips "_", so a
+        # hand-built "apex-vm-broker_stops-..." fixture hid that no real stop matched).
         import order_ledger
         return type("O", (), {"id": oid, "symbol": sym, "qty": str(qty), "stop_price": str(stop),
                               "side": side,
-                              "client_order_id": f"apex-vm-{source}-abc123abc123"})()
+                              "client_order_id": order_ledger.make_stamp(source)})()
 
     def test_a_long_gets_a_sell_stop_below_entry_and_a_short_a_buy_stop_above(self):
         import broker_stops as B
@@ -40607,7 +40609,30 @@ class TestHeldStocksKeepAStopAtTheBroker(unittest.TestCase):
 
     def test_a_buy_or_the_stop_itself_releases_nothing(self):
         self._through_the_choke_point("buy").assert_not_called()
-        self._through_the_choke_point("sell", src="broker_stops").assert_not_called()
+        import order_ledger
+        self._through_the_choke_point(
+            "sell", src=order_ledger._clean("broker_stops", 24)).assert_not_called()
+
+    def test_a_real_stamp_from_this_module_is_recognised(self):
+        """F14: make_stamp() from inside broker_stops.py must read as ours."""
+        import order_ledger, broker_stops as B
+        o = type("O", (), {"client_order_id": order_ledger.make_stamp("broker_stops")})()
+        self.assertTrue(B.is_ours(o))
+        self.assertEqual(order_ledger.parse_stamp(o.client_order_id)["source"], B.STAMP_SOURCE)
+
+    def test_a_replace_waits_for_the_cancel_before_placing(self):
+        import broker_stops as B
+        c = MagicMock()
+        c.get_all_positions.return_value = [self._pos("ABBV", 12, 200.0, 210.0)]
+        c.get_orders.return_value = [self._order("ABBV", 21, 170.0, oid="old")]
+        seq = []
+        c.cancel_order_by_id.side_effect = lambda oid: seq.append("cancel")
+        c.submit_order.side_effect = lambda r: seq.append("submit")
+        with patch.object(B, "_cfg", return_value=(True, 0.15)), \
+             patch.object(B, "exempt_symbols", return_value=set()), \
+             patch("time.sleep", side_effect=lambda s: seq.append("sleep")):
+            B.refresh(c, apply=True)
+        self.assertEqual(seq, ["cancel", "sleep", "submit"])
 
     def test_a_code_exit_still_sells_when_our_stop_holds_the_shares(self):
         """F1 (found by the unlisted-bugs thread): submit_sell sized from

@@ -31,6 +31,15 @@ from typing import List, Optional
 logger = logging.getLogger("broker_stops")
 
 SOURCE = "broker_stops"
+# What order_ledger actually writes into the stamp for an order placed from this
+# module: make_stamp() runs the module name through _clean(), which keeps only
+# [a-z0-9]. Comparing against "broker_stops" never matched a real stop
+# (2026-12-26, F14): release() freed nothing and every refresh re-placed.
+try:
+    import order_ledger as _ol
+    STAMP_SOURCE = _ol._clean(SOURCE, 24)
+except Exception:                                   # pragma: no cover
+    STAMP_SOURCE = "brokerstops"
 
 
 def _cfg():
@@ -57,7 +66,7 @@ def is_ours(order) -> bool:
     try:
         import order_ledger
         st = order_ledger.parse_stamp(getattr(order, "client_order_id", None))
-        return bool(st and st["source"] == SOURCE)
+        return bool(st and st["source"] == STAMP_SOURCE)
     except Exception:
         return False
 
@@ -165,6 +174,9 @@ def refresh(client, apply: bool = False) -> List[dict]:
             if r["action"] in ("replace", "cancel"):
                 for oid in r["existing"]:
                     client.cancel_order_by_id(oid)
+                if r["action"] == "replace" and r["existing"]:
+                    import time
+                    time.sleep(1)   # Alpaca cancels async; free the shares first (F15)
             if r["action"] in ("place", "replace"):
                 client.submit_order(StopOrderRequest(
                     symbol=r["symbol"], qty=r["abs_qty"],
