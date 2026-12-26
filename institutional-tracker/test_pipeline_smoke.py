@@ -40683,6 +40683,62 @@ class TestKalshiWeatherEdgeIsSafeAndShared(unittest.TestCase):
         self.assertGreater(perf["all_time"]["total_usd"], 1.9)
 
 
+class TestDailySnapshotsGetTheir20DayLabel(unittest.TestCase):
+    """2026-12-26, open-bugs D4/D5: data_collector._fill_price_outcomes marked a
+    snapshot outcome_filled=1 as soon as its 1-day price existed, with
+    outcome_20d still NULL (too young), and only ever revisits
+    outcome_filled=0 rows. So no daily snapshot ever got a 20-day label: the
+    VM watchdog saw 0 new labelled rows for 2+ weeks and ml_drift_monitor ran
+    on 0 rows. Its price fetch was also only the last 30 days."""
+
+    def _db(self, rows):
+        import sqlite3
+        from predictive_model.data_collector import _ensure_collector_tables
+        conn = sqlite3.connect(":memory:")
+        conn.row_factory = sqlite3.Row
+        _ensure_collector_tables(conn)
+        for d, filled, o20 in rows:
+            conn.execute("INSERT INTO pipeline_snapshots (snapshot_date, snapshot_ts, ticker, entry_price,"
+                         " outcome_filled, outcome_20d) VALUES (?,?,?,?,?,?)",
+                         (d, d, "AAA", 100.0, filled, o20))
+        return conn
+
+    def _prices(self, start):
+        import pandas as pd
+        idx = pd.date_range(start, periods=80, freq="D")
+        return pd.Series([100.0 + i for i in range(80)], index=idx)
+
+    def _run(self, conn, start):
+        from predictive_model import data_collector as dc
+        import yfinance as yf
+        series = self._prices(start)
+        def fake(t, **kw):
+            import pandas as pd
+            return pd.DataFrame({"Close": series})
+        with patch.object(yf, "download", side_effect=fake):
+            dc._fill_price_outcomes(conn)
+        return {r["snapshot_date"]: (r["outcome_filled"], r["outcome_20d"])
+                for r in conn.execute("SELECT snapshot_date, outcome_filled, outcome_20d FROM pipeline_snapshots")}
+
+    def test_a_young_snapshot_is_revisited_until_its_20_day_label_exists(self):
+        from datetime import date, timedelta
+        today = date.today()
+        young = (today - timedelta(days=3)).isoformat()
+        conn = self._db([(young, 0, None)])
+        out = self._run(conn, today - timedelta(days=70))
+        self.assertIsNone(out[young][1])
+        self.assertEqual(out[young][0], 0, "marked done with no 20-day label")
+
+    def test_a_row_stranded_by_the_old_rule_gets_its_label(self):
+        from datetime import date, timedelta
+        today = date.today()
+        old = (today - timedelta(days=45)).isoformat()
+        conn = self._db([(old, 1, None)])          # the state the old code left
+        out = self._run(conn, today - timedelta(days=70))
+        self.assertIsNotNone(out[old][1])
+        self.assertEqual(out[old][0], 1)
+
+
 class TestCatchUpNeverUnpacksItsOwnBoolean(unittest.TestCase):
     """2026-12-26 Mac: catch_up._mac_exit_guard did `ok, _out = _run(...)` but
     _run returns one bool -> TypeError after every canary run, so the guard's
