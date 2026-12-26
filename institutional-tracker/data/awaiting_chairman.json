@@ -8,6 +8,10 @@
     "fe_executor.py": {
       "until": "2027-01-31",
       "why": "First Eagle order step (PR 123); off until Jack arms it and opens the freeze for pod_fe"
+    },
+    "fe_funnel.py": {
+      "until": "2027-01-31",
+      "why": "First Eagle idea funnel (lists, quality, cheapest third); run monthly by hand until Jack schedules it"
     }
   }
 }
