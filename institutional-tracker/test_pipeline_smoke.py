@@ -40683,6 +40683,192 @@ class TestKalshiWeatherEdgeIsSafeAndShared(unittest.TestCase):
         self.assertGreater(perf["all_time"]["total_usd"], 1.9)
 
 
+class TestHeldStocksKeepAStopAtTheBroker(unittest.TestCase):
+    """2026-12-24, open-bugs A5: every exit (the -7% stop, take-profit, the
+    60-day sale, canary's -8%) is code on the VM, so a VM outage means nothing
+    sells however far a stock falls. broker_stops.py keeps one GTC stop per
+    holding resting at Alpaca, wider than the code's stop so the code still
+    exits first. A resting stop reserves the shares, so order_ledger must free
+    them before any other exit or that exit is rejected."""
+
+    def _pos(self, sym, qty, entry, price):
+        return type("P", (), {"symbol": sym, "qty": str(qty),
+                              "avg_entry_price": str(entry), "current_price": str(price)})()
+
+    def _order(self, sym, qty, stop, side="sell", source="broker_stops", oid="o1"):
+        # A REAL stamp, as order_ledger writes it (F14: _clean strips "_", so a
+        # hand-built "apex-vm-broker_stops-..." fixture hid that no real stop matched).
+        import order_ledger
+        return type("O", (), {"id": oid, "symbol": sym, "qty": str(qty), "stop_price": str(stop),
+                              "side": side,
+                              "client_order_id": order_ledger.make_stamp(source)})()
+
+    def test_a_long_gets_a_sell_stop_below_entry_and_a_short_a_buy_stop_above(self):
+        import broker_stops as B
+        rows = {r["symbol"]: r for r in B.plan(
+            [self._pos("ABBV", 21, 200.0, 210.0), self._pos("INTC", -50, 20.0, 19.0)], [], 0.15)}
+        self.assertEqual((rows["ABBV"]["action"], rows["ABBV"]["side"], rows["ABBV"]["stop_price"],
+                          rows["ABBV"]["abs_qty"]), ("place", "sell", 170.0, 21.0))
+        self.assertEqual((rows["INTC"]["side"], rows["INTC"]["stop_price"], rows["INTC"]["abs_qty"]),
+                         ("buy", 23.0, 50.0))
+
+    def test_a_stop_already_through_the_market_is_not_placed(self):
+        import broker_stops as B
+        r = B.plan([self._pos("NEM", 10, 100.0, 80.0)], [], 0.15)[0]
+        self.assertEqual(r["action"], "skip")
+
+    def test_a_matching_stop_is_left_alone_and_a_stale_one_replaced(self):
+        import broker_stops as B
+        ok = B.plan([self._pos("ABBV", 21, 200.0, 210.0)], [self._order("ABBV", 21, 170.0)], 0.15)
+        self.assertEqual(ok[0]["action"], "ok")
+        trimmed = B.plan([self._pos("ABBV", 12, 200.0, 210.0)], [self._order("ABBV", 21, 170.0)], 0.15)
+        self.assertEqual(trimmed[0]["action"], "replace")
+        gone = B.plan([], [self._order("ABBV", 21, 170.0)], 0.15)
+        self.assertEqual(gone[0]["action"], "cancel")
+
+    def test_someone_elses_order_is_never_touched(self):
+        import broker_stops as B
+        rows = B.plan([], [self._order("ABBV", 21, 170.0, source="manager_agent")], 0.15)
+        self.assertEqual(rows, [])
+        c = MagicMock()
+        c.get_orders.return_value = [self._order("ABBV", 21, 170.0, source="manager_agent")]
+        self.assertEqual(B.release(c, "ABBV"), 0)
+        c.cancel_order_by_id.assert_not_called()
+
+    def test_release_cancels_only_our_stop(self):
+        import broker_stops as B
+        c = MagicMock()
+        c.get_orders.return_value = [self._order("ABBV", 21, 170.0, oid="mine"),
+                                     self._order("ABBV", 5, 1.0, source="canary_agent", oid="theirs")]
+        with patch("time.sleep"):
+            self.assertEqual(B.release(c, "ABBV"), 1)
+        c.cancel_order_by_id.assert_called_once_with("mine")
+
+    def _through_the_choke_point(self, side, src="main"):
+        import order_ledger as OL, risk_gate, single_writer, broker_stops
+        OL.install()
+        from alpaca.trading.client import TradingClient
+        req = type("R", (), {"symbol": "ABBV", "side": side, "qty": 21, "client_order_id": None})()
+        verdict = "ALLOW_EXIT" if side == "sell" else "ALLOW_WITHIN_LIMITS"
+        with patch.object(single_writer, "check", return_value=(True, "ALLOW_SHADOW", "")), \
+             patch.object(risk_gate, "snapshot", return_value={}), \
+             patch.object(risk_gate, "check", return_value=(True, verdict, "")), \
+             patch.object(risk_gate, "log"), patch.object(risk_gate, "reserve"), \
+             patch.object(risk_gate, "_order_cost", return_value=0.0), \
+             patch.object(OL, "_position_cap_gate"), \
+             patch.object(OL, "_caller_module", return_value=src), \
+             patch.object(broker_stops, "release") as rel:
+            try:
+                TradingClient.submit_order(object(), req)   # no real client: fails after the gate
+            except Exception:
+                pass
+        return rel
+
+    def test_an_exit_frees_the_reserved_shares_first(self):
+        self._through_the_choke_point("sell").assert_called_once()
+
+    def test_a_buy_or_the_stop_itself_releases_nothing(self):
+        self._through_the_choke_point("buy").assert_not_called()
+        import order_ledger
+        self._through_the_choke_point(
+            "sell", src=order_ledger._clean("broker_stops", 24)).assert_not_called()
+
+    def test_a_real_stamp_from_this_module_is_recognised(self):
+        """F14: make_stamp() from inside broker_stops.py must read as ours."""
+        import order_ledger, broker_stops as B
+        o = type("O", (), {"client_order_id": order_ledger.make_stamp("broker_stops")})()
+        self.assertTrue(B.is_ours(o))
+        self.assertEqual(order_ledger.parse_stamp(o.client_order_id)["source"], B.STAMP_SOURCE)
+
+    def test_a_replace_waits_for_the_cancel_before_placing(self):
+        import broker_stops as B
+        c = MagicMock()
+        c.get_all_positions.return_value = [self._pos("ABBV", 12, 200.0, 210.0)]
+        c.get_orders.return_value = [self._order("ABBV", 21, 170.0, oid="old")]
+        seq = []
+        c.cancel_order_by_id.side_effect = lambda oid: seq.append("cancel")
+        c.submit_order.side_effect = lambda r: seq.append("submit")
+        with patch.object(B, "_cfg", return_value=(True, 0.15)), \
+             patch.object(B, "exempt_symbols", return_value=set()), \
+             patch("time.sleep", side_effect=lambda s: seq.append("sleep")):
+            B.refresh(c, apply=True)
+        self.assertEqual(seq, ["cancel", "sleep", "submit"])
+
+    def test_a_code_exit_still_sells_when_our_stop_holds_the_shares(self):
+        """F1 (found by the unlisted-bugs thread): submit_sell sized from
+        qty_available, which a resting stop sets to 0, and returned None before
+        ever reaching order_ledger, so every code exit went silent."""
+        import pandas as pd, alpaca_trader, broker_stops
+        t = alpaca_trader.AlpacaTrader.__new__(alpaca_trader.AlpacaTrader)
+        t.client = MagicMock()
+        t._MarketOrderRequest = lambda **kw: type("R", (), kw)()
+        t._OrderSide = type("S", (), {"SELL": "sell", "BUY": "buy"})
+        t._TimeInForce = type("T", (), {"DAY": "day"})
+        held = pd.DataFrame([{"ticker": "CLOV", "qty": 100.0, "qty_available": 0.0}])
+        freed = pd.DataFrame([{"ticker": "CLOV", "qty": 100.0, "qty_available": 100.0}])
+        t.get_positions = MagicMock(side_effect=[held, freed])
+        t.client.submit_order.return_value = type("O", (), {"id": "x", "status": "new"})()
+        with patch.object(broker_stops, "release", return_value=1) as rel:
+            out = t.submit_sell("CLOV", reason="stop_loss")
+        rel.assert_called_once()
+        self.assertIsNotNone(out)
+        self.assertEqual(t.client.submit_order.call_args[0][0].qty, 100)
+
+    def test_shares_held_by_someone_elses_order_are_still_left_alone(self):
+        import pandas as pd, alpaca_trader, broker_stops
+        t = alpaca_trader.AlpacaTrader.__new__(alpaca_trader.AlpacaTrader)
+        t.client = MagicMock()
+        t.get_positions = MagicMock(return_value=pd.DataFrame(
+            [{"ticker": "CLOV", "qty": 100.0, "qty_available": 0.0}]))
+        with patch.object(broker_stops, "release", return_value=0):
+            self.assertIsNone(t.submit_sell("CLOV"))
+        t.client.submit_order.assert_not_called()
+
+    def test_no_holding_is_exempt_until_jack_approves(self):
+        """FE skipping the account-wide stops is not approved (2026-12-26), so
+        a First Eagle name gets the 15% stop like any other."""
+        import broker_stops as B, config, pod_ledger
+        self.assertEqual(tuple(config.BROKER_STOP_EXEMPT_PODS), ())
+        with patch.object(pod_ledger, "attribution_map",
+                          return_value={"MSCI": "pod_fe", "ABBV": "pod1_rd"}):
+            self.assertEqual(B.exempt_symbols(), set())
+
+    def test_an_exempt_pod_holding_gets_no_15pct_stop(self):
+        """Once a pod is exempted, its names get no stop and an existing stop
+        of ours on one is removed; other teams' names keep theirs."""
+        import broker_stops as B, config, pod_ledger
+        with patch.object(config, "BROKER_STOP_EXEMPT_PODS", ("pod_fe",)), \
+             patch.object(pod_ledger, "attribution_map",
+                          return_value={"MSCI": "pod_fe", "ABBV": "pod1_rd"}):
+            ex = B.exempt_symbols()
+        self.assertEqual(ex, {"MSCI"})
+        rows = {r["symbol"]: r for r in B.plan(
+            [self._pos("MSCI", 10, 500.0, 510.0), self._pos("ABBV", 21, 200.0, 210.0)],
+            [self._order("MSCI", 10, 425.0)], 0.15, exempt=ex)}
+        self.assertEqual(rows["MSCI"]["action"], "cancel")
+        self.assertEqual(rows["ABBV"]["action"], "place")
+
+    def test_it_runs_at_the_level_jack_chose(self):
+        """Jack, 2026-12-26: "Yes, at 15% below cost"."""
+        import config
+        self.assertTrue(config.BROKER_STOPS_ENABLED)
+        self.assertEqual(config.BROKER_STOP_PCT, 0.15)
+        self.assertGreater(config.BROKER_STOP_PCT, config.STOP_LOSS_PCT)
+
+    def test_a_stop_above_a_short_does_not_lock_up_cash(self):
+        import risk_gate
+        c = MagicMock()
+        ours = self._order("INTC", 77, 70.52, side="buy")
+        ours.filled_qty, ours.notional, ours.limit_price = "0", None, None
+        theirs = type("O", (), {"symbol": "SPY", "qty": "2", "side": "buy", "filled_qty": "0",
+                                "notional": None, "limit_price": "600",
+                                "client_order_id": "apex-vm-manager_agent-abc123abc123"})()
+        c.get_orders.return_value = [ours, theirs]
+        out = risk_gate._open_buys(c, {"INTC": {"price": 58.0}})
+        self.assertNotIn("INTC", out)
+        self.assertIn("SPY", out)
+
+
 class TestDailySnapshotsGetTheir20DayLabel(unittest.TestCase):
     """2026-12-26, open-bugs D4/D5: data_collector._fill_price_outcomes marked a
     snapshot outcome_filled=1 as soon as its 1-day price existed, with
