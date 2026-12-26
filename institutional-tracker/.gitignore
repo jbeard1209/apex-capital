@@ -98,3 +98,11 @@ Thumbs.db
 .vscode/
 *.swp
 *.swo
+
+# Fundamental (Skeena-style) paper trial — runtime ledger, proposals, write-ups,
+# FactSet look-ups and hand-entered mining inputs. Per-host state, like every
+# other queue here (see "There is NO state sync between hosts" in CLAUDE.md).
+data/fundamental_trial_calls.json
+data/fundamental_trial_proposals.json
+data/fundamental_trial_factset.json
+data/fundamental_trial/

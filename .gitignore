@@ -235,3 +235,11 @@ institutional-tracker/data/kalshi_daily_status_prior.json
 institutional-tracker/data/wake_log.json
 institutional-tracker/data/wake_contract_breaches.json
 institutional-tracker/data/agent_status.json
+# First Eagle order step (2026-12-23): its arm file (Chairman only) and its
+# per-host order record. Ignored so neither can ever travel by deploy.
+institutional-tracker/data/.fe_executor_armed
+institutional-tracker/data/fe_orders.json
+# First Eagle idea funnel: monthly worksheet (sessions write the why-cheap notes
+# into it) and its SEC/price cache. Per-host runtime state.
+institutional-tracker/data/fe_funnel_latest.json
+institutional-tracker/data/fe_funnel_cache/
