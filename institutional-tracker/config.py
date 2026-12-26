@@ -65,9 +65,9 @@ MIN_INSTITUTIONS_SIGNAL = 2           # Minimum institutions buying same stock t
 STOP_LOSS_PCT          = 0.07         # 7% stop loss per position
 # Resting GTC stop at the broker for every holding (broker_stops.py), so a
 # stock still gets sold if every host is down. Wider than STOP_LOSS_PCT on
-# purpose: while the VM runs, the code's -7% exit fires first. OFF until Jack
-# chooses a level (open-bugs A5, 2026-12-24).
-BROKER_STOPS_ENABLED   = False
+# purpose: while the VM runs, the code's -7% exit fires first. Jack chose
+# "Yes, at 15% below cost" 2026-12-26 (open-bugs A5). False = rollback.
+BROKER_STOPS_ENABLED   = True
 BROKER_STOP_PCT        = 0.15
 TAKE_PROFIT_PCT        = 0.20         # 20% take profit per position
 MAX_OPEN_POSITIONS     = 20           # Max simultaneous open positions

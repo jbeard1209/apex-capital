@@ -40608,10 +40608,25 @@ class TestHeldStocksKeepAStopAtTheBroker(unittest.TestCase):
         self._through_the_choke_point("buy").assert_not_called()
         self._through_the_choke_point("sell", src="broker_stops").assert_not_called()
 
-    def test_it_is_off_until_jack_picks_a_level(self):
+    def test_it_runs_at_the_level_jack_chose(self):
+        """Jack, 2026-12-26: "Yes, at 15% below cost"."""
         import config
-        self.assertFalse(config.BROKER_STOPS_ENABLED)
+        self.assertTrue(config.BROKER_STOPS_ENABLED)
+        self.assertEqual(config.BROKER_STOP_PCT, 0.15)
         self.assertGreater(config.BROKER_STOP_PCT, config.STOP_LOSS_PCT)
+
+    def test_a_stop_above_a_short_does_not_lock_up_cash(self):
+        import risk_gate
+        c = MagicMock()
+        ours = self._order("INTC", 77, 70.52, side="buy")
+        ours.filled_qty, ours.notional, ours.limit_price = "0", None, None
+        theirs = type("O", (), {"symbol": "SPY", "qty": "2", "side": "buy", "filled_qty": "0",
+                                "notional": None, "limit_price": "600",
+                                "client_order_id": "apex-vm-manager_agent-abc123abc123"})()
+        c.get_orders.return_value = [ours, theirs]
+        out = risk_gate._open_buys(c, {"INTC": {"price": 58.0}})
+        self.assertNotIn("INTC", out)
+        self.assertIn("SPY", out)
 
 
 class TestNoUndefinedModuleGlobals(unittest.TestCase):
