@@ -198,6 +198,13 @@ def run_premarket_check(send_email: bool = True, quiet: bool = False) -> dict:
     # ── Per-position stop-loss proximity and gap checks ────────────────────
     logger.info(f"  Scanning {n_positions} open position(s) for stop-loss proximity...")
 
+    try:
+        import fe_holdings as _feh
+        _fe_own = _feh.own_exits_symbols(
+            {str(p["ticker"]).upper(): float(p.get("qty", 0)) for p in positions})
+    except Exception:
+        _feh, _fe_own = None, set()
+
     for pos in positions:
         ticker    = pos["ticker"]
         pnl_pct   = pos["unrealized_pct"]
@@ -206,6 +213,9 @@ def run_premarket_check(send_email: bool = True, quiet: bool = False) -> dict:
         is_short  = (pos.get("qty", 0) < 0) or (side == "short")
 
         stop_loss_threshold = -(STOP_LOSS_PCT * 100)  # e.g. -7.0
+        _fe_stop = _feh.limits_for(ticker, _fe_own)[0] if _feh else None
+        if _fe_stop is not None:            # First Eagle: its own 25% stop
+            stop_loss_threshold = -(_fe_stop * 100)
 
         # Check if already below stop (missed by last cycle — EOD race condition)
         if not is_short and pnl_pct <= stop_loss_threshold:

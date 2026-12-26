@@ -25,7 +25,7 @@ Safety, in the order an order meets it:
         apex-<host>-feexecutor-<sha1(ticker|proposal date)[:12]>
     Alpaca rejects a duplicate client_order_id, so a repeated run cannot buy
     the same proposal twice even if this host's own files were lost.
-  * Size: at most 5% of equity per name, at most 10 FE names, FE book at most
+  * Size: at most 10% of equity per name (Jack, 2026-12-26), at most 10 FE names, FE book at most
     30% of equity, whole shares, limit order 0.5% over the last price. It does
     not chase: if the price is more than 5% above the proposal's price, it
     waits for Jack to re-confirm.
@@ -64,7 +64,7 @@ ORDERS = DATA_DIR / "fe_orders.json"
 POD_ID = "pod_fe"
 TEAM = "first_eagle"
 SOURCE = "feexecutor"            # order_ledger._clean() form of "fe_executor"
-MAX_NAME_PCT = 0.05
+MAX_NAME_PCT = 0.10              # Jack 2026-12-26: "10% per company" (risk_gate FE cap 10%)
 MAX_BOOK_PCT = 0.30
 MAX_NAMES = 10
 LIMIT_SLIPPAGE = 0.005
@@ -124,8 +124,10 @@ def host_guard() -> str:
 
 
 # ── approvals ────────────────────────────────────────────────────────────────
-def approve(ticker: str, by: str, today: str | None = None) -> dict:
-    """Mark Jack's yes on the newest awaiting proposal for `ticker`."""
+def approve(ticker: str, by: str, today: str | None = None, *, status: str = APPROVED) -> dict:
+    """Mark Jack's yes (or, with status="rejected_by_jack", his no) on the
+    newest awaiting proposal for `ticker`. Either counts as a decided case for
+    fundamental_trial.monthly_n's one-company-first rule."""
     if not by.strip():
         raise Refused("--by must say who approved and where")
     props = _load(PROPOSALS, [])
@@ -135,7 +137,7 @@ def approve(ticker: str, by: str, today: str | None = None) -> dict:
     p = max(rows, key=lambda r: str(r.get("date", "")))
     if p.get("status") != "awaiting_jack":
         raise Refused(f"{ticker} proposal is {p.get('status')}, not awaiting_jack")
-    p.update(status=APPROVED, approved_by=by.strip(),
+    p.update(status=status, approved_by=by.strip(),
              approved_at=today or _now())
     _save(PROPOSALS, props)
     return p
@@ -211,6 +213,11 @@ def buy_one(p: dict, client, host: str, *, live: bool, price=None) -> dict:
     # (fundamental_trial.record). A proposal without that record, or with any
     # reason against it, is not buyable: before 2026-12-23 this step read
     # only Jack's approval, so a trial name skipped every board check.
+    # Jack, 2026-12-26: write down what would prove us wrong before buying.
+    import fundamental_trial
+    kp = fundamental_trial.kill_criteria_problems(p.get("kill_criteria"))
+    if kp:
+        raise Refused(f"{t}: {'; '.join(kp)}")
     checks = p.get("board_checks")
     if not isinstance(checks, list):
         raise Refused(f"{t}: the board's hard checks never ran on this proposal")
@@ -364,7 +371,23 @@ def exit_reasons(order: dict, price, latest_call: dict | None, proposal: dict | 
             why.append(f"FactSet value cut {1 - new/old:.0%} ({old:.2f} -> {new:.2f})")
     if proposal and proposal.get("thesis_broken"):
         why.append(f"kill criterion hit: {proposal['thesis_broken']}")
+    if latest_call and proposal and proposal.get("kill_criteria"):
+        try:
+            import fundamental_trial
+            hits, _ = fundamental_trial.kill_hits(proposal["kill_criteria"], latest_call)
+            why += [f"kill criterion hit: {h}" for h in hits]
+        except Exception as e:
+            logger.warning("[FEExec] kill criteria check failed for %s: %s",
+                           order.get("ticker"), e)
     return why
+
+
+def _heartbeat(n: int) -> None:
+    try:
+        import fe_holdings
+        fe_holdings.write_heartbeat(n)
+    except Exception as e:  # pragma: no cover
+        logger.warning("[FEExec] heartbeat failed: %s", e)
 
 
 def exits(client=None, *, live: bool | None = None, prices: dict | None = None) -> list:
@@ -372,11 +395,13 @@ def exits(client=None, *, live: bool | None = None, prices: dict | None = None) 
     (single_writer lets risk-reducing orders through), but still only when armed."""
     live = armed() if live is None else live
     if not _load(ORDERS, []):
+        _heartbeat(0)
         return []
     client = client or _client()
     refresh_orders(client)
     orders = [o for o in _load(ORDERS, []) if held_qty(o) > 0 and not o.get("exited")]
     if not orders:
+        _heartbeat(0)
         return []
     calls = _load(CALLS, [])
     props = _load(PROPOSALS, [])
@@ -409,6 +434,9 @@ def exits(client=None, *, live: bool | None = None, prices: dict | None = None) 
             rec.update(status="submitted", order_id=str(getattr(sold, "id", "")))
             o.update(exited=_now(), exit_reasons=why, exit_order_id=rec["order_id"])
         out.append(rec)
+    # Only a run that read the broker and judged every holding counts: the
+    # generic stops stand down for FE names only while this is fresh.
+    _heartbeat(len(orders))
     if live:
         allo = _load(ORDERS, [])
         done = {o["client_order_id"]: o for o in orders if o.get("exited")}
@@ -432,6 +460,7 @@ if __name__ == "__main__":
     logging.basicConfig(level=logging.INFO)
     ap = argparse.ArgumentParser()
     ap.add_argument("--approve")
+    ap.add_argument("--reject", help="record Jack's no on a proposal")
     ap.add_argument("--by", default="")
     ap.add_argument("--run", action="store_true")
     ap.add_argument("--exits", action="store_true")
@@ -440,6 +469,8 @@ if __name__ == "__main__":
     try:
         if a.approve:
             print(json.dumps(approve(a.approve, a.by), indent=2, default=str))
+        if a.reject:
+            print(json.dumps(approve(a.reject, a.by, status="rejected_by_jack"), indent=2, default=str))
         if a.run:
             print(("LIVE (armed)" if armed() else "DRY RUN (not armed)"))
             for r in run():
@@ -447,7 +478,7 @@ if __name__ == "__main__":
         if a.exits:
             for r in exits():
                 print(json.dumps(r, default=str))
-        if a.report or not (a.approve or a.run or a.exits):
+        if a.report or not (a.approve or a.reject or a.run or a.exits):
             report()
     except Refused as e:
         raise SystemExit(f"refused: {e}")

@@ -946,6 +946,10 @@ def evaluate(ticker: str, *, facts_fn: Callable = _fetch_facts,
         "n_facts": len(m.facts), "n_judgments": sum(f.is_judgment for f in m.facts),
         "n_untraced": len(untraced(m.facts)), "notes": m.notes, "scores": {},
         "growth_hist": m.growth_hist,
+        # Every model number by its label, so a written kill criterion
+        # ("Free cash flow (TTM)" < X) can be checked on each monthly rerun.
+        "metrics": {f.label: f.value for f in m.facts
+                    if isinstance(f.value, (int, float)) and math.isfinite(f.value)},
     }
     return c, m, price
 
@@ -984,16 +988,18 @@ def finalize(batch: list[tuple[dict, Model, Optional[Fact]]], ledger: list[dict]
         if c["screen_verdict"] == "BUY":
             fs = factset_confirm(c, factset_entries, today)
             c["factset"] = fs
-            if fs["status"] == "CONTRARIAN":
+            if fs["status"] in ("CONFIRMED", "CONTRARIAN"):
+                # Jack, 2026-12-26: no buy without a written case that says
+                # what would prove it wrong, in terms the code can check.
                 th, why_not = thesis_for(c["ticker"], today)
                 if th:
                     c["thesis"] = th
-                    m.notes.append("FactSet stage: CONTRARIAN, with a written thesis by "
+                    m.notes.append(f"FactSet stage: {fs['status']}, with a written thesis by "
                                    f"{th['written_by']} ({th['date']}): Jack must read it")
                     continue
-                m.notes.append(f"FactSet stage: CONTRARIAN; {why_not}")
+                m.notes.append(f"FactSet stage: {fs['status']}; {why_not}")
                 c["verdict"] = "PASS"
-            elif fs["status"] != "CONFIRMED":
+            else:
                 # Not confident enough: the call is a PASS until FactSet agrees.
                 c["verdict"] = "PASS"
                 m.notes.append("Screen said BUY; FactSet stage: " + fs["status"] + (
@@ -1056,6 +1062,7 @@ def record(batch: list[tuple[dict, Model, Optional[Fact]]]) -> None:
                           "factset_status": (c.get("factset") or {}).get("status"),
                           "writeup": c.get("writeup"),
                           "thesis": c.get("thesis"),
+                          "kill_criteria": (c.get("thesis") or {}).get("kill_criteria"),
                           "board_checks": checks,
                           "status": "awaiting_jack" if not checks else "blocked_by_checks"})
     _save(CALLS_PATH, calls)
@@ -1140,6 +1147,49 @@ THESES_PATH = DATA_DIR / "fundamental_trial_theses.json"
 THESIS_MAX_AGE_DAYS = 30
 THESIS_MIN_CHARS = 200
 THESIS_FIELDS = ("written_by", "why_market_wrong", "evidence", "what_proves_it_wrong")
+# Jack, 2026-12-26: "write down what would prove us wrong before buying, and
+# sell on that". At least one kill criterion must be checkable by code:
+#   {"metric": "<a model label, e.g. Free cash flow (TTM)>" | "price" |
+#              "factset_value_per_share", "op": "<", "value": 4.0e8,
+#    "why": "FCF below $400M means the margin thesis failed"}
+KILL_OPS = {"<": lambda a, b: a < b, "<=": lambda a, b: a <= b,
+            ">": lambda a, b: a > b, ">=": lambda a, b: a >= b}
+
+
+def kill_criteria_problems(kc) -> list[str]:
+    if not isinstance(kc, list) or not kc:
+        return ["no machine-checkable kill criteria"]
+    bad = []
+    for i, k in enumerate(kc):
+        if not isinstance(k, dict):
+            bad.append(f"kill criterion {i} is not a dict")
+            continue
+        v = k.get("value")
+        if (not str(k.get("metric") or "").strip() or k.get("op") not in KILL_OPS
+                or not isinstance(v, (int, float)) or not math.isfinite(v)
+                or not str(k.get("why") or "").strip()):
+            bad.append(f"kill criterion {i} needs metric, op (< <= > >=), numeric value and why")
+    return bad
+
+
+def call_metric(call: dict, metric: str):
+    if metric == "price":
+        return call.get("price")
+    if metric == "factset_value_per_share":
+        return (call.get("factset") or {}).get("value_per_share")
+    return (call.get("metrics") or {}).get(metric)
+
+
+def kill_hits(kc: list, call: dict) -> tuple[list[str], list[str]]:
+    """(criteria that fired, criteria that couldn't be checked) on `call`."""
+    hits, unchecked = [], []
+    for k in kc or []:
+        v = call_metric(call, str(k.get("metric")))
+        if not isinstance(v, (int, float)) or not math.isfinite(v):
+            unchecked.append(f"{k.get('metric')} not in the {call.get('date')} model")
+        elif KILL_OPS[k["op"]](v, float(k["value"])):
+            hits.append(f"{k['metric']} {v:,.4g} {k['op']} {float(k['value']):,.4g}: {k['why']}")
+    return hits, unchecked
 
 
 def thesis_for(ticker: str, today: date, theses: Optional[dict] = None) -> tuple[Optional[dict], str]:
@@ -1158,6 +1208,9 @@ def thesis_for(ticker: str, today: date, theses: Optional[dict] = None) -> tuple
         return None, f"thesis is {age} days old"
     if len(str(t["why_market_wrong"]).strip()) < THESIS_MIN_CHARS:
         return None, f"thesis under {THESIS_MIN_CHARS} characters"
+    kp = kill_criteria_problems(t.get("kill_criteria"))
+    if kp:
+        return None, "; ".join(kp)
     return t, ""
 # Stage-2 growth, years 2-5: the company's own 3-yr revenue CAGR from its 10-Ks,
 # held between -3% and +5%. A fixed 5% made shrinking Kraft Heinz look 112%
@@ -1225,6 +1278,16 @@ def factset_confirm(call: dict, entries: Optional[dict] = None,
 # TBC write-up (FactSet consensus, drivers, theses, kill criteria) and buy only
 # those whose theses hold and whose model shows clear upside. Some months, none.
 MONTHLY_N = 5
+# Jack, 2026-12-26: "do one company really well first, then go up to 5 a
+# month; skip a month if nothing passes". Until Jack has decided on one FE
+# proposal (approved, bought or turned down), the month models one name.
+MONTHLY_N_FIRST = 1
+DECIDED_STATUSES = {"approved_by_jack", "ordered", "filled", "rejected_by_jack"}
+
+
+def monthly_n(proposals: Optional[list] = None) -> int:
+    props = proposals if proposals is not None else _load(PROPOSALS_PATH, [])
+    return MONTHLY_N if any(p.get("status") in DECIDED_STATUSES for p in props) else MONTHLY_N_FIRST
 MONTHLY_PER_SECTOR = 2
 MONTHLY_RECOVER_DAYS = 90       # don't re-model a name inside a quarter
 _FS_RANK = {"CONFIRMED": 0, "CONTRARIAN": 1, "NEEDS_FACTSET": 2, "NOT_CONFIRMED": 3}
@@ -1356,7 +1419,7 @@ def main(argv=None) -> int:
             print(f"{c['ticker']:6s} {c['sector']:8s} {c['status']:10s} {c['verdict']:6s} {up} {rel}")
         return 0
     if a.monthly:
-        for c in select_monthly(_load(CALLS_PATH, []), date.today()):
+        for c in select_monthly(_load(CALLS_PATH, []), date.today(), n=monthly_n()):
             fs = (c.get("factset") or {}).get("status", "NEEDS_FACTSET")
             print(f"{c['ticker']:6s} {c['sector']:8s} screen {c['upside']:+.1%}  FactSet: {fs}")
         return 0

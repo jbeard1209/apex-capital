@@ -785,6 +785,16 @@ def position_cap_for(symbol) -> float:
             return float(config.HEDGE_POSITION_CAP_PCT)
         if sym in getattr(config, "ETF_SYMBOLS", ()):
             return float(config.ETF_POSITION_CAP_PCT)
+        # First Eagle buys one company at a time and sizes it at up to 10%
+        # (Jack, 2026-12-26 card "10% per company"; FE book still <= 30%).
+        # Only an order placed inside pod_ledger.attributing("pod_fe"), which
+        # only fe_executor does, gets it; every other team keeps 7%.
+        try:
+            import pod_ledger
+            if pod_ledger.current_attribution() == "pod_fe":
+                return float(getattr(config, "FE_POSITION_CAP_PCT", position_cap_pct()))
+        except Exception:
+            pass
     except Exception:                            # pragma: no cover — import guard
         pass
     return position_cap_pct()

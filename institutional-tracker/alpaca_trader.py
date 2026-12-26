@@ -563,6 +563,17 @@ class AlpacaTrader:
 
         today = datetime.now()
 
+        # First Eagle holdings follow only First Eagle's own exits (fe_holdings:
+        # off unless config.FE_OWN_EXITS_ENABLED, and only while fe_executor's
+        # exits are checking in). Empty set = every position gets these rules.
+        try:
+            import fe_holdings
+            fe_own = fe_holdings.own_exits_symbols(
+                {str(r["ticker"]).upper(): float(r["qty"]) for _, r in positions.iterrows()})
+        except Exception as e:
+            logger.warning(f"  [enforce_risk_rules] FE exemption check failed, normal rules apply: {e}")
+            fe_own = set()
+
         for _, pos in positions.iterrows():
             ticker     = pos["ticker"]
 
@@ -571,6 +582,10 @@ class AlpacaTrader:
                     f"  [enforce_risk_rules] Skipping {ticker} — "
                     f"already closed by stale-exit enforcement this cycle."
                 )
+                continue
+            if str(ticker).upper() in fe_own:
+                logger.info(f"  [enforce_risk_rules] {ticker}: First Eagle holding, "
+                            f"its own exits apply (fe_executor --exits)")
                 continue
 
             pnl_pct    = pos["unrealized_pct"]
