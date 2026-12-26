@@ -38649,14 +38649,19 @@ class TestANonWriterHostCanOnlyEnforceStops(unittest.TestCase):
     stop. On a host that is not the designated writer, the cascade must do just
     that: run the broker-sourced stop enforcer and nothing that reads a ledger."""
 
-    def _run(self, this, designated):
+    def _run(self, this, designated, frozen=False):
         import canary_agent as ca
         calls = []
         fake_mgr = MagicMock(run_manager=lambda *a, **k: calls.append("manager"))
         fake_board = MagicMock(run_board_meeting=lambda **k: calls.append("board") or {},
                                consensus_tally=lambda c: "")
+        # The freeze is pinned too (2026-12-26): unpatched, _chairman_freeze_active
+        # read the LIVE data/buy_pause.json, which is frozen on both hosts, so the
+        # pill failed on the Mac, on the VM's slow_gate and in every live-tree run,
+        # and passed only in CI's clean checkout.
         with patch("single_writer.this_host", lambda: this), \
                 patch("single_writer.designated_host", lambda: designated), \
+                patch.object(ca, "_chairman_freeze_active", lambda: frozen), \
                 patch.object(ca, "_enforce_canary_exits",
                              lambda a: calls.append("enforce") or []), \
                 patch.dict(sys.modules, {"manager_agent": fake_mgr,
@@ -38676,6 +38681,10 @@ class TestANonWriterHostCanOnlyEnforceStops(unittest.TestCase):
     def test_POISON_PILL_the_designated_writer_still_runs_the_full_cascade(self):
         calls = self._run("apexcapitalc", "apexcapitalc")
         self.assertEqual(calls, ["cro", "review", "manager", "enforce", "board"])
+
+    def test_under_a_chairman_freeze_even_the_writer_only_enforces_stops(self):
+        calls = self._run("apexcapitalc", "apexcapitalc", frozen=True)
+        self.assertEqual(calls, ["enforce"])
 
 
 class TestFixerLifecycle(unittest.TestCase):
