@@ -1994,6 +1994,67 @@ class TestBigBackupsAreCompressedAndRestorable(unittest.TestCase):
         self.assertGreaterEqual(bd.GZIP_MIN_BYTES, 1 << 20)
 
 
+class TestARepeatAlarmUpdatesItsOpenRow(unittest.TestCase):
+    """2026-12-26 (VM read): liveness:pod_orders was STALE every hour from Thu
+    12-24 21:07Z ("last outcome 73 h ago") to Fri 23:07Z, and every one was
+    dropped by submit()'s bare `continue` because a November row with the same
+    key ("ran but did 0 of 1") was still open. The Chairman's row described a
+    different failure, said times_seen=1, and had no date. A repeat must leave
+    a trace on the open row: count, last seen, and the latest wording."""
+
+    def _q(self, d):
+        return os.path.join(d, "chairman_action_required.json")
+
+    def test_a_repeat_bumps_count_date_and_latest_text(self):
+        import chairman_queue
+        with tempfile.TemporaryDirectory() as d:
+            p = self._q(d)
+            chairman_queue.submit([{"severity": "HIGH", "status": "awaiting_chairman",
+                                    "dedup_key": "liveness:pod_orders",
+                                    "description": "LIVENESS: pod_orders -- ran but did 0 of 1"}],
+                                  "liveness", path=p)
+            added, sup = chairman_queue.submit(
+                [{"severity": "HIGH", "status": "awaiting_chairman",
+                  "dedup_key": "liveness:pod_orders",
+                  "description": "LIVENESS: pod_orders -- last outcome 73.0 h ago (limit 72 h)"}],
+                "liveness", path=p)
+            self.assertEqual((added, sup), (0, 1))
+            rows = json.load(open(p))
+            self.assertEqual(len(rows), 1)
+            r = rows[0]
+            self.assertEqual(r["description"], "LIVENESS: pod_orders -- ran but did 0 of 1",
+                             "first text kept: other tools key on it")
+            self.assertEqual(r["times_seen"], 2)
+            self.assertIn("73.0 h ago", r["latest_description"])
+            self.assertTrue(r["last_seen"])
+
+    def test_the_count_stops_below_the_sync_sanitiser_ceiling(self):
+        import chairman_queue, chairman_queue_sync as cqs
+        with tempfile.TemporaryDirectory() as d:
+            p = self._q(d)
+            row = {"severity": "HIGH", "status": "awaiting_chairman", "source": "liveness",
+                   "dedup_key": "liveness:x", "description": "x",
+                   "times_seen": cqs.TIMES_SEEN_CEILING}
+            json.dump([row], open(p, "w"))
+            chairman_queue.submit([dict(row, times_seen=1)], "liveness", path=p)
+            self.assertEqual(json.load(open(p))[0]["times_seen"], cqs.TIMES_SEEN_CEILING)
+
+    def test_the_two_ceilings_agree(self):
+        import chairman_queue, chairman_queue_sync as cqs
+        self.assertEqual(chairman_queue._TIMES_SEEN_CEILING, cqs.TIMES_SEEN_CEILING)
+
+    def test_a_closed_row_does_not_swallow_a_new_alarm(self):
+        import chairman_queue
+        with tempfile.TemporaryDirectory() as d:
+            p = self._q(d)
+            json.dump([{"severity": "HIGH", "status": "resolved", "source": "liveness",
+                        "dedup_key": "liveness:x", "description": "old"}], open(p, "w"))
+            added, _ = chairman_queue.submit(
+                [{"severity": "HIGH", "status": "awaiting_chairman",
+                  "dedup_key": "liveness:x", "description": "new"}], "liveness", path=p)
+            self.assertEqual(added, 1)
+
+
 class TestChairmanQueueDedup(unittest.TestCase):
     """Chronic findings (CRO paralysis, stale-chairman-actions, ...) render a
     growing cycle/day count into their title every run. Dedup that compares
