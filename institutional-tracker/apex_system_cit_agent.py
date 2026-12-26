@@ -202,7 +202,58 @@ def _run_id():
     return "apex-sys-cit-%s" % datetime.now().strftime("%Y%m%d-%H%M")
 
 
-def _raise_issue(proposals, severity, category, description, source="apex_system_cit_agent"):
+# -----------------------------------------------------------------------------
+# Close-on-reobservation. Until 2026-12-13 this agent only ever FILED: it never
+# called chairman_queue.resolve(), and its descriptions carry the measured
+# number ("86% used", "106 unsent emails"), so the sha1(description) dedup key
+# changed daily and one condition re-filed every day. The VM queue held 76 open
+# rows from this agent, most describing conditions long gone, each one walking
+# through chairman_decision_sla to a board escalation.
+#
+# A family is a condition with a stable identity. Its prefixes include legacy
+# wording so rows filed before this fix can be closed too ("Email loop
+# detected" is what the burst check used to call itself). A family is closed
+# ONLY when a check actually measured it and found it clear -- a check that
+# could not look (unreadable file, df failed, weekend skip) adds nothing.
+# -----------------------------------------------------------------------------
+_SOURCE = "apex_system_cit_agent"
+_FAMILY_PREFIXES = {
+    "disk_usage_critical":   ("GCP disk usage critical",),
+    "disk_usage_elevated":   ("GCP disk usage elevated",),
+    "email_buffer_overflow": ("Email buffer overflow",),
+    "email_burst":           ("Email burst detected", "Email loop detected"),
+    "13f_stale":             ("13F data stale",),
+    "edgar_cache_missing":   ("EDGAR cache directory missing",),
+    "edgar_cache_empty":     ("EDGAR cache empty",),
+    "edgar_cache_stale":     ("EDGAR cache partially stale",),
+}
+_OBSERVED_CLEAR = set()
+
+
+def _observed_clear(*families):
+    for f in families:
+        assert f in _FAMILY_PREFIXES, f
+        _OBSERVED_CLEAR.add(f)
+
+
+def _close_cleared(path=None):
+    """Resolve this agent's OPEN rows whose family was re-measured clear."""
+    path = path or _CHAIRMAN_PATH
+    prefixes = tuple(p for f in _OBSERVED_CLEAR for p in _FAMILY_PREFIXES[f])
+    if not prefixes or not os.path.exists(path):
+        return []
+    existing = chairman_queue._load(path)
+    keys = {
+        chairman_queue._derive_dedup_key(e) for e in existing
+        if e.get("source") == _SOURCE
+        and e.get("status") in chairman_queue.OPEN_STATUSES
+        and str(e.get("description", "")).startswith(prefixes)
+    }
+    return chairman_queue.resolve(keys, _SOURCE, path=path)
+
+
+def _raise_issue(proposals, severity, category, description, source="apex_system_cit_agent",
+                 family=None):
     run_id = _run_id()
     slug = description[:30].lower().replace(" ", "_").replace("-", "_")
     entry = {
@@ -214,6 +265,10 @@ def _raise_issue(proposals, severity, category, description, source="apex_system
         "ts":          _now_iso(),
         "status":      "awaiting_chairman",
     }
+    if family:
+        # Stable identity: the same condition with a new count is not new.
+        assert family in _FAMILY_PREFIXES, family
+        entry["dedup_key"] = "%s:%s" % (_SOURCE, family)
     proposals.append(entry)
     logger.warning("  [%s] %s: %s", severity, category, description[:80])
 
@@ -237,13 +292,17 @@ def check_gcp_health(proposals):
                 if usage_pct >= _DISK_CRITICAL_PCT:
                     _raise_issue(proposals, "HIGH", "BUG_FIX",
                                  "GCP disk usage critical -- %d%% used (threshold %d%%)"
-                                 % (usage_pct, _DISK_CRITICAL_PCT))
+                                 % (usage_pct, _DISK_CRITICAL_PCT),
+                                 family="disk_usage_critical")
                 elif usage_pct >= _DISK_ELEVATED_PCT:
                     _raise_issue(proposals, "MEDIUM", "IMPROVEMENT",
                                  "GCP disk usage elevated -- %d%% used (threshold %d%%)"
-                                 % (usage_pct, _DISK_ELEVATED_PCT))
+                                 % (usage_pct, _DISK_ELEVATED_PCT),
+                                 family="disk_usage_elevated")
+                    _observed_clear("disk_usage_critical")
                 else:
                     logger.info("    Disk OK.")
+                    _observed_clear("disk_usage_critical", "disk_usage_elevated")
                 break
     except Exception as e:
         logger.warning("    Could not check disk usage: %s", e)
@@ -333,9 +392,11 @@ def check_database_health(proposals):
                         if days_old > _DB_STALE_DAYS:
                             _raise_issue(proposals, "MEDIUM", "IMPROVEMENT",
                                          "13F data stale -- latest filing_date %s is %d days ago "
-                                         "(threshold %dd)" % (latest, days_old, _DB_STALE_DAYS))
+                                         "(threshold %dd)" % (latest, days_old, _DB_STALE_DAYS),
+                                         family="13f_stale")
                         else:
                             logger.info("    13F data current (%d days old).", days_old)
+                            _observed_clear("13f_stale")
                     except Exception as e:
                         logger.warning("    Could not parse filing_date: %s", e)
         else:
@@ -426,7 +487,10 @@ def check_email_buffer(proposals):
         _raise_issue(proposals, "HIGH", "BUG_FIX",
                      "Email buffer overflow -- %d unsent emails in buffer "
                      "(threshold %d); email sender may be broken"
-                     % (len(buffer), _EMAIL_OVERFLOW))
+                     % (len(buffer), _EMAIL_OVERFLOW),
+                     family="email_buffer_overflow")
+    else:
+        _observed_clear("email_buffer_overflow")
 
     # Loop detection: a genuine loop is a BURST (an agent's bug regenerating the
     # same mail in seconds), not four scheduled re-runs over the trading day. The
@@ -482,9 +546,11 @@ def check_email_buffer(proposals):
         )
         _raise_issue(proposals, "HIGH", "BUG_FIX",
                      "Email burst detected -- %d key(s) with %d+ enqueues within 1h: %s"
-                     % (len(loops), _EMAIL_LOOP_THRESHOLD, examples[:120]))
+                     % (len(loops), _EMAIL_LOOP_THRESHOLD, examples[:120]),
+                     family="email_burst")
     else:
         logger.info("    No email loops detected.")
+        _observed_clear("email_burst")
 
     logger.info("    Email buffer check done.")
 
@@ -499,8 +565,10 @@ def check_edgar_cache(proposals):
     if not os.path.isdir(_EDGAR_CACHE_DIR):
         _raise_issue(proposals, "HIGH", "BUG_FIX",
                      "EDGAR cache directory missing -- "
-                     "fe_edgar_fundamentals may not be running")
+                     "fe_edgar_fundamentals may not be running",
+                     family="edgar_cache_missing")
         return
+    _observed_clear("edgar_cache_missing")
 
     cache_files = [
         f for f in os.listdir(_EDGAR_CACHE_DIR)
@@ -511,8 +579,10 @@ def check_edgar_cache(proposals):
     if len(cache_files) == 0:
         _raise_issue(proposals, "HIGH", "BUG_FIX",
                      "EDGAR cache empty (0 files in data/edgar_cache/) -- "
-                     "fe_edgar_fundamentals may not be running")
+                     "fe_edgar_fundamentals may not be running",
+                     family="edgar_cache_empty")
         return
+    _observed_clear("edgar_cache_empty")
 
     stale_count = 0
     for fname in cache_files:
@@ -524,9 +594,11 @@ def check_edgar_cache(proposals):
         _raise_issue(proposals, "MEDIUM", "IMPROVEMENT",
                      "EDGAR cache partially stale -- %d of %d file(s) older than %dd; "
                      "fe_edgar_fundamentals may not be refreshing data"
-                     % (stale_count, len(cache_files), _EDGAR_STALE_DAYS))
+                     % (stale_count, len(cache_files), _EDGAR_STALE_DAYS),
+                     family="edgar_cache_stale")
     else:
         logger.info("    EDGAR cache fresh -- OK.")
+        _observed_clear("edgar_cache_stale")
 
     logger.info("    EDGAR cache check done.")
 
@@ -644,6 +716,7 @@ def main():
 
     try:
         proposals = []
+        _OBSERVED_CLEAR.clear()
 
         check_gcp_health(proposals)
         check_database_health(proposals)
@@ -673,6 +746,16 @@ def main():
             )
         else:
             logger.info("\n  ALL CLEAR -- no system issues detected.")
+
+        # Close what was re-measured clear. A failure here must not hide the
+        # run's findings (already submitted above), so it is logged, not raised.
+        try:
+            closed = _close_cleared()
+            if closed:
+                logger.info("  Closed %d cleared item(s) of families: %s",
+                            len(closed), ", ".join(sorted(_OBSERVED_CLEAR)))
+        except Exception as e:
+            logger.warning("  close-on-reobservation failed: %s", e)
 
         sys.exit(0)
 

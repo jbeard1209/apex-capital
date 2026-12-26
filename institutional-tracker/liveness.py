@@ -221,15 +221,25 @@ def check(registry=None, now=None, host=None, cut=None):
             "n_uninstrumented": sum(1 for r in results.values() if r["status"] == "UNINSTRUMENTED")}
 
 
-def _escalate(report):
+def _escalate(report, path=None):
     try:
         import chairman_queue
+        path = path or chairman_queue.DEFAULT_PATH
         entries = [{"severity": "HIGH", "status": "awaiting_chairman",
                     "dedup_key": "liveness:" + n,
                     "description": "LIVENESS: %s -- %s" % (n, why)}
                    for n, why in report["alarms"]]
         if entries:
-            chairman_queue.submit(entries, "liveness")
+            chairman_queue.submit(entries, "liveness", path=path)
+        # Close what this run re-measured OK. Until 2026-12-13 this function
+        # only filed: 9 rows sat open on the VM (order_gate, short_covers,
+        # deputy_board, ...) while the watcher itself reported 0 alarms, each
+        # walking toward a board escalation. Only status OK closes -- SKIPPED
+        # (weekend / other host) did not look, so it proves nothing.
+        ok = ["liveness:" + n for n, r in report.get("results", {}).items()
+              if r.get("status") == "OK"]
+        if ok:
+            chairman_queue.resolve(ok, "liveness", path=path)
     except Exception:
         pass
 

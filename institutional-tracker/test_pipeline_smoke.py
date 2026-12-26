@@ -7217,6 +7217,136 @@ class TestFICITReachesTheChairman(unittest.TestCase):
                                   f"{n.value[:80]!r}")
 
 
+class TestSystemCitClosesWhatItReobservesClear(unittest.TestCase):
+    """apex_system_cit_agent filed, and never closed.
+
+    Investigator 2026-12-13: the VM queue held 76 OPEN rows from this agent,
+    most describing conditions long gone (disk "86% used" with the disk at
+    74%; "106 unsent emails" with a buffer of 2). Two defects: the agent never
+    called chairman_queue.resolve(), and its descriptions carry the measured
+    number, so the sha1(description) dedup key changed every day and the same
+    condition re-filed daily (email overflow: 11-20, 21, 22, 23, 26), each copy
+    then marching through chairman_decision_sla to a board escalation.
+    """
+
+    SRC = "apex_system_cit_agent"
+
+    def setUp(self):
+        import tempfile
+        import apex_system_cit_agent as A
+        self.A = A
+        self.tmp = tempfile.mkdtemp()
+        self.queue = os.path.join(self.tmp, "car.json")
+        self.buffer = os.path.join(self.tmp, "email_buffer.json")
+        self._orig = (A._CHAIRMAN_PATH, A._EMAIL_BUFFER)
+        A._CHAIRMAN_PATH, A._EMAIL_BUFFER = self.queue, self.buffer
+        A._OBSERVED_CLEAR.clear()
+
+    def tearDown(self):
+        import shutil
+        self.A._CHAIRMAN_PATH, self.A._EMAIL_BUFFER = self._orig
+        self.A._OBSERVED_CLEAR.clear()
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def _write(self, path, obj):
+        with open(path, "w") as f:
+            json.dump(obj, f)
+
+    def _run(self):
+        A = self.A
+        A._OBSERVED_CLEAR.clear()
+        props = []
+        A.check_email_buffer(props)
+        if props:
+            A._update_chairman_queue(props)
+        A._close_cleared()
+        with open(self.queue) as f:
+            return json.load(f)
+
+    def _legacy_row(self, n):
+        return {"id": "apex-sys-cit-20261123-1300-email_buffer_overflo",
+                "severity": "HIGH", "category": "BUG_FIX", "source": self.SRC,
+                "description": "Email buffer overflow -- %d unsent emails in "
+                               "buffer (threshold 50); email sender may be broken" % n,
+                "status": "awaiting_chairman"}
+
+    def test_a_drained_buffer_closes_the_legacy_rows(self):
+        self._write(self.queue, [self._legacy_row(106), self._legacy_row(88)])
+        self._write(self.buffer, [{"subject": "a"}, {"subject": "b"}])
+        rows = self._run()
+        self.assertEqual([r["status"] for r in rows], ["resolved", "resolved"])
+
+    def test_an_unreadable_buffer_closes_nothing(self):
+        """Silence from a check that could not look is not 'cleared'."""
+        self._write(self.queue, [self._legacy_row(106)])
+        rows = self._run()                      # no buffer file at all
+        self.assertEqual(rows[0]["status"], "awaiting_chairman")
+
+    def test_a_still_full_buffer_stays_open_and_files_once(self):
+        self._write(self.queue, [])
+        self._write(self.buffer, [{"subject": "s%d" % i} for i in range(60)])
+        self._run()
+        self._write(self.buffer, [{"subject": "s%d" % i} for i in range(70)])
+        rows = self._run()
+        open_rows = [r for r in rows if r["status"] == "awaiting_chairman"]
+        self.assertEqual(len(open_rows), 1,
+                         "the same overflow re-filed because its count changed")
+
+    def test_another_producers_row_is_untouched(self):
+        other = dict(self._legacy_row(106), source="someone_else")
+        self._write(self.queue, [other])
+        self._write(self.buffer, [])
+        rows = self._run()
+        self.assertEqual(rows[0]["status"], "awaiting_chairman")
+
+
+class TestLivenessClosesAlarmsThatCleared(unittest.TestCase):
+    """liveness._escalate filed, and never closed.
+
+    Investigator 2026-12-13: the VM queue held 9 open liveness rows
+    (order_gate 26.4h, short_covers 72.5h, deputy_board 0 of 1, ...) while
+    `liveness.py --no-alert` on the same host reported 17 examined, 0 alarms.
+    Each stale row walked toward a board escalation for a job that was fine.
+    """
+
+    def setUp(self):
+        import tempfile
+        self.tmp = tempfile.mkdtemp()
+        self.q = os.path.join(self.tmp, "car.json")
+
+    def tearDown(self):
+        import shutil
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def _row(self, name):
+        return {"id": "item-" + name, "source": "liveness", "severity": "HIGH",
+                "status": "awaiting_chairman", "dedup_key": "liveness:" + name,
+                "description": "LIVENESS: %s -- last outcome 26.4 h ago" % name}
+
+    def _escalate(self, results, alarms=()):
+        import liveness
+        liveness._escalate({"alarms": list(alarms), "results": results},
+                           path=self.q)
+        with open(self.q) as f:
+            return {r["dedup_key"]: r["status"] for r in json.load(f)}
+
+    def test_an_ok_feature_closes_its_row(self):
+        with open(self.q, "w") as f:
+            json.dump([self._row("order_gate")], f)
+        st = self._escalate({"order_gate": {"status": "OK"}})
+        self.assertEqual(st["liveness:order_gate"], "resolved")
+
+    def test_skipped_or_still_alarming_features_stay_open(self):
+        """A weekend SKIP did not look; a STALE feature is still failing."""
+        with open(self.q, "w") as f:
+            json.dump([self._row("order_gate"), self._row("short_covers")], f)
+        st = self._escalate({"order_gate": {"status": "SKIPPED"},
+                             "short_covers": {"status": "STALE"}},
+                            alarms=[("short_covers", "last outcome 80 h ago")])
+        self.assertEqual(st["liveness:order_gate"], "awaiting_chairman")
+        self.assertEqual(st["liveness:short_covers"], "awaiting_chairman")
+
+
 class TestHostSpecificChecksStayOnTheirHost(unittest.TestCase):
     """A check only one host can answer must stay silent on all the others.
 
