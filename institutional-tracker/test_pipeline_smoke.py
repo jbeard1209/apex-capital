@@ -41538,3 +41538,34 @@ class TestTheMacGuardTrustsARunningVM(unittest.TestCase):
                                   "writer": "HIGH", "writer_msg": "silent",
                                   "detail": "no creds"})
         self.assertTrue(armed)   # first time: no cooldown stamp yet
+
+
+class TestCITDoesNotPauseBuysOverItsOwnLogs(unittest.TestCase):
+    """G3 (2026-12-26). CIT's stale-issue audit called an emergency board for
+    any HIGH/CRITICAL issue escalated 3+ times. Its own "N ERROR lines —
+    dominant: unclassified" finding (a CODE_BUG about log volume) qualified
+    almost daily: the board scored it Risk 9/10 and paused buys for 24 h (498
+    BLOCK_BOARD_PAUSE refusals in 30 days). A buy pause cannot fix code or
+    logs, so engineering issues no longer call one."""
+
+    def _iss(self, cat, title="x"):
+        return {"issue_id": "ISS-1", "severity": "HIGH", "escalation_count": 5,
+                "category": cat, "title": title, "description": ""}
+
+    def test_code_and_pipeline_issues_do_not_call_a_board(self):
+        import cit_director as cd
+        self.assertEqual(cd.emergency_board_issues([
+            self._iss("CODE_BUG", "142 ERROR lines — dominant: `unclassified`"),
+            self._iss("PIPELINE")]), [])
+
+    def test_a_risk_issue_still_does(self):
+        import cit_director as cd
+        got = cd.emergency_board_issues([self._iss("RISK"),
+                                         dict(self._iss("RISK"), escalation_count=1),
+                                         dict(self._iss("RISK"), severity="MEDIUM")])
+        self.assertEqual(len(got), 1)
+
+    def test_phase_d_uses_it(self):
+        src = open(os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                                "cit_director.py")).read()
+        self.assertIn("emergency_board_issues(_stale_now)", src)
