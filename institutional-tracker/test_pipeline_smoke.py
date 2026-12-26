@@ -1911,6 +1911,9 @@ class TestBackupRetentionCountsOnlySnapshots(unittest.TestCase):
             (bdir / "cit_inline").mkdir(parents=True)
             for name in ("2026-10-14_090001", "2026-10-15_090001", "2026-10-16_090001"):
                 (bdir / name).mkdir()
+                # complete dailies: run_backup writes a manifest last (2026-12-26:
+                # a folder without one is a run that died mid-copy)
+                (bdir / name / "_manifest.json").write_text("{}")
             (data / "x.json").write_text("{}")
             with patch.object(bd, "DATA_DIR", data), patch.object(bd, "BACKUP_DIR", bdir):
                 bd.run_backup(quiet=True)
@@ -40915,6 +40918,14 @@ class TestCanaryUnderAFreezeOnlyExits(unittest.TestCase):
                     guarded = True
         self.assertTrue(guarded, "call_emergency_board_meeting is not behind the freeze check")
 
+    def test_a_market_holiday_is_closed(self):
+        """2026-12-25 was a Friday; the clock rule said open all session."""
+        import canary_agent as ca
+        with patch.object(ca, "_broker_clock_is_open", return_value=False):
+            self.assertFalse(ca._is_market_open())
+        with patch.object(ca, "_broker_clock_is_open", return_value=True):
+            self.assertTrue(ca._is_market_open())
+
     def test_the_alert_says_from_cost_not_today(self):
         src = (Path(__file__).parent / "canary_agent.py").read_text()
         self.assertNotIn("down {pnl:.1f}% today", src)
@@ -40992,6 +41003,23 @@ class TestACrashedGateStillHoldsTheFreeze(unittest.TestCase):
         allowed, verdict, _ = self._check("buy", frozen=False)
         self.assertTrue(allowed)
         self.assertEqual(verdict, "ALLOW_UNVERIFIED")
+
+
+class TestSmartMoneyDoesNotCreateAnEmptyDb(unittest.TestCase):
+    """fe_smart_money opened historical_13f.db with a plain connect(), which
+    creates an empty file when the DB is missing; fe_pipeline's 13F funnel
+    then saw `.exists()` true and failed on "no such table"."""
+
+    def test_missing_db_stays_missing(self):
+        import fe_smart_money as sm
+        d = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, d, True)
+        db = d / "historical_13f.db"
+        with patch.object(sm, "DB_PATH", str(db)):
+            r = sm.check_smart_money("NNN")
+        self.assertFalse(db.exists(), "check_smart_money created an empty DB")
+        self.assertEqual(r["smart_money_signal"], "NEUTRAL")
+        self.assertIn("DB query failed", r.get("note", ""))
 
 if __name__ == "__main__":
     os.chdir(Path(__file__).parent)  # ensure relative paths resolve correctly

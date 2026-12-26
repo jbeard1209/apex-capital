@@ -126,8 +126,29 @@ SECTOR_ETFS = [
 # MARKET HOURS CHECK
 # =============================================================================
 
+def _broker_clock_is_open() -> Optional[bool]:
+    """The broker's own answer (Alpaca /clock knows holidays and half days),
+    or None if it cannot be read."""
+    try:
+        from config import ALPACA_API_KEY, ALPACA_SECRET_KEY
+        from alpaca.trading.client import TradingClient
+        clock = TradingClient(ALPACA_API_KEY, ALPACA_SECRET_KEY, paper=True).get_clock()
+        return bool(clock.is_open)
+    except Exception:
+        return None
+
+
 def _is_market_open() -> bool:
-    """Returns True if the US equity market is currently open (ET)."""
+    """Returns True if the US equity market is currently open (ET).
+
+    Asks the broker first. The clock rule below has no holidays, so on
+    2026-12-25 (a Friday) it read "open" from 9:30 to 16:00: every 5 minutes
+    SPY had no bars for "today" (YELLOW, "SPY data unavailable") and each
+    holding's loss from cost was judged as an intraday move (found
+    2026-12-26). The rule stays as the fallback when the broker is unreadable."""
+    broker = _broker_clock_is_open()
+    if broker is not None:
+        return broker
     from zoneinfo import ZoneInfo
     et   = ZoneInfo("America/New_York")
     now  = datetime.now(et)
