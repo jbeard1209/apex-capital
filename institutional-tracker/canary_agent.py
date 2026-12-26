@@ -702,6 +702,15 @@ def _enforce_canary_exits(assessment: dict):
             if not in_trigger:
                 continue
 
+            try:
+                import exit_policy
+                if str(ticker).upper() in exit_policy.own_exit_symbols():
+                    logger.info(f"  [Canary] {ticker}: First Eagle holding, its own "
+                                f"exit rules apply (exit_policy); no force-exit")
+                    continue
+            except Exception:
+                pass
+
             # Is it still open?
             alpaca_pos = open_positions.get(ticker)
             if not alpaca_pos:

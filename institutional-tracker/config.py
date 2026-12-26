@@ -63,6 +63,10 @@ ETF_SYMBOLS = frozenset({
 })
 MIN_INSTITUTIONS_SIGNAL = 2           # Minimum institutions buying same stock to trigger buy
 STOP_LOSS_PCT          = 0.07         # 7% stop loss per position
+# Pods whose holdings the generic exits (7% stop, +20% take-profit, 60-day
+# hold, canary -8%) leave alone because they exit on their own written rules
+# (exit_policy.py; Jack 2026-12-26). First Eagle: 25% hard stop + thesis breaks.
+OWN_EXIT_PODS          = ("pod_fe",)
 TAKE_PROFIT_PCT        = 0.20         # 20% take profit per position
 MAX_OPEN_POSITIONS     = 20           # Max simultaneous open positions
                                       # TRIAL 2026-07-27 → review 2026-08-17: raised 15→20.

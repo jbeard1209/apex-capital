@@ -385,6 +385,15 @@ def analyze_position(pos: dict, portfolio_value: float, entry_dates: dict) -> di
         except Exception:
             pass
 
+    try:
+        import exit_policy
+        if action in ("SELL", "TRIM") and str(ticker).upper() in exit_policy.own_exit_symbols():
+            reasons.insert(0, f"Rules said {action}, but this is a First Eagle holding: "
+                              f"its own exit rules apply (exit_policy)")
+            action, priority = "HOLD", 3
+    except Exception:
+        pass
+
     result = {
         "ticker":           ticker,
         "side":             "short" if is_short else "long",

@@ -562,9 +562,19 @@ class AlpacaTrader:
             return executed
 
         today = datetime.now()
+        try:
+            import exit_policy
+            own_exit = exit_policy.own_exit_symbols()
+        except Exception:
+            own_exit = set()
 
         for _, pos in positions.iterrows():
             ticker     = pos["ticker"]
+
+            if str(ticker).upper() in own_exit:
+                logger.info(f"  [enforce_risk_rules] {ticker}: First Eagle holding, "
+                            f"its own exit rules apply (exit_policy)")
+                continue
 
             if ticker in skip:
                 logger.info(

@@ -40561,6 +40561,58 @@ class TestKalshiWeatherEdgeIsSafeAndShared(unittest.TestCase):
         self.assertGreater(perf["all_time"]["total_usd"], 1.9)
 
 
+class TestFirstEagleHoldingsExitOnTheirOwnRules(unittest.TestCase):
+    """Jack 2026-12-26: "Write down what would prove us wrong before buying, and
+    sell on that." First Eagle holds for years with a 25% hard stop and thesis
+    breaks; the generic exits (7% stop, +20% take-profit, 60-day hold, canary
+    -8%) were built for short-horizon teams and would sell its names first."""
+
+    def test_the_list_comes_from_the_pod_ledger(self):
+        import exit_policy, pod_ledger, config
+        self.assertIn("pod_fe", config.OWN_EXIT_PODS)
+        with patch.object(pod_ledger, "attribution_map",
+                          return_value={"MSCI": "pod_fe", "ABBV": "pod1_rd"}):
+            self.assertEqual(exit_policy.own_exit_symbols(), {"MSCI"})
+
+    def test_an_unreadable_ledger_keeps_the_generic_exits_on(self):
+        import exit_policy, pod_ledger
+        with patch.object(pod_ledger, "attribution_map", side_effect=OSError("gone")):
+            self.assertEqual(exit_policy.own_exit_symbols(), set())
+
+    def test_enforce_risk_rules_skips_a_first_eagle_name_but_not_others(self):
+        import pandas as pd, alpaca_trader, exit_policy
+        t = alpaca_trader.AlpacaTrader.__new__(alpaca_trader.AlpacaTrader)
+        t.get_positions = MagicMock(return_value=pd.DataFrame([
+            {"ticker": "MSCI", "unrealized_pct": -12.0},
+            {"ticker": "CLX", "unrealized_pct": -12.0}]))
+        sold = []
+        t.submit_sell = lambda tk, reason="": sold.append(tk) or {"ticker": tk}
+        with patch.object(exit_policy, "own_exit_symbols", return_value={"MSCI"}):
+            t.enforce_risk_rules({})
+        self.assertEqual(sold, ["CLX"])
+
+    def test_review_agent_holds_a_first_eagle_name_its_rules_would_sell(self):
+        import review_agent as ra, exit_policy
+        pos = {"ticker": "MSCI", "qty": 10, "unrealized_pct": -12.0, "market_value": 4000.0,
+               "avg_entry": 450.0, "current_price": 396.0}
+        with patch.object(ra, "_fetch_price_history", return_value=None), \
+             patch.object(ra, "_momentum_score", return_value={}), \
+             patch.object(exit_policy, "own_exit_symbols", return_value={"MSCI"}):
+            fe = ra.analyze_position(dict(pos), 100000.0, {})
+        with patch.object(ra, "_fetch_price_history", return_value=None), \
+             patch.object(ra, "_momentum_score", return_value={}), \
+             patch.object(exit_policy, "own_exit_symbols", return_value=set()):
+            other = ra.analyze_position(dict(pos), 100000.0, {})
+        self.assertEqual(other["action"], "SELL")
+        self.assertEqual(fe["action"], "HOLD")
+        self.assertIn("First Eagle", fe["reasons"][0])
+
+    def test_canary_force_exit_consults_the_list(self):
+        src = (Path(__file__).parent / "canary_agent.py").read_text()
+        body = src.split("Is it still open?")[0].rsplit("for pos in positions:", 1)[1]
+        self.assertIn("exit_policy.own_exit_symbols()", body)
+
+
 class TestNoUndefinedModuleGlobals(unittest.TestCase):
     """A function that reads a module global nobody defines is a NameError
     waiting for its branch — and the firm wraps nearly every agent call in
