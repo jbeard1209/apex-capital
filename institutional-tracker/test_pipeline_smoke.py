@@ -4336,7 +4336,8 @@ class TestWiringContracts(unittest.TestCase):
         valid JSON (null) without touching legitimate string content."""
         import data_integrity_sentinel as dis
         raw = '{"a": NaN, "b": [1, Infinity, -Infinity], "c": "NaN is fine in text"}'
-        fixed = dis._NONFINITE.sub("null", raw)
+        fixed, n = dis._null_bare_tokens(raw)
+        self.assertEqual(n, 3)
         obj = json.loads(fixed)  # must now parse
         self.assertIsNone(obj["a"])
         self.assertEqual(obj["c"], "NaN is fine in text")
@@ -37805,6 +37806,7 @@ class TestKalshiReportNeverReachesAPublicRepo(unittest.TestCase):
                     patch.object(kp, "fetch_report", fetch or (lambda **k: "report")), \
                     patch.object(kp, "fetch_history", lambda **k: None), \
                     patch.object(kp, "fetch_pod_history", lambda **k: None), \
+                    patch.object(kp, "fetch_scoreboard", lambda **k: {}), \
                     patch.object(kp, "push", lambda r, t, e=None, k=None: pushed.append(t) or True), \
                     patch("sys.stdout", new_callable=io.StringIO):
                 return kp.main([]), pushed
@@ -38122,6 +38124,7 @@ class TestEveryPodPnlIsRecordedDaily(unittest.TestCase):
                     patch.object(kp, "fetch_report", lambda **k: calls.append(k) or "r"), \
                     patch.object(kp, "fetch_history", lambda **k: None), \
                     patch.object(kp, "fetch_pod_history", lambda **k: pods), \
+                    patch.object(kp, "fetch_scoreboard", lambda **k: {}), \
                     patch.object(kp, "push",
                                  lambda r, t, e=None, k=None: calls.append((set(e), k)) or True), \
                     patch("sys.stdout", new_callable=io.StringIO):
@@ -40819,6 +40822,85 @@ class TestFirstEagleOnlyCrontabCut(unittest.TestCase):
         self.assertTrue(all(after["results"][f]["status"] == "FROZEN" for f in gated))
         for keep in ("canary", "cro_buy_block", "short_covers", "backup", "job_failure_monitor"):
             self.assertIn(keep, alarmed, keep)
+
+
+class TestTheJsonHealerTouchesOnlyBareTokens(unittest.TestCase):
+    """2026-12-23 20:20Z: data_integrity_sentinel died in heal_json_health because
+    irm_to_cro_tip.json (a one-shot file its consumer renames away) vanished between
+    glob() and read_text(), so that sweep checked nothing. The same healer also
+    matched NaN inside STRINGS: every run it rewrote job_failure_report.json's
+    "cannot convert float NaN to integer" to "float null" and reported a corrupt
+    file healed, though the file was valid JSON."""
+
+    PROSE = '{"sample": "ValueError: cannot convert float NaN to integer", "q": "a \\" NaN , b"}'
+
+    def setUp(self):
+        import data_integrity_sentinel as dis
+        self.dis = dis
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.data = Path(tmp.name)
+        p = patch.object(dis, "DATA", self.data)
+        p.start()
+        self.addCleanup(p.stop)
+
+    def _racing_read(self, name, action):
+        """read_text that runs `action` on `name` around the read: another job
+        touching the file while the sweep is looking at it."""
+        real = Path.read_text
+
+        def read_text(path, *a, **k):
+            if path.name != name:
+                return real(path, *a, **k)
+            return action(path, lambda: real(path, *a, **k))
+        return patch.object(Path, "read_text", read_text)
+
+    def test_prose_is_neither_rewritten_nor_reported(self):
+        f = self.data / "report.json"
+        f.write_text(self.PROSE)
+        self.assertEqual(self.dis.check_json_health()[1:], ("GREEN", []))
+        self.assertEqual(self.dis.heal_json_health(), [])
+        self.assertEqual(f.read_text(), self.PROSE)
+
+    def test_bare_tokens_are_still_healed_beside_prose(self):
+        f = self.data / "mixed.json"
+        f.write_text('{"why": "float NaN to integer", "a": NaN, "b": [1, -Infinity]}')
+        self.assertEqual(self.dis.check_json_health()[1], "RED")
+        self.assertEqual(self.dis.heal_json_health(), ["mixed.json"])
+        self.assertEqual(json.loads(f.read_text()),
+                         {"why": "float NaN to integer", "a": None, "b": [1, None]})
+        self.assertEqual([p.name for p in self.data.iterdir()], ["mixed.json"])
+
+    def test_a_file_consumed_mid_sweep_does_not_stop_the_sweep(self):
+        def vanish(path, read):
+            path.unlink()
+            return read()
+        for sweep in (self.dis.heal_json_health,
+                      lambda: [f["file"] for f in self.dis.check_json_health()[2]]):
+            (self.data / "a_tip.json").write_text('{"x": 1}')
+            (self.data / "b.json").write_text('{"x": NaN}')
+            with self._racing_read("a_tip.json", vanish):
+                self.assertEqual(sweep(), ["b.json"])
+
+    def test_a_file_changed_after_the_read_is_left_to_its_writer(self):
+        def rewritten(path, read):
+            raw = read()
+            path.write_text('{"x": 12345, "new": true}')
+            return raw
+
+        def consumed(path, read):
+            raw = read()
+            path.unlink()
+            return raw
+        f = self.data / "live.json"
+        f.write_text('{"x": NaN}')
+        with self._racing_read("live.json", rewritten):
+            self.assertEqual(self.dis.heal_json_health(), [])
+        self.assertEqual(json.loads(f.read_text()), {"x": 12345, "new": True})
+        f.write_text('{"x": NaN}')
+        with self._racing_read("live.json", consumed):
+            self.assertEqual(self.dis.heal_json_health(), [])
+        self.assertFalse(f.exists(), "a consumed one-shot file must not come back")
 
 
 
