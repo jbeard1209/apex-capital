@@ -41379,3 +41379,37 @@ if __name__ == "__main__":
     runner = unittest.TextTestRunner(verbosity=2)
     result = runner.run(suite)
     sys.exit(0 if result.wasSuccessful() else 1)
+
+
+class TestRDBreadthReadsTheScoresItWasGiven(unittest.TestCase):
+    """F18 (2026-12-26): the R&D ML snapshot read each assignment's
+    ``score_data``, but ``scan_and_assign`` stores the score under
+    ``momentum_data`` (``score_data`` only exists in ``all_scored``). Every
+    sector scored 0, so breadth was 0% and ``rd_macro_regime`` was -1 (BEAR)
+    on every run, and ml_regime_trainer learned from an all-BEAR label."""
+
+    def _assignment(self, score):
+        return {"sector_name": "S%d" % score, "sector_etf": "X",
+                "momentum_data": {"score": score, "trend": "bullish",
+                                  "rsi_14": 55.0, "ret_1m_pct": 2.0,
+                                  "ret_3m_pct": 4.0}}
+
+    def test_strong_sectors_count(self):
+        import rd_team_leader as rtl
+        rows, breadth, regime = rtl.sector_breadth([self._assignment(s)
+                                                    for s in (12, 11, 10, 9)])
+        self.assertEqual([r["score"] for r in rows], [12, 11, 10, 9])
+        self.assertEqual(breadth, 1.0)
+        self.assertEqual(regime, 1)
+
+    def test_weak_sectors_are_bear(self):
+        import rd_team_leader as rtl
+        _, breadth, regime = rtl.sector_breadth([self._assignment(s)
+                                                 for s in (1, 2, 3, 9)])
+        self.assertEqual(breadth, 0.25)
+        self.assertEqual(regime, -1)
+
+    def test_the_snapshot_uses_it(self):
+        src = open(os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                                "rd_team_leader.py")).read()
+        self.assertIn("sector_breadth(assignments)", src)
