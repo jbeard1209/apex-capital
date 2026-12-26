@@ -308,6 +308,15 @@ def _open_buys(client, positions) -> Optional[dict]:
     for o in orders or []:
         if not _is_buy(getattr(o, "side", "")):
             continue
+        # A resting broker stop (broker_stops.py) above a short is a cover that
+        # only fires in a disaster; counting it as pending cash would lock up
+        # its whole notional for as long as the short is held (2026-12-26).
+        try:
+            import broker_stops
+            if broker_stops.is_ours(o):
+                continue
+        except Exception:
+            pass
         sym = str(getattr(o, "symbol", "")).upper()
         q = _finite(getattr(o, "qty", None))
         filled = _finite(getattr(o, "filled_qty", None)) or 0.0
