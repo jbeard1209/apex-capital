@@ -6563,7 +6563,7 @@ class TestAStalePriceCacheIsNotACachedPrice(unittest.TestCase):
 
     def _series(self, last):
         import pandas as pd
-        idx = pd.bdate_range(end=last, periods=300)
+        idx = pd.bdate_range(end=last, periods=310)[-300:]   # pandas 3: weekend end
         return pd.Series(range(300), index=idx, dtype=float)
 
     def test_an_old_series_needs_a_refresh(self):
@@ -6745,7 +6745,9 @@ class TestLiveSnapshotsCarryPriceFeatures(unittest.TestCase):
     def _history(self):
         import pandas as pd
         from datetime import date, timedelta
-        idx = pd.bdate_range(end=pd.Timestamp(date.today()), periods=300)
+        # [-300:]: pandas 3 returns 299 dates when `end` is a weekend
+        # (red on the VM every Saturday/Sunday slow_gate run, 2026-12-27).
+        idx = pd.bdate_range(end=pd.Timestamp(date.today()), periods=310)[-300:]
         # steady climb to a 52w high 30 sessions ago, then a 10% slide
         px = [100 + i * 0.5 for i in range(270)]
         top = px[-1]
@@ -36047,6 +36049,128 @@ class TestEveryTestFileRunsInAGate(unittest.TestCase):
         self.assertRegex(hook, r'\nPYTHONUNBUFFERED=1 "\$PY" -m unittest -v \$SIDE_SUITES')
 
 
+class TestTheNightlyGatesNeverRunTheSuiteInTheLiveTree(unittest.TestCase):
+    """F12 (2026-12-27): slow_gate.py (VM 03:30 UTC) and
+    signoff_promotion_gate.py (VM 08:30 UTC) ran test_pipeline_smoke.py with
+    cwd = the live tree. Modules that write "data/..." directly overwrote ~10
+    live reports (firm_channel, ops_director_report, agent_status, the CIT
+    reports, ...) with fixtures every night; earlier rounds wrote .fi_armed
+    and fake hedge outcomes. Both gates now run the suite in a throwaway copy
+    that holds no arm file and no big data file."""
+
+    def _fake_base(self, root):
+        base = Path(root) / "live"
+        (base / "data").mkdir(parents=True)
+        (base / "logs").mkdir()
+        (base / "main.py").write_text("print('x')\n")
+        (base / "data" / "small.json").write_text("{}")
+        (base / "data" / ".kalshi_copytrade_armed").write_text("")
+        (base / "data" / ".fe_executor_armed").write_text("")
+        (base / "logs" / "x.log").write_text("log")
+        big = base / "data" / "big.db"
+        with open(big, "wb") as f:
+            f.seek(21 * 1024 * 1024)
+            f.write(b"\0")
+        return base
+
+    def test_the_copy_has_code_and_small_data_but_no_arm_file_or_big_file(self):
+        import isolated_tree as it
+        with tempfile.TemporaryDirectory() as d:
+            base = self._fake_base(d)
+            dest = it.build(base, Path(d) / "copy")
+            self.assertTrue((dest / "main.py").exists())
+            self.assertTrue((dest / "data" / "small.json").exists())
+            self.assertFalse((dest / "data" / ".kalshi_copytrade_armed").exists())
+            self.assertFalse((dest / "data" / ".fe_executor_armed").exists())
+            self.assertFalse((dest / "data" / "big.db").exists())
+            self.assertFalse((dest / "logs").exists())
+            (dest / "data" / "small.json").write_text('{"test": 1}')
+            self.assertEqual((base / "data" / "small.json").read_text(), "{}")
+
+    def test_the_default_copy_is_outside_any_git_checkout_and_is_cleaned_up(self):
+        import isolated_tree as it
+        with tempfile.TemporaryDirectory() as d:
+            base = self._fake_base(d)
+            dest = it.build(base)
+            try:
+                self.assertTrue(dest.parent.name.startswith(it.TMP_PREFIX))
+                r = subprocess.run(["git", "-C", str(dest), "rev-parse", "--git-dir"],
+                                   capture_output=True)
+                self.assertNotEqual(r.returncode, 0, "the copy must not sit in a git checkout")
+            finally:
+                it.remove(dest)
+            self.assertFalse(dest.parent.exists())
+
+    def test_the_copy_brings_the_repo_files_modules_read_from_beside_the_tree(self):
+        import isolated_tree as it
+        with tempfile.TemporaryDirectory() as d:
+            base = self._fake_base(d)
+            (Path(d) / "docs").mkdir()
+            (Path(d) / "docs" / "INFRASTRUCTURE.md").write_text("hosts")
+            dest = it.build(base, Path(d) / "out" / "live")
+            self.assertEqual((Path(d) / "out" / "docs" / "INFRASTRUCTURE.md").read_text(), "hosts")
+
+    def test_it_refuses_to_use_the_live_tree_and_keeps_to_its_budget(self):
+        import isolated_tree as it
+        with tempfile.TemporaryDirectory() as d:
+            base = self._fake_base(d)
+            with self.assertRaises(RuntimeError):
+                it.build(base, base)
+            with patch.object(it, "MAX_TREE_BYTES", 1):
+                with self.assertRaises(RuntimeError):
+                    it.build(base, Path(d) / "copy")
+            self.assertFalse((Path(d) / "copy").exists())
+
+    def test_slow_gate_runs_every_zone_in_the_copy_and_removes_it(self):
+        import slow_gate, isolated_tree
+        seen, removed = [], []
+        with tempfile.TemporaryDirectory() as d:
+            tree = Path(d) / "copy"
+            tree.mkdir()
+            def run_zone(zone, cmd=None, label="smoke", cwd=None):
+                seen.append(cwd)
+                return {"zone": zone or "local", "suite": label, "ok": True,
+                        "started": "s", "finished": "f"}
+            with patch.object(isolated_tree, "build", return_value=tree), \
+                 patch.object(isolated_tree, "remove", side_effect=removed.append), \
+                 patch.object(slow_gate, "_run_zone", side_effect=run_zone), \
+                 patch.object(slow_gate, "REPORT", Path(d) / "r.json"), \
+                 patch.object(slow_gate, "DATA_DIR", Path(d)):
+                self.assertEqual(slow_gate.main(), 0)
+        self.assertGreaterEqual(len(seen), 2)
+        self.assertTrue(all(c == tree for c in seen), seen)
+        self.assertEqual(removed, [tree])
+
+    def test_slow_gate_reports_red_when_the_copy_cannot_be_made(self):
+        import slow_gate, isolated_tree
+        with tempfile.TemporaryDirectory() as d:
+            with patch.object(isolated_tree, "build", side_effect=RuntimeError("disk")), \
+                 patch.object(slow_gate, "_run_zone") as rz, \
+                 patch.object(slow_gate, "REPORT", Path(d) / "r.json"), \
+                 patch.object(slow_gate, "DATA_DIR", Path(d)):
+                self.assertEqual(slow_gate.main(), 1)
+                rep = json.loads((Path(d) / "r.json").read_text())
+        rz.assert_not_called()
+        self.assertFalse(rep["ok"])
+
+    def test_the_promotion_gate_runs_the_suite_in_the_copy(self):
+        import signoff_promotion_gate as g, isolated_tree
+        calls = []
+        def run(cmd, cwd=None):
+            calls.append((cmd[-1], cwd))
+            return True, "ok"
+        with tempfile.TemporaryDirectory() as d:
+            tree = Path(d) / "copy"
+            with patch.object(isolated_tree, "build", return_value=tree), \
+                 patch.object(isolated_tree, "remove"), \
+                 patch.object(g, "_run", side_effect=run), \
+                 patch.object(g.sl, "_load", return_value={}), \
+                 patch.object(g.sl, "get_mode", return_value="SHADOW"), \
+                 patch.object(g.sl, "shadow_summary", return_value={}):
+                g.evaluate()
+        self.assertIn(("test_pipeline_smoke.py", str(tree)), calls)
+
+
 class TestCategorizerNeverMisrouteCarveOuts(unittest.TestCase):
     """Poison-pill test for the categorizer.
 
@@ -38734,9 +38858,12 @@ class TestEveryPodPnlIsRecordedDaily(unittest.TestCase):
                     patch.object(kp, "fetch_report", lambda **k: calls.append(k) or "r"), \
                     patch.object(kp, "fetch_history", lambda **k: None), \
                     patch.object(kp, "fetch_pod_history", lambda **k: pods), \
+                    patch.object(kp, "fetch_scoreboard", lambda **k: {}), \
                     patch.object(kp, "push",
                                  lambda r, t, e=None, k=None: calls.append((set(e), k)) or True), \
                     patch("sys.stdout", new_callable=io.StringIO):
+                # fetch_scoreboard patched: on the VM a real scoreboard exists,
+                # so the push set gained 2 files and this failed nightly.
                 self.assertEqual(kp.main([]), 0)
             self.assertEqual(calls[0], {"local": True})
             self.assertEqual(calls[1], ({kp.POD_HISTORY_NAME, kp.POD_HISTORY_CSV,
