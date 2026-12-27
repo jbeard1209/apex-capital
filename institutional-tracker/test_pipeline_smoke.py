@@ -22563,6 +22563,16 @@ class TestAFreezeHoldsWhenTheGateCrashes(unittest.TestCase):
         self._freeze()
         self.OL._frozen_fallback(self._client(fail=True), self._req("sell"))
 
+    def test_j9_a_buy_that_covers_a_held_short_still_exits(self):
+        """open-bugs J9: the INTC short's stop and its broker buy-stop are
+        BUYs; with the gate down under a freeze every buy was refused."""
+        self._freeze()
+        self.OL._frozen_fallback(self._client({"INTC": -77}), self._req("buy", "INTC", qty=77))
+        with self.assertRaises(self.OL.RiskLimitBlocked):     # more than the short: a new long
+            self.OL._frozen_fallback(self._client({"INTC": -77}), self._req("buy", "INTC", qty=100))
+        with self.assertRaises(self.OL.RiskLimitBlocked):     # unreadable: a buy may be a new long
+            self.OL._frozen_fallback(self._client(fail=True), self._req("buy", "INTC", qty=77))
+
     def test_POISON_PILL_no_freeze_changes_nothing(self):
         self.OL._frozen_fallback(self._client(), self._req("buy"))      # no file
         self._freeze(active=False)
@@ -42535,6 +42545,257 @@ class TestAStopLossBreachEmailIsUrgent(unittest.TestCase):
     def test_the_email_uses_it(self):
         src = (Path(__file__).parent / "reconciliation_check.py").read_text()
         self.assertIn("subject = critical_alert_subject(flags)", src)
+
+
+class TestHeldStockExitsSurviveBrokerOddities(unittest.TestCase):
+    """2026-12-27, "Find bugs in stop-loss protection" (open-bugs section J).
+    The code exits that protect the held stocks while every team is frozen
+    must not be stopped by one odd position or one broker hiccup."""
+
+    def _trader(self):
+        import alpaca_trader
+        t = alpaca_trader.AlpacaTrader.__new__(alpaca_trader.AlpacaTrader)
+        t.client = MagicMock()
+        t._MarketOrderRequest = lambda **kw: type("R", (), kw)()
+        t._OrderSide = type("S", (), {"SELL": "sell", "BUY": "buy"})
+        t._TimeInForce = type("T", (), {"DAY": "day"})
+        return t
+
+    @staticmethod
+    def _pos(sym, qty, entry, price, plpc, avail=None):
+        from alpaca.trading.models import Position
+        mv = None if price is None else str(float(qty) * float(price))
+        return Position(
+            asset_id="00000000-0000-0000-0000-000000000001", symbol=sym,
+            exchange="NASDAQ", asset_class="us_equity", avg_entry_price=str(entry),
+            qty=str(qty), side="long" if float(qty) > 0 else "short",
+            cost_basis=str(float(qty) * float(entry)), market_value=mv,
+            unrealized_pl=None if price is None else "0",
+            unrealized_plpc=None if plpc is None else str(plpc),
+            current_price=None if price is None else str(price),
+            qty_available=str(qty if avail is None else avail))
+
+    def test_j1_one_unpriced_holding_does_not_blind_every_exit(self):
+        """alpaca-py declares current_price, market_value, unrealized_pl and
+        unrealized_plpc Optional: the broker sends null for a symbol it cannot
+        price (halt, ticker change, delisting). get_positions did float(None)
+        on it, so the read raised for ALL holdings: Step 2's stops, the short
+        covers and reconciliation (which then aborted with no flags) all went
+        dark for every stock, not just the odd one."""
+        t = self._trader()
+        t.client.get_all_positions.return_value = [
+            self._pos("RENAMED", 10, 50.0, None, None),
+            self._pos("ABBV", 21, 200.0, 180.0, -0.10)]
+        df = t.get_positions()
+        self.assertEqual(sorted(df["ticker"]), ["ABBV", "RENAMED"])
+        row = df[df["ticker"] == "ABBV"].iloc[0]
+        self.assertAlmostEqual(row["unrealized_pct"], -10.0)
+        odd = df[df["ticker"] == "RENAMED"].iloc[0]
+        self.assertTrue(odd["unrealized_pct"] != odd["unrealized_pct"], "unpriced must read NaN")
+
+    def test_j1_the_priced_stock_past_its_stop_is_still_sold(self):
+        import fe_holdings
+        t = self._trader()
+        t.client.get_all_positions.return_value = [
+            self._pos("RENAMED", 10, 50.0, None, None),
+            self._pos("ABBV", 21, 200.0, 180.0, -0.10)]
+        t.client.submit_order.return_value = type("O", (), {"id": "x", "status": "new"})()
+        with patch.object(fe_holdings, "own_exits_symbols", return_value=set()), \
+             patch("os.path.exists", return_value=False):
+            out = t.enforce_risk_rules({})
+        self.assertEqual([o["ticker"] for o in out], ["ABBV"])
+
+    def test_j2_one_exit_that_raises_does_not_stop_the_rest(self):
+        import pandas as pd, fe_holdings
+        t = self._trader()
+        t.get_positions = MagicMock(return_value=pd.DataFrame([
+            {"ticker": "AAA", "qty": 10.0, "qty_available": 10.0, "unrealized_pct": -9.0},
+            {"ticker": "BBB", "qty": 10.0, "qty_available": 10.0, "unrealized_pct": -9.0}]))
+        calls = []
+        def sell(tk, reason=""):
+            calls.append(tk)
+            if tk == "AAA":
+                raise RuntimeError("broker timeout")
+            return {"ticker": tk, "id": "y"}
+        t.submit_sell = sell
+        with patch.object(fe_holdings, "own_exits_symbols", return_value=set()), \
+             patch("os.path.exists", return_value=False):
+            out = t.enforce_risk_rules({})
+        self.assertEqual(calls, ["AAA", "BBB"])
+        self.assertEqual([o["ticker"] for o in out], ["BBB"])
+
+    def test_j3_a_short_held_by_our_buy_stop_is_still_covered(self):
+        """PR 133 rests a buy-stop above the INTC short. While a buy order is
+        open the broker reports the short's qty_available as 0, so submit_sell
+        took the short for a fully-reserved LONG: it never released our stop
+        (that was gated on qty > 0) and returned "held for pending orders".
+        The -7% code stop and the momentum-short covers could not fire."""
+        import pandas as pd, broker_stops
+        t = self._trader()
+        held = pd.DataFrame([{"ticker": "INTC", "qty": -77.0, "qty_available": 0.0}])
+        freed = pd.DataFrame([{"ticker": "INTC", "qty": -77.0, "qty_available": -77.0}])
+        t.get_positions = MagicMock(side_effect=[held, freed])
+        t.client.submit_order.return_value = type("O", (), {"id": "x", "status": "new"})()
+        with patch.object(broker_stops, "release", return_value=1) as rel:
+            out = t.submit_sell("INTC", reason="stop_loss")
+        rel.assert_called_once()
+        self.assertIsNotNone(out)
+        req = t.client.submit_order.call_args[0][0]
+        self.assertEqual((req.side, req.qty), ("buy", 77))
+
+    def test_j3_a_short_reserved_by_someone_elses_order_is_left_alone(self):
+        import pandas as pd, broker_stops
+        t = self._trader()
+        t.get_positions = MagicMock(return_value=pd.DataFrame(
+            [{"ticker": "INTC", "qty": -77.0, "qty_available": 0.0}]))
+        with patch.object(broker_stops, "release", return_value=0):
+            self.assertIsNone(t.submit_sell("INTC"))
+        t.client.submit_order.assert_not_called()
+
+    def test_j4_a_broker_error_in_step2_does_not_end_the_run(self):
+        """main.py Step 2 called enforce_risk_rules with no try: one broker
+        timeout ended run_daily there, so the short covers (2c), the CRO
+        bulletin and everything after never ran and state was not saved."""
+        src = (Path(__file__).parent / "main.py").read_text()
+        tree = ast.parse(src)
+        hits = []
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Try):
+                for sub in ast.walk(ast.Module(body=node.body, type_ignores=[])):
+                    if (isinstance(sub, ast.Call) and isinstance(sub.func, ast.Attribute)
+                            and sub.func.attr == "enforce_risk_rules"):
+                        hits.append(sub.lineno)
+        calls = [n.lineno for n in ast.walk(tree) if isinstance(n, ast.Call)
+                 and isinstance(n.func, ast.Attribute) and n.func.attr == "enforce_risk_rules"]
+        self.assertTrue(calls)
+        self.assertEqual(sorted(set(hits)), sorted(calls),
+                         "enforce_risk_rules call(s) outside a try in main.py")
+
+    # ── J5 / J6: what a broker stop protects after another exit ──────────
+    @staticmethod
+    def _bpos(sym, qty, entry, price):
+        return type("P", (), {"symbol": sym, "qty": str(qty),
+                              "avg_entry_price": str(entry), "current_price": str(price)})()
+
+    @staticmethod
+    def _border(sym, qty, stop=None, side="sell", source="broker_stops", oid="o1", filled="0"):
+        import order_ledger
+        return type("O", (), {"id": oid, "symbol": sym, "qty": str(qty),
+                              "stop_price": None if stop is None else str(stop),
+                              "side": side, "filled_qty": filled,
+                              "client_order_id": order_ledger.make_stamp(source)})()
+
+    def test_j5_the_stop_covers_only_shares_no_other_order_holds(self):
+        """A trim of 30 of 100 shares queued for the open reserves 30. The stop
+        was sized at 100, so refresh cancelled our stop and re-placing it was
+        refused ("insufficient qty"): the other 70 shares had no stop."""
+        import broker_stops as B
+        trim = self._border("ABBV", 30, side="sell", source="manager_agent", oid="trim")
+        r = B.plan([self._bpos("ABBV", 100, 200.0, 210.0)], [trim], 0.15)[0]
+        self.assertEqual((r["action"], r["abs_qty"]), ("place", 70.0))
+        ok = B.plan([self._bpos("ABBV", 100, 200.0, 210.0)],
+                    [trim, self._border("ABBV", 70, 170.0)], 0.15)[0]
+        self.assertEqual(ok["action"], "ok")
+
+    def test_j5_a_pending_full_exit_gets_no_new_stop(self):
+        import broker_stops as B
+        sell = self._border("ABBV", 100, side="sell", source="alpaca_trader", oid="exit")
+        r = B.plan([self._bpos("ABBV", 100, 200.0, 210.0)], [sell], 0.15)[0]
+        self.assertEqual(r["action"], "skip")
+
+    def test_j6_refresh_reads_orders_before_positions(self):
+        """Positions first, then orders: an exit that filled in between looks
+        like a holding with no pending exit, and a stop for shares already sold
+        is a GTC sell that opens a short if it triggers."""
+        import broker_stops as B
+        c = MagicMock()
+        seq = []
+        c.get_orders.side_effect = lambda *a, **k: seq.append("orders") or []
+        c.get_all_positions.side_effect = lambda *a, **k: seq.append("positions") or []
+        with patch.object(B, "exempt_symbols", return_value=set()):
+            B.refresh(c, apply=False)
+        self.assertEqual(seq, ["orders", "positions"])
+
+    def test_j6_refresh_can_be_limited_to_one_symbol(self):
+        import broker_stops as B
+        c = MagicMock()
+        c.get_orders.return_value = []
+        c.get_all_positions.return_value = [self._bpos("ABBV", 21, 200.0, 210.0),
+                                            self._bpos("MAR", 5, 300.0, 310.0)]
+        with patch.object(B, "exempt_symbols", return_value=set()):
+            rows = B.refresh(c, apply=False, symbols=["abbv"])
+        self.assertEqual([r["symbol"] for r in rows], ["ABBV"])
+
+    def _exit_through_gate(self, broker_raises, release_n=1):
+        import order_ledger as OL, risk_gate, single_writer, broker_stops
+        OL.install()
+        from alpaca.trading.client import TradingClient
+        req = type("R", (), {"symbol": "ABBV", "side": "sell", "qty": 30, "client_order_id": None,
+                             "to_request_fields": lambda self: {}})()
+        client = TradingClient.__new__(TradingClient)
+        client._use_raw_data = True          # the SDK returns the broker's dict as is
+
+        def fake_post(path, data=None):      # the broker's answer to POST /orders
+            if broker_raises:
+                raise RuntimeError("insufficient qty available for order")
+            return {"id": "x", "symbol": "ABBV", "side": "sell", "qty": "30"}
+        client.post = fake_post
+        refreshed = []
+        with patch.object(single_writer, "check", return_value=(True, "ALLOW_SHADOW", "")), \
+             patch.object(risk_gate, "snapshot", return_value={}), \
+             patch.object(risk_gate, "check", return_value=(True, "ALLOW_EXIT", "")), \
+             patch.object(risk_gate, "log"), \
+             patch.object(OL, "_caller_module", return_value="manager_agent"), \
+             patch.object(OL, "record"), \
+             patch.object(broker_stops, "release", return_value=release_n), \
+             patch.object(broker_stops, "refresh",
+                          side_effect=lambda c, apply=False, symbols=None: refreshed.append(
+                              (apply, list(symbols or [])))):
+            try:
+                TradingClient.submit_order(client, req)
+            except RuntimeError:
+                pass
+        return refreshed
+
+    def test_j6_an_exit_refused_after_our_stop_was_freed_puts_the_stop_back(self):
+        self.assertEqual(self._exit_through_gate(broker_raises=True), [(True, ["ABBV"])])
+
+    def test_j6_a_trim_puts_a_stop_back_on_what_is_left(self):
+        self.assertEqual(self._exit_through_gate(broker_raises=False), [(True, ["ABBV"])])
+
+    def test_j6_an_exit_with_no_stop_of_ours_places_nothing(self):
+        self.assertEqual(self._exit_through_gate(broker_raises=False, release_n=0), [])
+
+    def test_j6_a_release_done_by_submit_sell_is_remembered_for_the_hook(self):
+        """submit_sell frees the stop itself (it must, to size the sale), so
+        order_ledger's own release found nothing and would never re-protect."""
+        import broker_stops as B
+        c = MagicMock()
+        c.get_orders.return_value = [self._border("ABBV", 21, 170.0, oid="mine")]
+        with patch("time.sleep"):
+            self.assertEqual(B.release(c, "abbv"), 1)
+        self.assertTrue(B.take_released("ABBV"))
+        self.assertFalse(B.take_released("ABBV"), "the mark is used once")
+
+    # ── J7: a blind broker read must not look like a clean book ──────────
+    def test_j7_canary_says_so_when_it_cannot_read_the_holdings(self):
+        import canary_agent as C, alpaca_trader
+        with patch.object(alpaca_trader, "AlpacaTrader", side_effect=RuntimeError("401")):
+            self.assertIsNone(C._get_open_positions_changes())
+        with patch.object(C, "_is_market_open", return_value=True), \
+             patch.object(C, "_pct_change_today", return_value=0.0), \
+             patch.object(C, "_get_vix", return_value=(15.0, 0.0)), \
+             patch.object(C, "_count_negative_sectors", return_value=0), \
+             patch.object(C, "_get_open_positions_changes", return_value=None):
+            a = C.assess_alert_level()
+        self.assertEqual(a["level"], "YELLOW")
+        self.assertTrue(any("unreadable" in t for t in a["triggers"]), a["triggers"])
+
+    def test_j7_an_aborted_reconciliation_exits_nonzero(self):
+        src = (Path(__file__).parent / "reconciliation_check.py").read_text()
+        main = src.split('if __name__ == "__main__":')[1]
+        self.assertIn('report.get("error")', main)
+
 
 class TestScoreboardFollowsCorporateActions(unittest.TestCase):
     """open-bugs I12 (2026-12-27). Lots are rebuilt from fills, and a split,

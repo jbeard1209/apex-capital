@@ -540,6 +540,18 @@ def model_dcf(ticker: str, sector: str, facts: dict, price: Fact) -> Model:
         m.status, m.notes = "NO_DATA", [f"Missing in XBRL: {', '.join(missing)}"]
         return m
     fcf_ttm = calc("Free cash flow (TTM)", ocf.value - capex.value, "operating cash flow - capex")
+    # Stock pay is a real cost that operating cash flow adds back; buybacks
+    # only offset the dilution. Valuing FCF before it valued Adobe at $498
+    # against a $298 hand-built case (2026-12-27, open-bugs B13): ~$2.0B of
+    # stock pay on ~$8.9B of FCF. The base the DCF uses is owner cash flow =
+    # OCF - capex - stock pay. A filer with no stock-pay tag gets 0 and a note.
+    sbc_tags = ("ShareBasedCompensation", "AllocatedShareBasedCompensationExpense")
+    sbc = first_ttm(facts, *sbc_tags)
+    if sbc is None:
+        m.notes.append("No stock-based pay tag in XBRL: owner cash flow = FCF (check the 10-K)")
+    sbc_v = sbc.value if sbc is not None else 0.0
+    owner_ttm = calc("Owner cash flow (TTM)", fcf_ttm.value - sbc_v,
+                     "free cash flow - stock-based pay")
     # Base FCF = the MEDIAN of the last three fiscal years and the TTM. Cash
     # flow swings with one-offs both ways: defense TTM is lifted by customer
     # advances (GD's TTM made it a +36% "BUY" on the first run; FactSet
@@ -547,13 +559,17 @@ def model_dcf(ticker: str, sector: str, facts: dict, price: Fact) -> Model:
     # a tax deposit. A median ignores one bad or one lucky year.
     ocf_y = annual_series(facts, ocf.label.split(" ")[0], 4)
     cap_y = annual_series(facts, capex.label.split(" ")[0], 4)
-    yrs = sorted(set(ocf_y) & set(cap_y))[-3:]
-    fcf = fcf_ttm
+    sbc_y = annual_series(facts, sbc.label.split(" ")[0], 4) if sbc is not None else {}
+    yrs = sorted(set(ocf_y) & set(cap_y) & (set(sbc_y) if sbc is not None else set(ocf_y)))[-3:]
+    fcf = owner_ttm
     if len(yrs) == 3:
-        vals = [ocf_y[y].value - cap_y[y].value for y in yrs] + [fcf_ttm.value]
+        vals = [ocf_y[y].value - cap_y[y].value - (sbc_y[y].value if sbc is not None else 0.0)
+                for y in yrs] + [owner_ttm.value]
         m.facts += [ocf_y[y] for y in yrs] + [cap_y[y] for y in yrs]
-        fcf = calc("Free cash flow (base)", statistics.median(vals),
-                   "median of FCF for FY" + ", FY".join(yrs) + " and TTM")
+        if sbc is not None:
+            m.facts += [sbc_y[y] for y in yrs]
+        fcf = calc("Owner cash flow (base)", statistics.median(vals),
+                   "median of OCF - capex - stock pay for FY" + ", FY".join(yrs) + " and TTM")
     hist = annual_series(facts, rev.label.split(" ")[0])
     years = sorted(hist)
     if len(years) >= 4:
@@ -574,13 +590,13 @@ def model_dcf(ticker: str, sector: str, facts: dict, price: Fact) -> Model:
     tg = Fact("Terminal growth", 0.025, "judgment:about long-run nominal GDP less a margin",
               "ratio")
     ev = _dcf_equity(fcf.value, g1.value, r.value, tg.value)
-    ev_f = calc("Enterprise value (DCF)", ev, "two-stage DCF of free cash flow")
+    ev_f = calc("Enterprise value (DCF)", ev, "two-stage DCF of owner cash flow")
     eq = calc("Equity value", ev - debt.value + cash.value, "EV - debt + cash")
     vps = calc("Value per share", eq.value / sh.value, "equity value / shares", "USD/share")
     mcap = price.value * sh.value
     implied = _solve(lambda g: _dcf_equity(fcf.value, g, r.value, tg.value) - debt.value + cash.value,
                      mcap, -0.10, 0.30)
-    m.facts += [price, rev, ocf, capex, fcf_ttm, fcf, cash, *debt_parts, debt, sh, cagr_f, g1, r,
+    m.facts += [price, rev, ocf, capex, fcf_ttm, *([sbc] if sbc is not None else []), owner_ttm, fcf, cash, *debt_parts, debt, sh, cagr_f, g1, r,
                 tg, ev_f, eq, vps]
     m.value_per_share = vps.value
     if implied is not None:
@@ -1066,6 +1082,16 @@ def finalize(batch: list[tuple[dict, Model, Optional[Fact]]], ledger: list[dict]
                     c["thesis"] = th
                     m.notes.append(f"FactSet stage: {fs['status']}, with a written thesis by "
                                    f"{th['written_by']} ({th['date']}): Jack must read it")
+                    # The hand-built driver model is the value the case rests
+                    # on; the automatic DCF here ignores stock pay and caps
+                    # growth generically (Adobe 2026-12-27: $498 automatic vs
+                    # $298 hand-built). Show both so nobody quotes the wrong one.
+                    mv = th.get("model_value_per_share")
+                    if isinstance(mv, (int, float)) and math.isfinite(mv) and mv > 0 and c.get("price"):
+                        c["model_value_per_share"] = float(mv)
+                        m.notes.append(f"Hand-built model (the thesis): ${mv:,.2f} a share, "
+                                       f"{mv / c['price'] - 1:+.0%} vs price. Quote this one; the "
+                                       f"automatic value above is a screen, not the case.")
                     continue
                 m.notes.append(f"FactSet stage: {fs['status']}; {why_not}")
                 c["verdict"] = "PASS"
@@ -1127,6 +1153,7 @@ def record(batch: list[tuple[dict, Model, Optional[Fact]]]) -> None:
                           "team": "first_eagle",   # every trial name is First Eagle's since 2026-12-23
                           "sector": c["sector"],
                           "value_per_share": c["value_per_share"], "upside": c["upside"],
+                          "model_value_per_share": c.get("model_value_per_share"),
                           "peer_median_upside": c.get("peer_median_upside"),
                           "factset_value_per_share": (c.get("factset") or {}).get("value_per_share"),
                           "factset_status": (c.get("factset") or {}).get("status"),
