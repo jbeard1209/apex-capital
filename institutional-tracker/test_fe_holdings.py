@@ -239,5 +239,28 @@ class TestUnverifiedBuyStillGetsAnOwner(unittest.TestCase):
         self.assertEqual(book.get("ADBE", {}).get("pod"), "pod_fe")
 
 
+class TestBoardMeetingUsesFEStop(unittest.TestCase):
+    """F16 (2026-12-27): board_meeting judged every holding against -7%."""
+
+    def test_fe_name_at_minus_8_is_not_a_breach_other_names_are(self):
+        import board_meeting
+        with mock.patch.object(H, "own_exits_symbols",
+                               lambda held, now=None: {s for s in held if s == "ADBE"}):
+            self.assertFalse(board_meeting._stop_breached(
+                {"ticker": "ADBE", "pnl_pct": -8.0, "qty": 44}))
+            self.assertTrue(board_meeting._stop_breached(
+                {"ticker": "ADBE", "pnl_pct": -26.0, "qty": 44}))
+            self.assertTrue(board_meeting._stop_breached(
+                {"ticker": "MAR", "pnl_pct": -8.0, "qty": 10}))
+
+    def test_without_qty_or_on_error_it_keeps_minus_7(self):
+        import board_meeting
+        with mock.patch.object(H, "own_exits_symbols", lambda held, now=None: set(held)):
+            self.assertTrue(board_meeting._stop_breached({"ticker": "ADBE", "pnl_pct": -8.0}))
+        with mock.patch.object(H, "own_exits_symbols", side_effect=OSError("disk")):
+            self.assertTrue(board_meeting._stop_breached(
+                {"ticker": "ADBE", "pnl_pct": -8.0, "qty": 44}))
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=1)
