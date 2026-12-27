@@ -30,7 +30,7 @@ Status values: `TODO`, `IN PROGRESS`, `DONE` (all gates pass), `DONE-WITH-FINDIN
 | M03 | Manager, picks, CRO | 1 | TODO | — | 0/4 | |
 | M04 | Kalshi copy-trader / manager / scout | 1 | TODO | — | 0/6 | Shard balance issue 11-09 |
 | M05 | Kalshi scanner / calibration / mirror | 1 | TODO | — | 0/4 | |
-| M06 | Pods: budgets & boards | 1 | TODO | — | 0/4 | |
+| M06 | Pods: budgets & boards | 1 | DONE-WITH-FINDINGS | 2026-12-25 | 4/5 PASS, 1 FAIL (F2 FE) | Pass 1. PR audit/M06-pods-2026-12-25. FE approved picks have no executor; negative-equity budget bug fixed |
 | M07 | Board meeting & deputy board | 2 | TODO | — | 0/4 | Vote crash fixed PR #22; deputy 0 decisions all week (finding 11-12) |
 | M08 | Board → execution | 2 | BLOCKED | — | — | Owned by thread "Make board decisions actually get executed"; re-verify after it lands |
 | M09 | CIT director & routing | 2 | TODO | — | 0/2 | |
@@ -81,6 +81,10 @@ Record the pass number in the run log.
 | 2026-11-16 | M01 | Only the latest reconciliation report is retained; "last 10 reports" is unauditable | C | CIT proposal: reconciliation history file |
 | 2026-11-16 | M01 | LLM calls failed in the test run: "credit balance is too low" (claude-fable-5 and fallback) | A | Pushed to Jack; check production key/credits |
 | 2026-11-16 | M01 | PROGRESS.md on main had unresolved merge-conflict markers in the run log | C | **Fixed** in this PR |
+| 2026-12-25 | M06 | Negative equity ADDED to deployable cash in `rebalance_budgets` (-1000 equity, 5000 cash -> 5200) | C | **Fixed** in PR; test added |
+| 2026-12-25 | M06 | First Eagle's board approves picks (LEN conv 5, RNR) that no code executes; Chairman's 12-23 freeze exempts FE, so the exemption exempts nothing | B | Chairman decision (new order path); reported in summary |
+| 2026-12-25 | M06 | Frozen pods still get 100% of deployable cash and the ETF pod re-proposes the same 3 buys daily (all BLOCK_BOARD_PAUSE) | C | CIT proposal: boards skip proposing during a freeze |
+| 2026-12-25 | M06 | `TestKalshiPnlIsRecordedLikeEveryOtherDesk.test_publisher_pushes_the_history_beside_the_report` FAILS on clean origin/main (pushed set also carries scoreboard.txt/scoreboard_history.csv) | B | Pre-existing; not touched here; needs owner |
 | 2026-11-11 | baseline | Coherence `deployed_set_matches_repo` VIOLATED (5 files differ) and `positions_conserve` VIOLATED | B | M19 / M02 |
 
 ## Run log
@@ -93,6 +97,7 @@ Record the pass number in the run log.
 | 2026-11-13 | recurring | M00 (pass 1) | Built liveness.py + registry + 8 tests; host MAC (MacBook-Air-173.local) | — |
 | 2026-11-12 | follow-up | M13 (partial) | Routine prompt made host-aware (records hostname; MAC vs CLOUD branches; cloud marks VM/Mac gates BLOCKED). Logged pregenerate retirement, hook-python fix, test-queue leak; fixed HR attendance/roster disagreement | — |
 | 2026-11-16 | recurring | M01 (pass 1) | Host MAC (MacBook-Air-173.local), worktree /Users/jackbeard/apex-audit-2026-11-16. Order path audited; 15 sites gated; TRIM-on-short fixed; `order_gate` heartbeat added (registry entry uninstrumented until deploy) | — |
+| 2026-12-25 | recurring | M06 (pass 1) | Host MAC (MacBook-Air-173.local), pwd /Users/jackbeard/Claude investment strategy, worktree /Users/jackbeard/apex-audit-2026-12-25. VM reachable; 10/10 files match. F1 n=15 + live identity n=3 PASS; F2 FAIL for FE; 1 bug fixed, not deployed. Suite 2127 tests, 1 pre-existing failure. M02-M05 rows still only on their unmerged branches | — |
 
 ## Budget
 Target is about 30% of the weekly token allowance. With a run every third day that comes
