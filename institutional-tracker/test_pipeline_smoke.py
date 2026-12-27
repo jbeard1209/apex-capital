@@ -41830,6 +41830,30 @@ class TestScoreboardReconcilesToTheBroker(unittest.TestCase):
         self.assertEqual(b["status"], "DOES_NOT_RECONCILE")
         self.assertTrue(any("no row" in p for p in b["problems"]), b["problems"])
 
+    def test_same_day_round_trip_has_peak_capital(self):
+        """H5 (2026-12-27): FE's two same-day round trips showed peak $0."""
+        import scoreboard as sb
+        fills = [self._f(1, "LULU", "buy", 10, 100.0, "2026-07-01"),
+                 self._f(2, "LULU", "sell", 10, 99.0, "2026-07-01")]
+        lots, _ = sb.build_lots(fills, lambda f: sb.FE)
+        row = sb._row(list(lots.values()), self.SPY, "2026-12-22")
+        self.assertEqual(row["peak_capital_usd"], 1000.0)
+        self.assertEqual(row["return_on_peak_pct"], -1.0)
+
+    def test_a_short_is_benchmarked_against_shorting_spy(self):
+        """H10 (2026-12-27): a short lot's SPY twin is a short SPY position."""
+        import scoreboard as sb
+        fills = [self._f(1, "XYZ", "sell", 10, 50.0, "2026-06-01"),
+                 self._f(2, "XYZ", "buy", 10, 45.0, "2026-07-01"),
+                 self._f(3, "SH", "buy", 10, 50.0, "2026-06-01"),
+                 self._f(4, "SH", "sell", 10, 45.0, "2026-07-01")]
+        lots, _ = sb.build_lots(fills, lambda f: sb.LEGACY)
+        # SPY 110 -> 105: shorting $500 of SPY made +$22.73; buying it lost that
+        self.assertAlmostEqual(sb.spy_same_money(lots["1"], self.SPY, "2026-12-22"),
+                               -500 * (105 / 110 - 1), 2)
+        self.assertAlmostEqual(sb.spy_same_money(lots["3"], self.SPY, "2026-12-22"),
+                               500 * (105 / 110 - 1), 2)
+
     def test_every_order_ledger_team_writer_has_a_row(self):
         """Producer -> consumer: every pod_ledger.attributing("x") literal in the
         code must be a key of LEDGER_TEAM_ROWS, or its orders land in Unknown."""
