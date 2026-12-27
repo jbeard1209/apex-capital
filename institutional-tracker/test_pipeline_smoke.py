@@ -43204,6 +43204,102 @@ class TestEveryTestClassIsDefinedBeforeTheSuiteRuns(unittest.TestCase):
         self.assertIn("__main__", ast.unparse(last.test))
 
 
+
+class TestASizingSkipIsNotABrokerFailure(unittest.TestCase):
+    """2026-12-27, the Dec 26 daily email: the risk officer said "88 of 280
+    approved order(s) failed at the broker" and told us to "check Alpaca API
+    connectivity". The VM's manager log for Dec 23-25 shows all 280 were
+    "not placed": 192 refused by the freeze (BLOCK_BOARD_PAUSE) and 88
+    "not placed: could not size: insufficient buying power or no price".
+    None of the 88 reached the broker, and buying power was $298k, so the one
+    sizing message hid which of its causes fired.
+    """
+
+    SKIP = "not placed: could not size: insufficient buying power or no price"
+    PAUSE = ("not placed: BLOCK_BOARD_PAUSE: new exposure is paused until "
+             "2036-12-20")
+
+    @classmethod
+    def setUpClass(cls):
+        import risk_manager_agent
+        cls.R = risk_manager_agent
+
+    def _d(self, t):
+        return {"ticker": t, "manager_action": "BUY_NEW",
+                "manager_decision": "APPROVED", "manager_rationale": ["x"]}
+
+    def _e(self, t, err):
+        return {"ticker": t, "action": "BUY_NEW", "executed": False, "error": err}
+
+    def test_a_sizing_skip_is_its_own_bucket(self):
+        part = self.R._execution_partition(
+            [([self._d("XLP")], [self._e("XLP", self.SKIP)])])
+        self.assertEqual([], part["ungoverned"])
+        self.assertEqual(1, len(part["skipped"]))
+
+    def test_a_not_placed_freeze_refusal_stays_governed(self):
+        part = self.R._execution_partition(
+            [([self._d("XLU")], [self._e("XLU", self.PAUSE)])])
+        self.assertEqual(1, len(part["governed"]))
+        self.assertEqual([], part["skipped"])
+
+    def test_the_dec_23_25_window_reads_as_never_sent(self):
+        """The live mix: 192 freeze refusals and 88 sizing skips."""
+        import pandas as _pd
+        dec = [self._d(f"P{i}") for i in range(192)] + \
+              [self._d(f"S{i}") for i in range(88)]
+        exe = [self._e(f"P{i}", self.PAUSE) for i in range(192)] + \
+              [self._e(f"S{i}", self.SKIP) for i in range(88)]
+        out = self.R.evaluate_manager_agent(
+            [{"decisions": dec, "executions": exe}],
+            {"pnl_today_pct": 0.0, "portfolio_value": 100000}, _pd.DataFrame())
+        text = " ".join(out["weaknesses"] + out["recommendations"]).lower()
+        self.assertNotIn("failed at the broker", text)
+        self.assertNotIn("connectivity", text)
+        self.assertIn("88 of 280 approved order(s) were never sent", text)
+
+    def test_a_real_broker_error_still_says_broker(self):
+        """The fix must not mute the alarm it narrows."""
+        part = self.R._execution_partition(
+            [([self._d("XLY")], [self._e("XLY", "APIError 502 Bad Gateway")])])
+        self.assertEqual(1, len(part["ungoverned"]))
+
+    # ── the sizing message names its cause ──────────────────────────────
+
+    def _trader(self, price, current_weight_pct=0.0, buying_power=50000.0):
+        import alpaca_trader as AT
+        t = object.__new__(AT.AlpacaTrader)
+        t.get_account = lambda: {"portfolio_value": 100000.0,
+                                 "buying_power": buying_power, "cash": 50000.0}
+        t.get_latest_price = lambda tk: price
+        t.get_volatility = lambda tk: 0.20
+        return t
+
+    def test_no_price_says_no_price(self):
+        t = self._trader(price=0.0)
+        self.assertEqual((0, 0.0), t.calculate_position_size("XLP"))
+        self.assertIn("no price", t.last_size_reason)
+
+    def test_already_at_target_says_so(self):
+        t = self._trader(price=80.0, current_weight_pct=50.0)
+        shares, _ = t.calculate_position_size("XLP", current_weight_pct=50.0)
+        self.assertEqual(0, shares)
+        self.assertIn("already at target", t.last_size_reason)
+
+    def test_a_share_too_dear_for_the_budget_says_so(self):
+        t = self._trader(price=10_000_000.0)
+        shares, _ = t.calculate_position_size("BRK.A")
+        self.assertEqual(0, shares)
+        self.assertIn("costs more than", t.last_size_reason)
+
+    def test_submit_buy_carries_the_reason(self):
+        import pandas as pd
+        t = self._trader(price=0.0)
+        t.get_positions = lambda: pd.DataFrame()
+        self.assertIsNone(t.submit_buy("XLP"))
+        self.assertIn("could not size: no price", t.last_buy_skip)
+
+
 if __name__ == "__main__":
     os.chdir(Path(__file__).parent)  # ensure relative paths resolve correctly
     # Load EVERY TestCase in this module.
