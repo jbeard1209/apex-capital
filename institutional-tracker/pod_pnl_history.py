@@ -21,7 +21,9 @@ pods      Point-in-time, from pod_allocations.json, written only on a day the
             budget, deployed_value, budget_remaining, n_positions
             cost_basis_usd   sum of qty x avg_entry
             unrealised_usd   sum of qty x (current_price - avg_entry)
-            realised_lifetime_usd   pod_ledger's running realised P&L
+            realised_lifetime_usd   pod_ledger's running realised P&L; None
+                             (not 0) for a pod that traded before pod_ledger
+                             kept it (2026-11-09) and has not sold since (H20)
             pnl_change_usd   (unrealised + realised) minus the same figure on
                              the previous marked day: the pod's P&L between the
                              two marks, buys and sells included.
@@ -100,7 +102,44 @@ def firm_rows(perf):
     return out
 
 
-def pod_snapshot(pod):
+# pod_ledger began keeping pnl_realised_lifetime on this date.
+REALISED_TRACKED_FROM = "2026-11-09"
+
+
+def _traded_before_tracking(pod_id, history=None) -> bool:
+    """Did this pod's team open any lot before pod_ledger kept realised P&L?
+    Read from the 12-26 trade trace (scoreboard.load_team_history). Unknown
+    (trace unreadable) counts as True: "not measured" is the safe answer."""
+    if not pod_id:
+        return False
+    try:
+        import scoreboard
+        row = scoreboard.LEDGER_TEAM_ROWS.get(str(pod_id))
+        if history is None:
+            history = scoreboard.load_team_history()
+    except Exception:
+        return True
+    if not row:
+        return False
+    return any(len(v) >= 4 and v[0] == row and str(v[3]) < REALISED_TRACKED_FROM
+               for v in (history or {}).values())
+
+
+def _realised(pod, pod_id=None, history=None):
+    """pnl_realised_lifetime, or None where it was never measured.
+
+    Open-bugs H20 (2026-12-27): an unset value was written as 0.0, so Macro's
+    daily rows said "broke even" although it sold ETFs before pod_ledger kept
+    this field (and its Nov 9 sales were booked to pod1_rd by the old Manager
+    bug). Unset still means 0 for a pod that only traded after tracking
+    began; for one that traded before, the honest figure is None."""
+    v = _num(pod.get("pnl_realised_lifetime"))
+    if v is not None:
+        return round(v, 2)
+    return None if _traded_before_tracking(pod_id, history) else 0.0
+
+
+def pod_snapshot(pod, pod_id=None, history=None):
     """The point-in-time figures for one pod. A position with no usable entry
     price makes the pod's cost and unrealised P&L None, not a partial sum."""
     positions = pod.get("positions") or {}
@@ -123,8 +162,8 @@ def pod_snapshot(pod):
         "cost_basis_usd": round(cost, 2) if complete else None,
         "unrealised_usd": round(unreal, 2) if complete else None,
         # pod_ledger started keeping this on 2026-11-09 and leaves it unset
-        # until a pod's first sell after that, so unset means 0 since then.
-        "realised_lifetime_usd": round(_num(pod.get("pnl_realised_lifetime")) or 0.0, 2),
+        # until a pod's first sell after that: see _realised (H20).
+        "realised_lifetime_usd": _realised(pod, pod_id, history),
         "tickers": sorted(positions),
     }
 
@@ -191,7 +230,7 @@ def record(now=None, alloc=None, perf=None, existing=None, write=True, host=None
     t = rows[-1] if rows[-1]["date"] == today else None
     if t is not None and isinstance(alloc, dict) and isinstance(alloc.get("pods"), dict):
         t.update(marked=True,
-                 pods={pid: pod_snapshot(p) for pid, p in sorted(alloc["pods"].items())},
+                 pods={pid: pod_snapshot(p, pid) for pid, p in sorted(alloc["pods"].items())},
                  unattributed=unattributed_snapshot(alloc),
                  host=host or socket.gethostname(),
                  recorded_at=now.isoformat(timespec="seconds"),

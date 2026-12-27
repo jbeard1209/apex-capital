@@ -155,6 +155,34 @@ def fmt_rsi(rsi) -> str:
     return f"{rsi:>5.1f}" if isinstance(rsi, (int, float)) else f"{'n/a':>5}"
 
 
+def _release_yf_cached_responses() -> bool:
+    """Drop the HTTP responses yfinance keeps in memory. Never raises.
+
+    Open-bugs D11 (2026-12-27): rd_team_leader on the Mac died with "Too many
+    open files" (Errno 24) under launchd's soft limit of 256. yfinance caches
+    each ticker's time-zone lookup RESPONSE in an lru_cache of up to 64
+    entries (YfData.cache_get), and with curl_cffi a cached response keeps its
+    connection's socket and event fd open. Measured with yfinance 1.9: a
+    price download plus Ticker.info for 20 tickers left 35 fds open;
+    cache_clear() brought it back to 11. A full research run touches well over
+    64 tickers, so up to ~128 fds stay pinned on top of everything else. The
+    time zone itself is also kept on disk (tkr-tz.db), so clearing the
+    in-memory copy between agents costs nothing but a cache lookup.
+    """
+    try:
+        from yfinance.data import YfData
+        clear = getattr(getattr(YfData, "cache_get", None), "cache_clear", None)
+        if clear is None:
+            return False          # a yfinance without this cache: nothing to do
+        clear()
+        import gc
+        gc.collect()
+        return True
+    except Exception as e:
+        logger.debug(f"yfinance response cache not cleared: {e}")
+        return False
+
+
 class SectorResearchAgent:
     """
     A single research agent assigned to one sector by the R&D Team Leader.
@@ -180,11 +208,20 @@ class SectorResearchAgent:
     # ------------------------------------------------------------------
 
     def _fetch(self, ticker: str, _retries: int = 2) -> Optional[pd.DataFrame]:
-        """Download price history with silent retry on transient failures."""
+        """Download price history with silent retry on transient failures.
+
+        threads=False (open-bugs D11, 2026-12-27): yf.download's default
+        threads=True runs even a one-ticker download on a fresh worker thread,
+        which opens its own yfinance tz-cache SQLite connection (db + WAL +
+        SHM) and a curl event fd that outlive the thread. Measured with
+        yfinance 1.9: 25 downloads left 63 fds open (37 after gc.collect)
+        with threads=True, 11 with threads=False. A full R&D run peaked at
+        159 open fds in the cloud sandbox; under launchd's soft limit of 256
+        on the Mac that is the "Too many open files" crash."""
         for attempt in range(_retries + 1):
             try:
                 df = yf.download(ticker, period="260d", progress=False,
-                                 auto_adjust=True, timeout=15)
+                                 auto_adjust=True, timeout=15, threads=False)
                 if df is None or df.empty:
                     return None
                 if isinstance(df.columns, pd.MultiIndex):
@@ -514,6 +551,7 @@ class ResearchTeamCoordinator:
         seen_tickers    = set()
 
         for asgn in assignments:
+            _release_yf_cached_responses()     # D11: free the last agent's fds first
             agent = SectorResearchAgent(asgn)
             try:
                 report = agent.run()
@@ -573,6 +611,7 @@ class ResearchTeamCoordinator:
                 # here, at the only place that knows.
                 ran, skipped = [], {}
                 for entry in active_agents:
+                    _release_yf_cached_responses()     # D11: free the last agent's fds first
                     class_name = entry.get("class_name", "?")
                     try:
                         fpath      = entry["file"]
