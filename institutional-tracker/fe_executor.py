@@ -167,17 +167,31 @@ def host_guard() -> str:
 
 
 # ── approvals ────────────────────────────────────────────────────────────────
-def approve(ticker: str, by: str, today: str | None = None, *, status: str = APPROVED) -> dict:
+def approve(ticker: str, by: str, today: str | None = None, *, status: str = APPROVED,
+            date: str | None = None) -> dict:
     """Mark Jack's yes (or, with status="rejected_by_jack", his no) on the
-    newest awaiting proposal for `ticker`. Either counts as a decided case for
-    fundamental_trial.monthly_n's one-company-first rule."""
+    awaiting proposal for `ticker`. Either counts as a decided case for
+    fundamental_trial.monthly_n's one-company-first rule.
+
+    With more than one awaiting case for the name (a rerun wrote a second one
+    with other numbers), `date` must say which: before 2026-12-27 (open-bugs
+    I15) the newest was taken, which could be a case Jack had not read."""
     if not by.strip():
         raise Refused("--by must say who approved and where")
     props = _load(PROPOSALS, [])
     rows = [p for p in props if str(p.get("ticker", "")).upper() == ticker.upper()]
     if not rows:
         raise Refused(f"no proposal for {ticker}")
-    p = max(rows, key=lambda r: str(r.get("date", "")))
+    if date:
+        rows = [p for p in rows if str(p.get("date", "")) == str(date)]
+        if not rows:
+            raise Refused(f"no {ticker} proposal dated {date}")
+    open_ = [p for p in rows if p.get("status") == "awaiting_jack"]
+    if len(open_) > 1:
+        raise Refused(f"{ticker} has {len(open_)} cases awaiting Jack "
+                      f"({', '.join(sorted(str(p.get('date')) for p in open_))}); "
+                      f"say which with --date")
+    p = open_[0] if open_ else max(rows, key=lambda r: str(r.get("date", "")))
     if p.get("status") != "awaiting_jack":
         raise Refused(f"{ticker} proposal is {p.get('status')}, not awaiting_jack")
     p.update(status=status, approved_by=by.strip(),
@@ -643,6 +657,7 @@ if __name__ == "__main__":
     ap.add_argument("--approve")
     ap.add_argument("--reject", help="record Jack's no on a proposal")
     ap.add_argument("--by", default="")
+    ap.add_argument("--date", help="which proposal (its date), when a name has more than one")
     ap.add_argument("--run", action="store_true")
     ap.add_argument("--exits", action="store_true")
     ap.add_argument("--dry-run", action="store_true", help="with --exits: print only")
@@ -650,9 +665,9 @@ if __name__ == "__main__":
     a = ap.parse_args()
     try:
         if a.approve:
-            print(json.dumps(approve(a.approve, a.by), indent=2, default=str))
+            print(json.dumps(approve(a.approve, a.by, date=a.date), indent=2, default=str))
         if a.reject:
-            print(json.dumps(approve(a.reject, a.by, status="rejected_by_jack"), indent=2, default=str))
+            print(json.dumps(approve(a.reject, a.by, status="rejected_by_jack", date=a.date), indent=2, default=str))
         if a.run:
             print(("LIVE (armed)" if armed() else "DRY RUN (not armed)"))
             for r in run():
