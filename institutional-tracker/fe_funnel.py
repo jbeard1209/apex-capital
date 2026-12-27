@@ -207,10 +207,14 @@ NI_TAGS = ("NetIncomeLoss", "NetIncomeLossAvailableToCommonStockholdersBasic", "
 DEBT_TAGS = ("LongTermDebt", "DebtLongtermAndShorttermCombinedAmount",
              "LongTermDebtAndCapitalLeaseObligationsIncludingCurrentMaturities",
              "LongTermDebtAndCapitalLeaseObligations")
+# Same order as fundamental_trial.model_dcf (B17, 2026-12-27): LOPE tags capex
+# PaymentsToAcquireProductiveAssets, so its screen FCF was OCF with no capex off.
+CAPEX_TAGS = ("PaymentsToAcquirePropertyPlantAndEquipment", "PaymentsToAcquireProductiveAssets",
+              "PaymentsForCapitalImprovements")
 CASH_TAGS = ("CashAndCashEquivalentsAtCarryingValue",
              "CashCashEquivalentsRestrictedCashAndRestrictedCashEquivalents")
 DUR = ("OperatingIncomeLoss", *REVENUE_TAGS,
-       "NetCashProvidedByUsedInOperatingActivities", "PaymentsToAcquirePropertyPlantAndEquipment",
+       "NetCashProvidedByUsedInOperatingActivities", *CAPEX_TAGS,
        "DepreciationDepletionAndAmortization", "DepreciationAndAmortization", *NI_TAGS)
 INST = ("Assets", "LiabilitiesCurrent", *CASH_TAGS, *DEBT_TAGS,
         "LongTermDebtNoncurrent", "LongTermDebtCurrent")
@@ -263,7 +267,7 @@ def fundamentals(fr: dict, cik: int, years: list[int], instant,
         p = f"CY{y}"
         ebit = _v(fr, "OperatingIncomeLoss", p, cik)
         cfo = _v(fr, "NetCashProvidedByUsedInOperatingActivities", p, cik)
-        capex = _v(fr, "PaymentsToAcquirePropertyPlantAndEquipment", p, cik)
+        capex = _first(*[_v(fr, t, p, cik) for t in CAPEX_TAGS])
         yrs[y] = {
             "revenue": _first(*[_v(fr, t, p, cik) for t in REVENUE_TAGS]),
             "ebit": ebit,
