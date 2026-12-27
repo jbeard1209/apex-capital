@@ -42,6 +42,7 @@ SCOREBOARD_LINE = ('30 21 * * 1-5 cd "/home/jackbeard/institutional-tracker" && 
 KEEP = {
     "main.py",                      # exits (stop/take-profit/max hold), CRO, FE orders later
     "canary_agent.py",              # forced exits on RED
+    "broker_stops.py",              # 15% GTC stop at the broker on every holding (2026-12-26)
     "risk_manager_agent.py",        # CRO bulletin: HIGH/CRITICAL blocks buys
     "reconciliation_check.py",      # broker vs ledger
     "premarket_check.py",

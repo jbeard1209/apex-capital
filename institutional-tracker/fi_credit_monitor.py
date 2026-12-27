@@ -4,9 +4,13 @@ APEX CAPITAL — FI CREDIT MONITOR
 ==================================
 Fetches real-time credit market conditions for the Fixed Income pipeline.
 
-Data sourced from yfinance (same provider as rest of firm):
-  - HYG  (iShares HY Corporate Bond ETF)  → HY spread proxy
-  - LQD  (iShares IG Corporate Bond ETF)  → IG spread proxy
+Spreads and curve slope come from FRED (published, no API key):
+  - BAMLH0A0HYM2 (ICE BofA US High Yield OAS, %)      → hy_spread
+  - BAMLC0A0CM   (ICE BofA US Corporate (IG) OAS, %)  → ig_spread
+  - T10Y2Y       (10-year minus 2-year Treasury, pts) → yield_curve_slope
+Prices sourced from yfinance (same provider as rest of firm):
+  - HYG  (iShares HY Corporate Bond ETF)  → reported price only
+  - LQD  (iShares IG Corporate Bond ETF)  → reported price only
   - TLT  (20yr Treasury ETF)              → long-end rates
   - IEF  (7-10yr Treasury ETF)            → mid rates
   - SHY  (1-3yr Treasury ETF)             → short rates
@@ -215,6 +219,67 @@ def _fetch_quotes(tickers: tuple) -> dict:
     return quotes
 
 
+# ── FRED (F19, 2026-12-26) ────────────────────────────────────────────────
+# Spreads used to be guessed from ETF price levels: HY = 350 + (79 - HYG)*50
+# and IG = 120 + (108 - LQD)*20, with the curve slope as 10yr - 5.3 (a
+# constant). On 2026-12-26 that read HY 481bps, IG 219bps and an inverted
+# curve (-0.27): regime WIDE with three BUY signals. The published ICE BofA
+# OAS was HY 355bps and IG 96bps, and 10y-2y was +0.17 — NORMAL, no inversion.
+# HYG pays out its coupons, so its price level drifts for reasons that are not
+# spread. Read the published series; a series we could not read is None.
+FRED_CSV_URL = "https://fred.stlouisfed.org/graph/fredgraph.csv?id={}"
+FRED_MAX_AGE_DAYS = 7   # OAS publishes with a 1-2 business-day lag
+
+# Plausible range per series, in the series' own units (percent / points).
+_FRED_BANDS = {
+    "BAMLH0A0HYM2": (1.0, 25.0),   # HY OAS, % (2007-09 peak ~20)
+    "BAMLC0A0CM":   (0.3, 7.0),    # IG OAS, % (2008 peak ~6)
+    "T10Y2Y":       (-3.0, 4.0),   # 10y-2y, points
+}
+
+
+def _oas_plausible(series_id: str, value) -> bool:
+    lo, hi = _FRED_BANDS[series_id]
+    try:
+        v = float(value)
+    except (TypeError, ValueError):
+        return False
+    return v == v and lo <= v <= hi
+
+
+def _fred_row_fresh(as_of: str, today: str | None = None) -> bool:
+    try:
+        d = datetime.strptime(as_of[:10], "%Y-%m-%d")
+        t = datetime.strptime(today, "%Y-%m-%d") if today else datetime.now()
+    except (TypeError, ValueError):
+        return False
+    return (t - d).days <= FRED_MAX_AGE_DAYS
+
+
+def _fred_latest(series_id: str):
+    """(value, as_of) of the latest observation, or (None, None).
+
+    Missing observations are "." in the CSV and are skipped. A value outside
+    the series' band or older than FRED_MAX_AGE_DAYS is not a reading.
+    """
+    try:
+        import requests
+        resp = requests.get(FRED_CSV_URL.format(series_id), timeout=20)
+        resp.raise_for_status()
+        rows = [ln.split(",") for ln in resp.text.strip().splitlines()[1:]]
+        for row in reversed(rows):
+            if len(row) == 2 and row[1].strip() not in ("", "."):
+                as_of, val = row[0].strip(), float(row[1])
+                if _oas_plausible(series_id, val) and _fred_row_fresh(as_of):
+                    return val, as_of
+                logger.warning("  [CreditMonitor] FRED %s rejected: %s on %s",
+                               series_id, val, as_of)
+                return None, None
+    except Exception as exc:
+        logger.warning("  [CreditMonitor] FRED %s fetch failed: %s", series_id, exc)
+    return None, None
+
+
 def run_credit_monitor(force_refresh: bool = False) -> dict:
     """
     Fetch credit market conditions and compute the spread regime.
@@ -243,16 +308,8 @@ def run_credit_monitor(force_refresh: bool = False) -> dict:
     shy_price  = _q["SHY"]    # 1-3yr treasury
     tnx_yield  = _q["^TNX"]   # 10yr yield (%)
 
-    # ── Compute spread proxies ─────────────────────────────────────────────
-    # HYG and LQD move inversely to spreads.
-    # We use ETF price levels as regime proxies — not exact bps, but directionally correct.
-    # Historical reference levels:
-    #   HYG ~78-82 = normal HY spread (~350-400bps)
-    #   HYG ~70-75 = wide HY spread (~500bps+, stress)
-    #   HYG ~85+   = tight HY spread (<300bps, risk-on)
-
-    hyg_ref_normal  = 79.0
-    lqd_ref_normal  = 108.0
+    # ── Spreads: published OAS from FRED, not ETF price levels (F19) ──────────
+    # See _fred_latest. hyg_price / lqd_price are still reported, not used.
 
     # ── A spread we could not measure is None, not a plausible number ─────────
     # These used to fall back to 350 and 120. Those are not neutral defaults:
@@ -270,19 +327,21 @@ def run_credit_monitor(force_refresh: bool = False) -> dict:
     # missing. Downstream can handle "we don't know"; it cannot handle a lie.
     degraded: list[str] = []
 
-    if hyg_price:
-        # Estimate bps: each $1 drop from normal ≈ +50bps
-        hy_spread_bps = max(200, 350 + (hyg_ref_normal - hyg_price) * 50)
+    hy_oas, hy_asof = _fred_latest("BAMLH0A0HYM2")
+    ig_oas, ig_asof = _fred_latest("BAMLC0A0CM")
+    slope,  sl_asof = _fred_latest("T10Y2Y")
+
+    if hy_oas is not None:
+        hy_spread_bps = hy_oas * 100.0
     else:
         hy_spread_bps = None
-        degraded.append("HYG (high-yield spread proxy)")
+        degraded.append("HY OAS (FRED BAMLH0A0HYM2)")
 
-    if lqd_price:
-        # IG spreads tighter: each $1 drop ≈ +20bps
-        ig_spread_bps = max(60, 120 + (lqd_ref_normal - lqd_price) * 20)
+    if ig_oas is not None:
+        ig_spread_bps = ig_oas * 100.0
     else:
         ig_spread_bps = None
-        degraded.append("LQD (investment-grade spread proxy)")
+        degraded.append("IG OAS (FRED BAMLC0A0CM)")
 
     if tnx_yield:
         treasury_10yr = tnx_yield
@@ -290,14 +349,12 @@ def run_credit_monitor(force_refresh: bool = False) -> dict:
         treasury_10yr = None
         degraded.append("^TNX (10yr Treasury benchmark)")
 
-    # Yield curve slope: 10yr minus 2yr proxy (IEF vs SHY)
-    if ief_price and shy_price and treasury_10yr is not None:
-        # Simplified: slope proxy from ETF durations
-        yield_curve_slope = round(treasury_10yr - 5.3, 3)  # rough approximation
+    # Yield curve slope: published 10y-2y (was 10yr - 5.3, a constant).
+    if slope is not None:
+        yield_curve_slope = slope
     else:
         yield_curve_slope = None
-        if "^TNX (10yr Treasury benchmark)" not in degraded:
-            degraded.append("IEF/SHY (yield-curve slope proxy)")
+        degraded.append("10y-2y slope (FRED T10Y2Y)")
 
     # ── Compute regime ────────────────────────────────────────────────────
     # TIGHT    : HY < 300bps  — risk-on, spreads compressed
@@ -382,6 +439,8 @@ def run_credit_monitor(force_refresh: bool = False) -> dict:
             "spread_regime":      spread_regime,
             "hyg_price":          hyg_price,
             "lqd_price":          lqd_price,
+            "source":             "FRED ICE BofA OAS + T10Y2Y",
+            "as_of":              {"hy": hy_asof, "ig": ig_asof, "slope": sl_asof},
         },
         "signals": signals,
         "regime_context": {

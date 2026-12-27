@@ -55,6 +55,20 @@ log = logging.getLogger("price_backfill")
 
 # ── Download helpers ──────────────────────────────────────────────────────────
 
+def tickers_to_download(tickers, price_cache: dict, ticker_rows: dict) -> list[str]:
+    """Tickers whose cached series is absent or ends before the newest row it
+    must price. Until 2026-12-23 this was `t not in price_cache`, which kept
+    PEP and CB on June prices and left every December row empty."""
+    from predictive_model.price_features import needs_refresh
+    out = []
+    for t in tickers:
+        dates = [d for _rid, d in ticker_rows.get(t, ())]
+        newest = max(dates) if dates else None
+        if t not in price_cache or (newest and needs_refresh(price_cache[t], newest)):
+            out.append(t)
+    return out
+
+
 def download_batch(tickers: list[str]) -> dict[str, pd.Series]:
     """
     Download Close prices for a list of tickers in one yf.download() call.
@@ -192,7 +206,8 @@ def main() -> None:
         batch_tickers = all_tickers[batch_start: batch_start + TICKER_BATCH]
 
         # Separate tickers already in cache vs needing download
-        need_download = [t for t in batch_tickers if t not in price_cache]
+        # Missing OR stale (see price_features.needs_refresh postmortem).
+        need_download = tickers_to_download(batch_tickers, price_cache, ticker_rows)
         log.info("Batch %d–%d: %d tickers (%d to download, %d from cache)",
                  batch_start + 1,
                  min(batch_start + TICKER_BATCH, len(all_tickers)),

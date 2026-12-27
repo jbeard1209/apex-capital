@@ -44,6 +44,8 @@ import os
 import re
 import socket
 import uuid
+from contextlib import contextmanager
+from contextvars import ContextVar
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -64,6 +66,23 @@ PAUSE_FILE = DATA / "buy_pause.json"
 STRICT_FROM = "2026-07-30T16:30:00+00:00"
 
 MAX_LEDGER_ENTRIES = 5000
+
+# H1 (trade trace, 2026-12-26): who proposed each order was kept only in logs
+# pruned after ~6 days, a 50-run manager file and this capped ledger, so 70 of
+# 587 positions can never be traced. HISTORY is append-only, one JSON line per
+# order (~300 bytes; ~1,100 orders in 9 months), and is never trimmed.
+HISTORY = DATA / "order_history.jsonl"
+_PROPOSER: ContextVar = ContextVar("apex_order_proposer", default="")
+
+
+@contextmanager
+def proposed_by(agent):
+    """Name the agent that proposed the orders placed inside this block."""
+    tok = _PROPOSER.set(str(agent or ""))
+    try:
+        yield
+    finally:
+        _PROPOSER.reset(tok)
 _PREFIX = "apex"
 _INSTALLED = False
 
@@ -232,6 +251,7 @@ def record(order_id, client_order_id, symbol, side, qty, source=""):
             # The team that CHOSE the order (pod_ledger.attributing), not the
             # program that placed it. 81% of trades had no team on 2026-12-23.
             "team": _declared_team(),
+            "agent": _PROPOSER.get(),
             "host": _host_tag(),
             "ts": datetime.now(timezone.utc).isoformat(),
         })
@@ -239,6 +259,12 @@ def record(order_id, client_order_id, symbol, side, qty, source=""):
         LEDGER.write_text(json.dumps(led[-MAX_LEDGER_ENTRIES:], indent=2))
     except Exception as e:
         logger.warning(f"  [order_ledger] could not record order: {e}")
+        return
+    try:
+        with open(HISTORY, "a") as f:
+            f.write(json.dumps(led[-1], sort_keys=True) + "\n")
+    except Exception as e:
+        logger.warning(f"  [order_ledger] could not append order history: {e}")
 
 
 def known_order_ids() -> set:
@@ -382,7 +408,7 @@ def install():
         # short opener and the FI executor all reached the broker without ever
         # consulting them — which is what "a buy bypassed the cash floor
         # guardrail" actually meant. See risk_gate.py.
-        _rg_entry, _rg_cost = False, 0.0
+        _rg_entry, _rg_cost, _rg_claim = False, 0.0, False
         try:
             import risk_gate
             _snap = risk_gate.snapshot()
@@ -423,6 +449,14 @@ def install():
                 # Single-name cap by type, ENFORCED (Jack, 2026-12-23). Was
                 # shadow-only from 2026-12-19; see _position_cap_gate.
                 _position_cap_gate(req, _snap)
+            # A BUY the gate let through UNVERIFIED (broker unreadable) is
+            # still a buy, and still needs an owner. Before 2026-12-26 only a
+            # verified entry was claimed, so a First Eagle buy placed while
+            # the account read failed would land with no pod: fe_holdings
+            # then can't see it as FE's and the account-wide 7% stop sells a
+            # position bought on a 25% stop. (FE practice run, 2026-12-26.)
+            _rg_claim = (verdict == "ALLOW_UNVERIFIED"
+                         and "buy" in str(getattr(req, "side", "")).lower())
             if verdict not in ("ALLOW_EXIT", "ALLOW_UNVERIFIED"):
                 # An entry: it takes a slot. Only a BUY also takes cash — a
                 # short open raises it, so reserving its notional would tighten
@@ -474,7 +508,7 @@ def install():
         # never had to know about. Undeclared callers land in `unattributed`
         # with their module recorded, which is a finding you can see rather than
         # an absence you cannot. (2026-08-19)
-        if _rg_entry:
+        if _rg_entry or _rg_claim:
             try:
                 import pod_ledger
                 pod_ledger.claim(getattr(order, "symbol", getattr(req, "symbol", "")),

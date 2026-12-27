@@ -178,7 +178,27 @@ TZ=UTC PYTHONUNBUFFERED=1 "$PY" -m unittest -v test_pipeline_smoke.TestWiringCon
     _report_smoke_failure "$SMOKE_OUT"
     exit 1
 }
+
+# A8 (2026-12-27): the side suites (First Eagle's test_fe_*, test_fundamental_trial,
+# test_liveness, ...) ran in no gate at all, and one was already erroring on this
+# Mac's Python 3.9. They take ~15s per zone, so they run on the push path. Found
+# by glob so a new test_*.py file is covered the day it lands.
+SIDE_SUITES="$(ls test_*.py | grep -v '^test_pipeline_smoke.py$' | sed 's/[.]py$//')"
+if [ -n "$SIDE_SUITES" ]; then
+PYTHONUNBUFFERED=1 "$PY" -m unittest -v $SIDE_SUITES \
+    > "$SMOKE_OUT" 2>&1 || {
+    echo "[pre-push] BLOCKED: side test suites failed:"
+    _report_smoke_failure "$SMOKE_OUT"
+    exit 1
+}
+TZ=UTC PYTHONUNBUFFERED=1 "$PY" -m unittest -v $SIDE_SUITES \
+    > "$SMOKE_OUT" 2>&1 || {
+    echo "[pre-push] BLOCKED: side test suites pass locally but FAIL under TZ=UTC:"
+    _report_smoke_failure "$SMOKE_OUT"
+    exit 1
+}
+fi
 rm -f "$SMOKE_OUT"
 
-echo "[pre-push] OK (fast gate, local + TZ=UTC)."
+echo "[pre-push] OK (fast gate + side suites, local + TZ=UTC)."
 echo "[pre-push] Slow gate (full suite, ~4.5h) runs off-path via slow_gate.py — see data/slow_gate_report.json."

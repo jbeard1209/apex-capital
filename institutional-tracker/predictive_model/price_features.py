@@ -22,6 +22,31 @@ PRICE_FEATURE_COLS = ("price_momentum_20d", "price_momentum_5d",
 # compute_features looks back 365 calendar days for the 52-week high.
 HISTORY_DAYS = 400
 
+# How far a cached series may end before the date it must price and still
+# count as current: a weekend plus a holiday plus yesterday's close not yet
+# published. compute_features itself only slides 5 trading days.
+STALE_SLOP_DAYS = 7
+
+
+def needs_refresh(series, need_through, slop_days: int = STALE_SLOP_DAYS) -> bool:
+    """True when `series` cannot price a row dated `need_through`.
+
+    2026-12-23 postmortem: both callers of data/price_cache.pkl asked only
+    "is the ticker in the cache?", so PEP (cached to 2026-06-09) and CB (to
+    2026-06-11) were trusted and every December row was skipped silently.
+    405 of 4,050 cached tickers had ended before December. A delisted ticker
+    is re-asked each run and comes back just as short; that costs one
+    download, which is cheaper than trusting stale data."""
+    if series is None or len(series) == 0:
+        return True
+    last = pd.Timestamp(series.index.max())
+    if last.tzinfo is not None:
+        last = last.tz_localize(None)
+    need = pd.Timestamp(need_through)
+    if need.tzinfo is not None:
+        need = need.tz_localize(None)
+    return last.normalize() < need.normalize() - pd.Timedelta(days=slop_days)
+
 
 def _closest_price(series: pd.Series, target_date: pd.Timestamp,
                    window: int, max_slop: int = 5) -> float | None:

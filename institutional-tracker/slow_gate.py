@@ -42,7 +42,21 @@ LOG_DIR    = DATA_DIR / "slow_gate_logs"
 TIMEOUT_S  = 4 * 60 * 60
 
 
-def _run_zone(zone: str | None) -> dict:
+def side_suites() -> list[str]:
+    """Every other test_*.py module next to the smoke suite, by glob.
+
+    A8 (2026-12-27): until now this gate, CI and the pre-push hook ran only
+    test_pipeline_smoke, so First Eagle's own test files (test_fe_*) and
+    test_fundamental_trial / test_liveness ran nowhere; the last was already
+    erroring on the Mac's Python 3.9. A glob means a new file is covered the
+    day it lands.
+    """
+    return sorted(p.stem for p in BASE_DIR.glob("test_*.py")
+                  if p.name != SUITE.name)
+
+
+def _run_zone(zone: str | None, cmd: list[str] | None = None,
+              label: str = "smoke") -> dict:
     """Run test_pipeline_smoke.py under `zone` (or the local zone if None).
 
     Returns a summary dict; also writes the full log to LOG_DIR so a failure
@@ -54,14 +68,14 @@ def _run_zone(zone: str | None) -> dict:
     env["PYTHONUNBUFFERED"] = "1"
 
     LOG_DIR.mkdir(parents=True, exist_ok=True)
-    log_name = f"{datetime.now().strftime('%Y%m%dT%H%M%S')}-{zone or 'local'}.log"
+    log_name = f"{datetime.now().strftime('%Y%m%dT%H%M%S')}-{label}-{zone or 'local'}.log"
     log_path = LOG_DIR / log_name
 
     started = datetime.now().isoformat()
     try:
         with open(log_path, "w") as f:
             r = subprocess.run(
-                [sys.executable, str(SUITE)],
+                cmd or [sys.executable, str(SUITE)],
                 stdout=f, stderr=subprocess.STDOUT,
                 env=env, timeout=TIMEOUT_S,
                 cwd=str(BASE_DIR),
@@ -89,6 +103,7 @@ def _run_zone(zone: str | None) -> dict:
 
     return {
         "zone":     zone or "local",
+        "suite":    label,
         "ok":       ok,
         "detail":   detail,
         "started":  started,
@@ -102,6 +117,10 @@ def _run_zone(zone: str | None) -> dict:
 def main() -> int:
     zones = [None, "UTC"]
     zone_results = [_run_zone(z) for z in zones]
+    side = side_suites()
+    if side:
+        side_cmd = [sys.executable, "-m", "unittest", "-v", *side]
+        zone_results += [_run_zone(z, side_cmd, "side") for z in zones]
     all_ok = all(z["ok"] for z in zone_results)
 
     report = {
@@ -112,12 +131,14 @@ def main() -> int:
         "zones":       zone_results,
         "host":        os.uname().nodename,
         "suite":       str(SUITE.relative_to(BASE_DIR)),
+        "side_suites": side,
     }
     DATA_DIR.mkdir(parents=True, exist_ok=True)
     REPORT.write_text(json.dumps(report, indent=2))
 
     verdict = "OK" if all_ok else "FAILED"
-    print(f"[slow_gate] {verdict}: local={zone_results[0]['ok']} UTC={zone_results[1]['ok']}")
+    print(f"[slow_gate] {verdict}: " + " ".join(
+        f"{z['suite']}/{z['zone']}={z['ok']}" for z in zone_results))
     print(f"[slow_gate] report: {REPORT.relative_to(BASE_DIR)}")
     return 0 if all_ok else 1
 

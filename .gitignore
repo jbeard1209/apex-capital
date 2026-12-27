@@ -222,6 +222,7 @@ institutional-tracker/data/beta_cache.json
 # above: these describe what THIS host did, and there is no state sync between
 # hosts. Committing them would let one host's history read as the firm's.
 institutional-tracker/data/order_ledger.json
+institutional-tracker/data/order_history.jsonl
 institutional-tracker/data/signoff_ledger.json
 institutional-tracker/data/signoff_shadow_log.json
 institutional-tracker/data/signoff_mode.json
@@ -239,6 +240,7 @@ institutional-tracker/data/agent_status.json
 # per-host order record. Ignored so neither can ever travel by deploy.
 institutional-tracker/data/.fe_executor_armed
 institutional-tracker/data/fe_orders.json
+institutional-tracker/data/fe_exits_heartbeat.json
 # First Eagle idea funnel: monthly worksheet (sessions write the why-cheap notes
 # into it) and its SEC/price cache. Per-host runtime state.
 institutional-tracker/data/fe_funnel_latest.json

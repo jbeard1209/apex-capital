@@ -71,3 +71,66 @@ jobs:
           # These 58 tests pin the "silent identifier mismatch" bug class — a
           # producer emitting a rule/pod/category name no consumer handles.
           python -m unittest -v test_pipeline_smoke.TestWiringContracts
+
+  # A8 (2026-12-27): every test_*.py other than test_pipeline_smoke ran in no
+  # gate — First Eagle's test_fe_* files, test_fundamental_trial, test_liveness.
+  # test_fundamental_trial was already erroring on the Mac's Python 3.9
+  # (statistics.correlation is 3.10+). Found by glob, so a new test file is
+  # covered the day it lands. Python 3.9 = the Mac's /usr/bin/python3;
+  # 3.11 = the VM's venv.
+  side-suites:
+    name: side-suites (${{ matrix.tz }}, py${{ matrix.py }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - tz: America-New_York
+            env_tz: America/New_York
+            py: "3.9"
+          - tz: UTC
+            env_tz: UTC
+            py: "3.11"
+    steps:
+      - name: Check out repo
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.11
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: "pip"
+          cache-dependency-path: institutional-tracker/requirements.txt
+
+      # setup-python has no 3.9 build for the current Ubuntu runner (first
+      # run of this job: "The version '3.9' ... was not found for Ubuntu
+      # 26.04"), so the 3.9 leg gets its interpreter from uv's standalone
+      # builds instead. 3.9 is what the Mac's /usr/bin/python3 is.
+      - name: Install requirements
+        working-directory: institutional-tracker
+        run: |
+          if [ "${{ matrix.py }}" = "3.11" ]; then
+            python -m pip install --upgrade pip
+            python -m pip install -r requirements.txt
+            echo "PY=python" >> "$GITHUB_ENV"
+          else
+            python -m pip install uv
+            uv python install "${{ matrix.py }}"
+            uv venv -p "${{ matrix.py }}" "$RUNNER_TEMP/venv"
+            uv pip install -p "$RUNNER_TEMP/venv/bin/python" -r requirements.txt
+            echo "PY=$RUNNER_TEMP/venv/bin/python" >> "$GITHUB_ENV"
+          fi
+
+      - name: Run every side test suite
+        working-directory: institutional-tracker
+        env:
+          TZ: ${{ matrix.env_tz }}
+          PYTHONUNBUFFERED: "1"
+          ALPACA_API_KEY: "CI_PLACEHOLDER_NEVER_USED_AT_RUNTIME"
+          ALPACA_SECRET_KEY: "CI_PLACEHOLDER_NEVER_USED_AT_RUNTIME"
+          GMAIL_APP_PASSWORD: "CI_PLACEHOLDER_NEVER_USED_AT_RUNTIME"
+        run: |
+          SIDE="$(ls test_*.py | grep -v '^test_pipeline_smoke.py$' | sed 's/[.]py$//')"
+          echo "side suites: $SIDE"
+          "$PY" -V
+          "$PY" -m unittest -v $SIDE

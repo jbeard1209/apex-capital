@@ -47,7 +47,9 @@ logger = logging.getLogger("deputy_monitor")
 # Set from argv in __main__ (see the postmortem there). Off by default so a
 # cron/wake invocation behaves exactly as before; every side-effecting path in
 # this file checks it — see the DRY_RUN guards in _post, _email, _wake_board,
-# _check_stop_losses and _check_position_drift.
+# _check_stop_losses, _check_position_drift, _check_stale_agents (recovery
+# subprocesses) and _escalation_sweep (Chairman-queue rows). The smoke test
+# TestStalenessIsPricedInFires derives that list from the calls, not from here.
 DRY_RUN = False
 
 REPORT_PATH      = "data/deputy_monitor_report.json"
@@ -649,7 +651,18 @@ def _check_stale_agents(actions: list, errors: list):
                 )
                 deferred += 1
             else:
-                # Deputy can recover this — trigger the script
+                # Deputy can recover this — trigger the script.
+                # Not under DRY_RUN (2026-12-23): `deputy_monitor.py --help` on
+                # the VM ran capital_efficiency_agent.py from here and rewrote
+                # its report. The dry run silenced this file's own writes but
+                # not the job it started, so "dry" was only half true.
+                if DRY_RUN:
+                    logger.info(f"    [dry-run] would run {script} for {label} ({why})")
+                    actions.append({"task": "STALE_RECOVERY", "file": data_file,
+                                    "script": script, "why": why,
+                                    "status": "DRY_RUN",
+                                    "ts": datetime.now().isoformat()})
+                    continue
                 logger.info(f"    ↻ STALE: {label} — {why} — triggering {script}")
                 result = subprocess.run(
                     [sys.executable, script],
@@ -740,6 +753,11 @@ def _escalation_sweep(actions: list, errors: list):
                 if f.get("severity") != "HIGH":
                     continue
                 check = str(f.get("check") or "UNKNOWN")
+                if DRY_RUN:
+                    # A dry run must not write the Chairman's queue either.
+                    logger.info(f"    [dry-run] would raise recon-high-"
+                                f"{check.lower()} in the Chairman queue")
+                    continue
                 if _upsert_chairman_row(
                         f"recon-high-{check.lower()}", "HIGH",
                         f"Reconciliation HIGH — {check}: {f.get('detail', '')} "

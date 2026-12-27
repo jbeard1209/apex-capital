@@ -358,6 +358,20 @@ def analyze_position(pos: dict, portfolio_value: float, entry_dates: dict) -> di
             f"momentum={mom['trend']}"
         )
 
+    # ── First Eagle holdings: only FE's own exits apply ────────────────────
+    # A generic SELL/TRIM/ADD here feeds main.py Step 0 and the Manager.
+    # fe_holdings returns the symbol only when FE's exemption is switched on,
+    # attributed pod_fe, matched by fe_orders.json, and FE's exits are alive.
+    try:
+        import fe_holdings
+        if not is_short and fe_holdings.is_own_exits(ticker, float(qty)):
+            if action != "HOLD":
+                reasons = ([f"First Eagle holding: only its own exits apply "
+                            f"(generic rule said {action})"] + reasons)
+            action, priority = "HOLD", 4
+    except Exception:
+        pass
+
     # ── Fable 5 LLM position commentary ───────────────────────────────────
     # Token-gated: only fires for actionable positions (SELL/TRIM/ADD/WATCH),
     # never plain HOLDs — most positions most days need no commentary.

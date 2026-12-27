@@ -73,6 +73,8 @@ class FakeClient:
 
 def proposal(t="KO", status="approved_by_jack", price=60.0, date="2026-12-20", **kw):
     kw.setdefault("board_checks", [])
+    kw.setdefault("kill_criteria", [{"metric": "Free cash flow (TTM)", "op": "<",
+                                     "value": 1e8, "why": "test"}])
     return dict(ticker=t, date=date, price=price, status=status, team="first_eagle",
                 factset_status="CONFIRMED", factset_value_per_share=80.0,
                 writeup=f"data/fundamental_trial/writeups/{date}_{t}.md", **kw)
@@ -86,6 +88,17 @@ class Base(unittest.TestCase):
                 "ORDERS": self.tmp / "o.json", "FILL_POLL_S": 0}
         for k, v in pats.items():
             p = mock.patch.object(X, k, v)
+            p.start()
+            self.addCleanup(p.stop)
+        # Never write live state: FE's exits heartbeat, the gate's and the
+        # single-writer's logs (the choke-point tests drive the real gate).
+        import fe_holdings
+        import risk_gate
+        import single_writer
+        for mod, k, v in ((fe_holdings, "HEARTBEAT", self.tmp / "hb.json"),
+                          (risk_gate, "GATE_LOG", self.tmp / "gate_log.json"),
+                          (single_writer, "BLOCK_LOG", self.tmp / "sw_log.json")):
+            p = mock.patch.object(mod, k, v)
             p.start()
             self.addCleanup(p.stop)
         self.broker = FakeBroker()
@@ -201,12 +214,13 @@ class TestOneHostOnly(Base):
 
 
 class TestSizing(Base):
-    def test_five_percent_per_name(self):
+    def test_ten_percent_per_name(self):
+        # Jack, 2026-12-26: "10% per company" (was 5%).
         self.props(proposal())
         out = self.run_live()
         cost = out[0]["qty"] * out[0]["limit_price"]
-        self.assertLessEqual(cost, 0.05 * self.broker.equity)
-        self.assertGreater(cost, 0.04 * self.broker.equity)
+        self.assertLessEqual(cost, 0.10 * self.broker.equity)
+        self.assertGreater(cost, 0.09 * self.broker.equity)
 
     def test_book_and_name_caps(self):
         with self.assertRaises(X.Refused):
@@ -315,6 +329,26 @@ class TestBoardChecksGateTheBuy(Base):
         out = self.run_live()
         self.assertIn("distress", out[0]["reason"])
         self.assertEqual(self.broker.submits, [])
+
+
+class TestKillCriteria(Base):
+    """Jack, 2026-12-26: write down what would prove us wrong before buying,
+    and sell on that."""
+
+    def test_no_kill_criteria_no_buy(self):
+        self.props(proposal(kill_criteria=None))
+        out = self.run_live()
+        self.assertIn("kill criteria", out[0]["reason"])
+        self.assertEqual(self.broker.submits, [])
+
+    def test_a_kill_criterion_firing_is_an_exit(self):
+        p = proposal(status="filled")
+        call = {"ticker": "KO", "date": "2027-01-20", "verdict": "PASS",
+                "metrics": {"Free cash flow (TTM)": 5e7}}
+        why = X.exit_reasons({"filled_avg_price": 60.0}, 59.0, call, p)
+        self.assertTrue(any("Free cash flow" in w for w in why), why)
+        call["metrics"]["Free cash flow (TTM)"] = 2e8
+        self.assertEqual(X.exit_reasons({"filled_avg_price": 60.0}, 59.0, call, p), [])
 
 
 class TestLateFills(Base):

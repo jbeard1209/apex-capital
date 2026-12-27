@@ -946,6 +946,10 @@ def evaluate(ticker: str, *, facts_fn: Callable = _fetch_facts,
         "n_facts": len(m.facts), "n_judgments": sum(f.is_judgment for f in m.facts),
         "n_untraced": len(untraced(m.facts)), "notes": m.notes, "scores": {},
         "growth_hist": m.growth_hist,
+        # Every model number by its label, so a written kill criterion
+        # ("Free cash flow (TTM)" < X) can be checked on each monthly rerun.
+        "metrics": {f.label: f.value for f in m.facts
+                    if isinstance(f.value, (int, float)) and math.isfinite(f.value)},
     }
     return c, m, price
 
@@ -984,16 +988,18 @@ def finalize(batch: list[tuple[dict, Model, Optional[Fact]]], ledger: list[dict]
         if c["screen_verdict"] == "BUY":
             fs = factset_confirm(c, factset_entries, today)
             c["factset"] = fs
-            if fs["status"] == "CONTRARIAN":
+            if fs["status"] in ("CONFIRMED", "CONTRARIAN"):
+                # Jack, 2026-12-26: no buy without a written case that says
+                # what would prove it wrong, in terms the code can check.
                 th, why_not = thesis_for(c["ticker"], today)
                 if th:
                     c["thesis"] = th
-                    m.notes.append("FactSet stage: CONTRARIAN, with a written thesis by "
+                    m.notes.append(f"FactSet stage: {fs['status']}, with a written thesis by "
                                    f"{th['written_by']} ({th['date']}): Jack must read it")
                     continue
-                m.notes.append(f"FactSet stage: CONTRARIAN; {why_not}")
+                m.notes.append(f"FactSet stage: {fs['status']}; {why_not}")
                 c["verdict"] = "PASS"
-            elif fs["status"] != "CONFIRMED":
+            else:
                 # Not confident enough: the call is a PASS until FactSet agrees.
                 c["verdict"] = "PASS"
                 m.notes.append("Screen said BUY; FactSet stage: " + fs["status"] + (
@@ -1056,6 +1062,7 @@ def record(batch: list[tuple[dict, Model, Optional[Fact]]]) -> None:
                           "factset_status": (c.get("factset") or {}).get("status"),
                           "writeup": c.get("writeup"),
                           "thesis": c.get("thesis"),
+                          "kill_criteria": (c.get("thesis") or {}).get("kill_criteria"),
                           "board_checks": checks,
                           "status": "awaiting_jack" if not checks else "blocked_by_checks"})
     _save(CALLS_PATH, calls)
@@ -1122,9 +1129,15 @@ def due_tickers(calls: list[dict], today: date, sector: Optional[str] = None) ->
 # at a time (Estimate Summary, All Estimates) and records the few consensus
 # numbers below, with the page and date, in data/fundamental_trial_factset.json:
 #   {"GD": {"date": "2026-12-23", "fcf_per_share_fy2": 18.07, "fy2": "2027",
+#           "sbc_per_share_fy2": 1.10,
 #           "page": "my.apps.factset.com/.../estimate-summary/GD-US",
 #           "target_price": 410.59, "notes": "..."}}
 # A BUY reaches Jack only if the screen (SEC) AND this consensus model agree.
+#
+# sbc_per_share_fy2 is REQUIRED (2026-12-26). Consensus FCF is before stock
+# pay, which is a real cost the buybacks only offset: for Adobe it was $5.75
+# of $32.22 a share. Valuing pre-stock-pay FCF overstates every SaaS name, so
+# an entry without it (0 is allowed, but must be written) stays NEEDS_FACTSET.
 FACTSET_PATH = DATA_DIR / "fundamental_trial_factset.json"
 FACTSET_MAX_AGE_DAYS = 14
 
@@ -1140,6 +1153,49 @@ THESES_PATH = DATA_DIR / "fundamental_trial_theses.json"
 THESIS_MAX_AGE_DAYS = 30
 THESIS_MIN_CHARS = 200
 THESIS_FIELDS = ("written_by", "why_market_wrong", "evidence", "what_proves_it_wrong")
+# Jack, 2026-12-26: "write down what would prove us wrong before buying, and
+# sell on that". At least one kill criterion must be checkable by code:
+#   {"metric": "<a model label, e.g. Free cash flow (TTM)>" | "price" |
+#              "factset_value_per_share", "op": "<", "value": 4.0e8,
+#    "why": "FCF below $400M means the margin thesis failed"}
+KILL_OPS = {"<": lambda a, b: a < b, "<=": lambda a, b: a <= b,
+            ">": lambda a, b: a > b, ">=": lambda a, b: a >= b}
+
+
+def kill_criteria_problems(kc) -> list[str]:
+    if not isinstance(kc, list) or not kc:
+        return ["no machine-checkable kill criteria"]
+    bad = []
+    for i, k in enumerate(kc):
+        if not isinstance(k, dict):
+            bad.append(f"kill criterion {i} is not a dict")
+            continue
+        v = k.get("value")
+        if (not str(k.get("metric") or "").strip() or k.get("op") not in KILL_OPS
+                or not isinstance(v, (int, float)) or not math.isfinite(v)
+                or not str(k.get("why") or "").strip()):
+            bad.append(f"kill criterion {i} needs metric, op (< <= > >=), numeric value and why")
+    return bad
+
+
+def call_metric(call: dict, metric: str):
+    if metric == "price":
+        return call.get("price")
+    if metric == "factset_value_per_share":
+        return (call.get("factset") or {}).get("value_per_share")
+    return (call.get("metrics") or {}).get(metric)
+
+
+def kill_hits(kc: list, call: dict) -> tuple[list[str], list[str]]:
+    """(criteria that fired, criteria that couldn't be checked) on `call`."""
+    hits, unchecked = [], []
+    for k in kc or []:
+        v = call_metric(call, str(k.get("metric")))
+        if not isinstance(v, (int, float)) or not math.isfinite(v):
+            unchecked.append(f"{k.get('metric')} not in the {call.get('date')} model")
+        elif KILL_OPS[k["op"]](v, float(k["value"])):
+            hits.append(f"{k['metric']} {v:,.4g} {k['op']} {float(k['value']):,.4g}: {k['why']}")
+    return hits, unchecked
 
 
 def thesis_for(ticker: str, today: date, theses: Optional[dict] = None) -> tuple[Optional[dict], str]:
@@ -1158,6 +1214,9 @@ def thesis_for(ticker: str, today: date, theses: Optional[dict] = None) -> tuple
         return None, f"thesis is {age} days old"
     if len(str(t["why_market_wrong"]).strip()) < THESIS_MIN_CHARS:
         return None, f"thesis under {THESIS_MIN_CHARS} characters"
+    kp = kill_criteria_problems(t.get("kill_criteria"))
+    if kp:
+        return None, "; ".join(kp)
     return t, ""
 # Stage-2 growth, years 2-5: the company's own 3-yr revenue CAGR from its 10-Ks,
 # held between -3% and +5%. A fixed 5% made shrinking Kraft Heinz look 112%
@@ -1184,6 +1243,10 @@ def factset_confirm(call: dict, entries: Optional[dict] = None,
     e = (entries if entries is not None else _load(FACTSET_PATH, {})).get(call["ticker"])
     if not e or (today - date.fromisoformat(e["date"])).days > FACTSET_MAX_AGE_DAYS:
         return {"status": "NEEDS_FACTSET"}
+    sbc = e.get("sbc_per_share_fy2")
+    if not isinstance(sbc, (int, float)) or not math.isfinite(sbc) or sbc < 0:
+        return {"status": "NEEDS_FACTSET",
+                "why": "entry has no sbc_per_share_fy2 (stock pay per share; 0 if none)"}
     r = SECTORS[call["sector"]].get("discount_rate", 0.085)
     src = f"factset:{e['page']}:{e['date']}"
     if call["sector"] == "reits" or call.get("growth_hist") is None:
@@ -1194,11 +1257,14 @@ def factset_confirm(call: dict, entries: Optional[dict] = None,
                  max(STAGE2_GROWTH_FLOOR, min(call["growth_hist"], STAGE2_GROWTH_CAP)),
                  f"judgment:3-yr revenue CAGR from the 10-Ks ({call['growth_hist']:.1%}), held "
                  "between -3% and +5%", "ratio")
+    owner = e["fcf_per_share_fy2"] - sbc
     facts = [Fact(f"Consensus FCF/share FY{e['fy2']}", e["fcf_per_share_fy2"], src, "USD/share"),
+             Fact(f"Stock pay/share FY{e['fy2']}", sbc, src, "USD/share"),
+             calc("Owner FCF/share", owner, "consensus FCF/share - stock pay/share", "USD/share"),
              g, Fact("Discount rate", r, "judgment:sector cost of capital", "ratio")]
-    v = _per_share_dcf(e["fcf_per_share_fy2"], g.value, r, FACTSET_TERMINAL)
+    v = _per_share_dcf(owner, g.value, r, FACTSET_TERMINAL)
     up = v / call["price"] - 1
-    implied = _solve(lambda g: _per_share_dcf(e["fcf_per_share_fy2"], g, r, FACTSET_TERMINAL),
+    implied = _solve(lambda g: _per_share_dcf(owner, g, r, FACTSET_TERMINAL),
                      call["price"], -0.30, 0.30)
     facts.append(calc("Value per share (FactSet consensus)", v, "per-share DCF of consensus FCF",
                       "USD/share"))
@@ -1225,6 +1291,16 @@ def factset_confirm(call: dict, entries: Optional[dict] = None,
 # TBC write-up (FactSet consensus, drivers, theses, kill criteria) and buy only
 # those whose theses hold and whose model shows clear upside. Some months, none.
 MONTHLY_N = 5
+# Jack, 2026-12-26: "do one company really well first, then go up to 5 a
+# month; skip a month if nothing passes". Until Jack has decided on one FE
+# proposal (approved, bought or turned down), the month models one name.
+MONTHLY_N_FIRST = 1
+DECIDED_STATUSES = {"approved_by_jack", "ordered", "filled", "rejected_by_jack"}
+
+
+def monthly_n(proposals: Optional[list] = None) -> int:
+    props = proposals if proposals is not None else _load(PROPOSALS_PATH, [])
+    return MONTHLY_N if any(p.get("status") in DECIDED_STATUSES for p in props) else MONTHLY_N_FIRST
 MONTHLY_PER_SECTOR = 2
 MONTHLY_RECOVER_DAYS = 90       # don't re-model a name inside a quarter
 _FS_RANK = {"CONFIRMED": 0, "CONTRARIAN": 1, "NEEDS_FACTSET": 2, "NOT_CONFIRMED": 3}
@@ -1321,10 +1397,19 @@ def _spearman(x: list[float], y: list[float]) -> Optional[float]:
             r[i] = float(pos)
         return r
     rx, ry = ranks(x), ranks(y)
-    try:
-        return statistics.correlation(rx, ry)
-    except Exception:
+    # Written out, not statistics.correlation: that is Python 3.10+, and on the Mac's
+    # /usr/bin/python3 (3.9) the AttributeError was swallowed into rank_ic=None, so the
+    # scoreboard reported "no signal" on one host and a number on the other.
+    n = len(rx)
+    if n < 2:
         return None
+    mx, my = sum(rx) / n, sum(ry) / n
+    sxy = sum((a - mx) * (b - my) for a, b in zip(rx, ry))
+    sxx = sum((a - mx) ** 2 for a in rx)
+    syy = sum((b - my) ** 2 for b in ry)
+    if sxx == 0 or syy == 0:
+        return None
+    return sxy / (sxx * syy) ** 0.5
 
 
 # ── CLI ──────────────────────────────────────────────────────────────────────
@@ -1356,7 +1441,7 @@ def main(argv=None) -> int:
             print(f"{c['ticker']:6s} {c['sector']:8s} {c['status']:10s} {c['verdict']:6s} {up} {rel}")
         return 0
     if a.monthly:
-        for c in select_monthly(_load(CALLS_PATH, []), date.today()):
+        for c in select_monthly(_load(CALLS_PATH, []), date.today(), n=monthly_n()):
             fs = (c.get("factset") or {}).get("status", "NEEDS_FACTSET")
             print(f"{c['ticker']:6s} {c['sector']:8s} screen {c['upside']:+.1%}  FactSet: {fs}")
         return 0
