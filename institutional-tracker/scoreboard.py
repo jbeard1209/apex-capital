@@ -173,15 +173,81 @@ def load_team_history(path=None):
 
 
 # ── lots ─────────────────────────────────────────────────────────────────────
-def build_lots(fills, book_fn, team_fn=None):
+# ── corporate actions (2026-12-27, open-bugs I12) ────────────────────────────
+# A split, a ticker change or a merger changes what the account holds without a
+# fill. Rebuilt from fills alone, the lots then disagree with the broker's
+# quantity and open P&L every day until the position is sold (and selling the
+# split-created shares opens a phantom short lot), so one corporate action
+# would break the 5-day reconcile streak First Eagle's buying waits on. Each
+# action is applied on its date, before that day's fills (the ex-date is the
+# first day the stock trades on the new basis). Cost is preserved, so realized
+# P&L and "SPY on the same money" are unchanged by a split.
+#   {"type": "split",        "symbol", "date", "ratio": new shares per old}
+#   {"type": "rename",       "symbol", "new_symbol", "date"}
+#   {"type": "stock_merger", "symbol", "new_symbol", "ratio", "date"}
+#   {"type": "cash_merger",  "symbol", "cash_per_share", "date"}
+#   {"type": "spin_off",     "symbol", "new_symbol", "ratio", "date"}
+# A spin-off adds a lot of the new company at zero cost, owned by the parent
+# lot's book and team: the parent's price drops by what the child is worth, so
+# the pair still adds up to the account (how the cost should be split between
+# them is a tax question the scoreboard does not need to answer).
+def _apply_action(a, book_q, lots):
+    s = a["symbol"]
+    t = a["type"]
+    if t == "spin_off":
+        r = float(a.get("ratio") or 0)
+        dest = a.get("new_symbol")
+        if r <= 0 or not dest:
+            return
+        for qty, _px, lid in list(book_q.get(s, ())):
+            parent = lots[lid]
+            nid = f"{lid}:spin:{dest}"
+            lots[nid] = dict(parent, symbol=dest, qty=abs(qty) * r, price=0.0,
+                             entry_date=a["date"], exit_date=None, realized=0.0,
+                             closed=False, open_qty=0.0, open_pl=0.0,
+                             corporate_actions=[{"type": "spin_off", "date": a["date"],
+                                                 "from": s, "ratio": r}])
+            book_q[dest].append([qty * r, 0.0, nid])
+        return
+    if t == "cash_merger":
+        cash = float(a["cash_per_share"])
+        for qty, px, lid in book_q.pop(s, deque()):
+            info = lots[lid]
+            info["realized"] += abs(qty) * (cash - px) * (1 if qty > 0 else -1)
+            info["exit_date"] = a["date"]
+            info["closed"] = True
+        return
+    r = float(a.get("ratio") or 1.0)
+    dest = a.get("new_symbol") or s
+    moved = book_q.pop(s, deque())
+    for lot in moved:
+        lot[0] *= r
+        lot[1] /= r
+        info = lots[lot[2]]
+        info["qty"] *= r
+        info["price"] /= r
+        info["symbol"] = dest
+        info.setdefault("corporate_actions", []).append(
+            {k: a[k] for k in ("type", "date", "ratio", "new_symbol") if k in a})
+        book_q[dest].append(lot)
+
+
+def build_lots(fills, book_fn, team_fn=None, actions=None):
     """FIFO lots from fills sorted by time. A fill is a dict with id, client_order_id,
     symbol, side ('buy'/'sell'), qty, price, date ('YYYY-MM-DD').
     Closing fills match the oldest opposite lot of the same symbol; the P&L
     belongs to the book that opened the lot. team_fn(fill) -> (team, confidence,
-    warning) tags each lot with a team the same way. Returns (lots, open_qty_by_symbol)."""
+    warning) tags each lot with a team the same way. `actions` are corporate
+    actions (see _apply_action), applied in date order before that day's fills.
+    Returns (lots, open_qty_by_symbol)."""
     lots = {}
     book_q = defaultdict(deque)
-    for f in sorted(fills, key=lambda x: (x["date"], x.get("ts", ""))):
+    events = [((f["date"], 1, f.get("ts", "")), "fill", f) for f in fills]
+    events += [((str(a["date"])[:10], 0, ""), "action", a) for a in (actions or [])]
+    for _key, kind, f in sorted(events, key=lambda e: e[0]):
+        if kind == "action":
+            _apply_action(f, book_q, lots)
+            continue
         q, px, s = float(f["qty"]), float(f["price"]), f["symbol"]
         sgn = 1 if str(f["side"]).lower().endswith("buy") else -1
         rest = q
@@ -289,12 +355,17 @@ def _row(mine, spy, today):
     return row
 
 
-def score(lots, equity, spy, today, broker_qty=None, open_qty=None, unmarked=()):
+def score(lots, equity, spy, today, broker_qty=None, open_qty=None, unmarked=(),
+          income_usd=None):
+    """income_usd: dividends, interest and fees booked by the broker (no fill
+    carries them). Counted in the reconciliation, not in any book: before
+    2026-12-27 (I12) they sat in the gap, which grows past the tolerance."""
     rows = {b: _row([i for i in lots.values() if i["book"] == b], spy, today)
             for b in BOOKS}
     lot_total = sum(r["total_usd"] for r in rows.values())
     acct_pnl = (equity - START_EQUITY) if equity is not None else None
-    gap = round(acct_pnl - lot_total, 2) if acct_pnl is not None else None
+    gap = (round(acct_pnl - lot_total - (income_usd or 0.0), 2)
+           if acct_pnl is not None else None)
     s0, s1 = spy_close_on(spy, INCEPTION), spy_close_on(spy, today)
     spy_inception_pct = round(100.0 * (s1 / s0 - 1.0), 2) if s0 and s1 else None
     qty_mismatch = {}
@@ -341,6 +412,7 @@ def score(lots, equity, spy, today, broker_qty=None, open_qty=None, unmarked=())
         spy_on_100k_usd=round(START_EQUITY * spy_inception_pct / 100.0, 2)
         if spy_inception_pct is not None else None,
         lots_total_usd=round(lot_total, 2), reconcile_gap_usd=gap,
+        income_usd=round(income_usd, 2) if income_usd is not None else None,
     )
     if account["pnl_usd"] is not None and account["spy_on_100k_usd"] is not None:
         account["vs_spy_usd"] = round(account["pnl_usd"] - account["spy_on_100k_usd"], 2)
@@ -413,7 +485,109 @@ def fetch_broker(today=None):
         symbol_or_symbols="SPY", timeframe=TimeFrame.Day,
         start=datetime(2026, 3, 1, tzinfo=timezone.utc))).data["SPY"]
     spy = {b.timestamp.date().isoformat(): float(b.close) for b in bars}
-    return fills, prices, broker_qty, equity, spy
+    corp = fetch_corporate(key, sec, c, {f["symbol"] for f in fills} | set(broker_qty))
+    return fills, prices, broker_qty, equity, spy, corp
+
+
+# Non-trade activity types that move cash without a fill. Mergers (MA) and
+# splits are applied to the lots instead, so they are not income.
+INCOME_PREFIXES = ("DIV", "FEE", "INT", "CIL", "PTC")
+
+
+def income_from_activities(activities):
+    """Sum of net_amount over dividend / interest / fee activities."""
+    total = 0.0
+    for a in activities or []:
+        t = str(a.get("activity_type") or "").upper()
+        if t.startswith(INCOME_PREFIXES):
+            try:
+                total += float(a.get("net_amount") or 0)
+            except (TypeError, ValueError):
+                continue
+    return round(total, 2)
+
+
+def _g(o, k):
+    return o.get(k) if isinstance(o, dict) else getattr(o, k, None)
+
+
+def _d(v):
+    return str(v)[:10] if v else None
+
+
+def actions_from_corporate_actions(data):
+    """Alpaca corporate actions ({kind: [records]}) -> build_lots actions."""
+    out = []
+    for kind, rows in (data or {}).items():
+        for r in rows or []:
+            if kind in ("forward_splits", "reverse_splits"):
+                new, old = float(_g(r, "new_rate") or 0), float(_g(r, "old_rate") or 0)
+                if new > 0 and old > 0:
+                    out.append({"type": "split", "symbol": _g(r, "symbol"),
+                                "date": _d(_g(r, "ex_date") or _g(r, "process_date")),
+                                "ratio": new / old})
+            elif kind == "stock_dividends":
+                rate = float(_g(r, "rate") or 0)        # new shares per share held
+                if rate > 0:
+                    out.append({"type": "split", "symbol": _g(r, "symbol"),
+                                "date": _d(_g(r, "ex_date") or _g(r, "process_date")),
+                                "ratio": 1.0 + rate})
+            elif kind == "spin_offs":
+                src_r, new_r = float(_g(r, "source_rate") or 0), float(_g(r, "new_rate") or 0)
+                if src_r > 0 and new_r > 0:
+                    out.append({"type": "spin_off", "symbol": _g(r, "source_symbol"),
+                                "new_symbol": _g(r, "new_symbol"), "ratio": new_r / src_r,
+                                "date": _d(_g(r, "ex_date") or _g(r, "process_date"))})
+            elif kind == "name_changes":
+                out.append({"type": "rename", "symbol": _g(r, "old_symbol"),
+                            "new_symbol": _g(r, "new_symbol"),
+                            "date": _d(_g(r, "process_date"))})
+            elif kind == "stock_mergers":
+                ae, ar = float(_g(r, "acquiree_rate") or 0), float(_g(r, "acquirer_rate") or 0)
+                if ae > 0 and ar > 0:
+                    out.append({"type": "stock_merger", "symbol": _g(r, "acquiree_symbol"),
+                                "new_symbol": _g(r, "acquirer_symbol"), "ratio": ar / ae,
+                                "date": _d(_g(r, "effective_date") or _g(r, "process_date"))})
+            elif kind == "cash_mergers":
+                out.append({"type": "cash_merger", "symbol": _g(r, "acquiree_symbol"),
+                            "cash_per_share": float(_g(r, "rate") or 0),
+                            "date": _d(_g(r, "effective_date") or _g(r, "process_date"))})
+    return [a for a in out if a["symbol"] and a["date"]]
+
+
+def fetch_corporate(key, sec, client, symbols, start=None):
+    """{"actions": [...], "income_usd": float|None, "errors": [...]}. Read-only.
+    A failed read leaves that part empty and says so; it never raises."""
+    out = {"actions": [], "income_usd": None, "errors": []}
+    try:
+        from alpaca.data.historical.corporate_actions import CorporateActionsClient
+        from alpaca.data.requests import CorporateActionsRequest
+        cc = CorporateActionsClient(key, sec)
+        syms = sorted(symbols)
+        for i in range(0, len(syms), 50):
+            res = cc.get_corporate_actions(CorporateActionsRequest(
+                symbols=syms[i:i + 50], start=date.fromisoformat(start or INCEPTION),
+                end=datetime.now(timezone.utc).date()))
+            out["actions"] += actions_from_corporate_actions(getattr(res, "data", res))
+    except Exception as e:
+        out["errors"].append(f"corporate actions unread: {str(e)[:200]}")
+    try:
+        acts, page = [], None
+        for _ in range(100):
+            params = {"page_size": 100, "direction": "asc", "after": start or INCEPTION}
+            if page:
+                params["page_token"] = page
+            b = client.get("/account/activities", params)
+            if not b:
+                break
+            acts += b
+            if len(b) < 100:
+                break
+            page = b[-1]["id"]
+        out["income_usd"] = income_from_activities(acts)
+    except Exception as e:
+        out["errors"].append(f"account activities unread: {str(e)[:200]}")
+    return out
 
 
 def attribution_inputs():
@@ -434,7 +608,9 @@ def attribution_inputs():
 
 
 def compute(today=None, broker=None, attribution=None, team_history=None):
-    fills, prices, broker_qty, equity, spy = broker or fetch_broker()
+    broker = broker or fetch_broker()
+    fills, prices, broker_qty, equity, spy = broker[:5]
+    corp = broker[5] if len(broker) > 5 else {}
     team_by_id, src_by_id, fe_manual = attribution or attribution_inputs()
     history = load_team_history() if team_history is None else team_history
     today = today or datetime.now(timezone.utc).date().isoformat()
@@ -449,9 +625,13 @@ def compute(today=None, broker=None, attribution=None, team_history=None):
                        ledger_team=team_by_id.get(f["id"]) or team_by_id.get(f["client_order_id"]),
                        buy_log_source=src_by_id.get(f["id"]), fe_manual_symbols=fe_manual)
 
-    lots, open_qty = build_lots(fills, book_fn, team_fn)
+    lots, open_qty = build_lots(fills, book_fn, team_fn, actions=corp.get("actions"))
     unmarked = mark(lots, prices)
-    board = score(lots, equity, spy, today, broker_qty, open_qty, unmarked)
+    board = score(lots, equity, spy, today, broker_qty, open_qty, unmarked,
+                  income_usd=corp.get("income_usd"))
+    board["corporate_actions"] = [a for a in corp.get("actions") or []]
+    if corp.get("errors"):
+        board.setdefault("team_warnings", []).extend(corp["errors"])
     board["fills"] = len(fills)
     board["host"] = socket.gethostname()
     return board
@@ -546,9 +726,17 @@ def render(board):
         lines.append(f"Teams total {_usd(sum(r['total_usd'] for r in board['teams'].values()))} "
                      f"(= lots total)")
         lines += [f"  team note: {w}" for w in board.get("team_warnings") or []]
-    lines.append(f"Lots total {_usd(a['lots_total_usd'])} vs broker {_usd(a['pnl_usd'])}: "
-                 f"gap {_usd(a['reconcile_gap_usd'])} (dividends/interest; "
-                 f"tolerance ${board['tolerance_usd']:,.0f})")
+    inc = a.get("income_usd")
+    lines.append(f"Lots total {_usd(a['lots_total_usd'])}"
+                 + (f" + dividends/interest/fees {_usd(inc)}" if inc is not None else "")
+                 + f" vs broker {_usd(a['pnl_usd'])}: gap {_usd(a['reconcile_gap_usd'])} "
+                 + ("" if inc is not None else "(dividends/interest unread; ")
+                 + f"{'(' if inc is not None else ''}tolerance ${board['tolerance_usd']:,.0f})")
+    for ca in board.get("corporate_actions") or []:
+        lines.append(f"  corporate action applied: {ca.get('type')} {ca.get('symbol')} "
+                     f"{ca.get('date')}"
+                     + (f" -> {ca['new_symbol']}" if ca.get("new_symbol") else "")
+                     + (f" x{ca['ratio']:g}" if ca.get("ratio") else ""))
     return "\n".join(lines) + "\n"
 
 
