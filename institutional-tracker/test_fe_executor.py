@@ -295,6 +295,11 @@ class TestThroughTheRealChokePoint(Base):
         self.addCleanup(risk_gate.clear_reservations)
         p = mock.patch.object(order_ledger, "LEDGER", self.tmp / "ledger.json")
         p.start(); self.addCleanup(p.stop)
+        # HISTORY too: without it each run appended a KO 165 "feexecutor" BUY to
+        # the LIVE data/order_history.jsonl — two on the VM at 2026-12-27
+        # 03:55-03:56 UTC, from the nightly gate. Nothing reached the broker.
+        p = mock.patch.object(order_ledger, "HISTORY", self.tmp / "history.jsonl")
+        p.start(); self.addCleanup(p.stop)
         import pod_ledger
         p = mock.patch.object(pod_ledger, "claim", lambda *a, **k: None)
         p.start(); self.addCleanup(p.stop)
@@ -444,6 +449,11 @@ class TestTheArmFileCanNeverTravel(unittest.TestCase):
     def test_arm_file_and_order_record_are_git_ignored(self):
         import subprocess
         root = Path(__file__).resolve().parent.parent
+        if subprocess.run(["git", "-C", str(root), "rev-parse", "--git-dir"],
+                          capture_output=True).returncode != 0:
+            # The VM is rsynced, not cloned (exit 128, red in slow_gate
+            # 2026-12-27); deploy.sh excludes data/* there anyway.
+            self.skipTest("not a git checkout")
         for rel in ("institutional-tracker/data/.fe_executor_armed",
                     "institutional-tracker/data/fe_orders.json"):
             r = subprocess.run(["git", "-C", str(root), "check-ignore", "-q", rel])

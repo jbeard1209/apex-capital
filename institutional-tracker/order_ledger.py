@@ -236,10 +236,46 @@ def _declared_team() -> str:
         return "unattributed"
 
 
-def record(order_id, client_order_id, symbol, side, qty, source=""):
+def _team_for(symbol, is_exit: bool) -> tuple:
+    """(team, basis) for an order record.
+
+    declared      the code said which team chose the order (pod_ledger.attributing)
+    owner         an exit nobody declared: the team that claimed the shares
+                  when it bought them (pod_ledger.owner_of; adoptions skipped)
+    traced / traced_mixed  no claim: the 12-26 trade trace's opening team
+                  (pod_ledger.traced_owner)
+    owner_unknown an exit of shares no team is on record as owning
+    undeclared    an entry nobody declared: a finding, kept visible
+
+    Open-bugs H17, 2026-12-27: every VM order record since Dec 23 (15 broker
+    stops, the ANET sale) was "unattributed", because exits are placed by
+    whichever program saw the price, outside any `attributing` block.
+    """
+    declared = _declared_team()
+    if declared and declared != "unattributed":
+        return declared, "declared"
+    if not is_exit:
+        return "unattributed", "undeclared"
+    try:
+        import pod_ledger
+        owner = pod_ledger.owner_of(symbol)
+        if owner:
+            return owner, "owner"
+        # No team claimed these shares when buying (or the claim was only an
+        # adoption): the 12-26 trade trace names who opened them.
+        traced, basis = pod_ledger.traced_owner(symbol)
+        if traced:
+            return traced, basis
+    except Exception:
+        pass
+    return "unattributed", "owner_unknown"
+
+
+def record(order_id, client_order_id, symbol, side, qty, source="", is_exit=False):
     """Append one placed order. Never raises — a ledger failure must not stop a
     trade, and a missing entry still gets caught by the stamp check."""
     try:
+        team, team_basis = _team_for(symbol, is_exit)
         led = _load_ledger()
         led.append({
             "order_id": str(order_id),
@@ -250,7 +286,10 @@ def record(order_id, client_order_id, symbol, side, qty, source=""):
             "source": source or (parse_stamp(client_order_id) or {}).get("source", ""),
             # The team that CHOSE the order (pod_ledger.attributing), not the
             # program that placed it. 81% of trades had no team on 2026-12-23.
-            "team": _declared_team(),
+            # An exit nobody declared carries the team that owns the shares
+            # (H17); "team_basis" says which of the two it is.
+            "team": team,
+            "team_basis": team_basis,
             "agent": _PROPOSER.get(),
             "host": _host_tag(),
             "ts": datetime.now(timezone.utc).isoformat(),
@@ -309,18 +348,30 @@ def _frozen_fallback(client, req) -> None:
     side = str(getattr(req, "side", "")).lower()
     why = (f"BLOCK_BOARD_PAUSE: risk gate unavailable and a pause/freeze is in "
            f"force ({str(rec.get('reason', ''))[:80]})")
-    if "sell" in side:
+    # A BUY that covers a short we hold is an exit too (the INTC short's
+    # -7% stop and its resting broker buy-stop): before 2026-12-27 every buy
+    # was refused here, so with the gate down under a freeze the short could
+    # not be closed (open-bugs J9). Unlike a sell, an unreadable broker does
+    # not let a buy through: it could be a new long.
+    is_sell = "sell" in side
+    if is_sell or "buy" in side:
         try:
             held = {str(p.symbol).upper(): float(p.qty)
                     for p in client.get_all_positions()}
         except Exception:
-            return                       # cannot tell: let the exit through
-        try:
-            qty = float(getattr(req, "qty", 0) or 0)
-        except (TypeError, ValueError):
-            qty = 0.0
-        if held.get(sym, 0.0) >= qty > 0:
-            return
+            held = None
+        if held is None:
+            if is_sell:
+                return                   # cannot tell: let the exit through
+        else:
+            try:
+                qty = float(getattr(req, "qty", 0) or 0)
+            except (TypeError, ValueError):
+                qty = 0.0
+            if is_sell and held.get(sym, 0.0) >= qty > 0:
+                return
+            if not is_sell and -held.get(sym, 0.0) >= qty > 0:
+                return
     logger.warning(f"  [order_ledger] BLOCKED {side} {sym}: {why}")
     raise RiskLimitBlocked(why)
 
@@ -396,6 +447,16 @@ def _fe_own_exit_guard(req, src, verdict, snap) -> None:
             f"exits (25% stop, thesis breaks) sell it, not {src or 'unknown'}")
 
 
+def _reprotect(client, symbol) -> None:
+    """Put back a broker stop on what is left of `symbol` after an exit freed
+    ours (broker_stops.refresh for that one symbol). Never raises."""
+    try:
+        import broker_stops
+        broker_stops.refresh(client, apply=True, symbols=[symbol])
+    except Exception as e:
+        logger.warning(f"  [order_ledger] broker stop re-protect for {symbol} failed: {e}")
+
+
 def install():
     """Patch TradingClient.submit_order so EVERY caller is stamped + recorded."""
     global _INSTALLED
@@ -413,6 +474,7 @@ def install():
         req = order_data if order_data is not None else kwargs.get("order_data")
         src = _caller_module()
         stamp = None
+        _rg_verdict = None        # the gate's verdict, for the record's team (H17)
 
         # Single-writer guard. This is the only point every order in the firm
         # passes through, so it is the only place the check cannot be forgotten
@@ -450,6 +512,7 @@ def install():
         # consulting them — which is what "a buy bypassed the cash floor
         # guardrail" actually meant. See risk_gate.py.
         _rg_entry, _rg_cost, _rg_claim = False, 0.0, False
+        _released = 0
         try:
             import risk_gate
             _snap = risk_gate.snapshot()
@@ -460,6 +523,7 @@ def install():
                 price=getattr(req, "limit_price", None),
                 snap=_snap,
             )
+            _rg_verdict = verdict
             if verdict != "ALLOW_WITHIN_LIMITS":
                 risk_gate.log(getattr(req, "symbol", ""), getattr(req, "side", ""),
                               getattr(req, "qty", 0), verdict, reason, allowed)
@@ -492,7 +556,8 @@ def install():
                 # whatever is still held afterwards. Never blocks the exit.
                 try:
                     import broker_stops
-                    broker_stops.release(self, getattr(req, "symbol", ""))
+                    _released = broker_stops.release(self, getattr(req, "symbol", "")) or 0
+                    _released = broker_stops.take_released(getattr(req, "symbol", "")) or _released
                 except Exception as _bse:
                     logger.warning(f"  [order_ledger] broker stop release failed: {_bse}")
             if allowed and verdict not in ("ALLOW_EXIT", "ALLOW_UNVERIFIED"):
@@ -535,8 +600,21 @@ def install():
             # go through. It stays attributable via the local ledger below.
             stamp = None
 
-        order = original(self, order_data, *args, **kwargs) if order_data is not None \
-            else original(self, *args, **kwargs)
+        try:
+            order = original(self, order_data, *args, **kwargs) if order_data is not None \
+                else original(self, *args, **kwargs)
+        except Exception:
+            # The exit was refused (or timed out) AFTER our broker stop was
+            # cancelled for it: without this the holding sat with no stop at
+            # all until the next scheduled refresh, hours away for a canary,
+            # Manager or board exit (2026-12-27, open-bugs J6).
+            if _released:
+                _reprotect(self, getattr(req, "symbol", ""))
+            raise
+        if _released:
+            # A partial exit (a trim) leaves shares behind that no longer have
+            # a stop; a full exit leaves nothing and this places nothing.
+            _reprotect(self, getattr(req, "symbol", ""))
 
         # Reserve the slot and the cash NOW, not when the fill appears. A market
         # order is not a position until it fills, so without this the next order
@@ -581,7 +659,13 @@ def install():
                    getattr(order, "symbol", getattr(req, "symbol", "")),
                    getattr(order, "side", getattr(req, "side", "")),
                    getattr(order, "qty", getattr(req, "qty", "")),
-                   source=src)
+                   source=src,
+                   # An exit: the gate said it reduces a position, or (gate
+                   # unreadable) it is a sale. A short opened with the gate
+                   # down finds no owner and stays "unattributed".
+                   is_exit=(_rg_verdict == "ALLOW_EXIT"
+                            or (_rg_verdict in (None, "ALLOW_UNVERIFIED")
+                                and "sell" in str(getattr(req, "side", "")).lower())))
         except Exception:
             pass
         return order

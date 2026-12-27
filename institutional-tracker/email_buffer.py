@@ -707,66 +707,29 @@ def flush_digest(force: bool = False) -> bool:
     count = len(buffer)
 
     # ── Build digest HTML ─────────────────────────────────────────────────────
-    sections_html = ""
-    for i, item in enumerate(buffer):
-        sender   = item.get("sender_name", "Unknown Agent")
-        subj     = item.get("subject", "(no subject)")
-        body     = item.get("html_body", "")
-        buffered = item.get("buffered_at", "")[:16].replace("T", " ")
-        metrics  = item.get("key_metrics", {})
-
-        # Extract key metrics summary if available
-        metrics_html = ""
-        if metrics:
-            metric_rows = "".join(
-                f"<span style='background:#1a2a1a;padding:2px 8px;border-radius:3px;"
-                f"margin:2px;display:inline-block;font-size:12px;'>"
-                f"<span style='color:#8b949e;'>{k}:</span> "
-                f"<span style='color:#e6edf3;'>{v}</span></span>"
-                for k, v in list(metrics.items())[:6]
-            )
-            metrics_html = f"<div style='margin:8px 0;'>{metric_rows}</div>"
-
-        sections_html += f"""
-  <div style="margin-bottom:24px;border:1px solid #21262d;border-radius:6px;overflow:hidden;">
-    <div style="background:#161b22;padding:10px 16px;border-bottom:1px solid #21262d;">
-      <span style="color:#58a6ff;font-weight:bold;font-size:13px;">{sender}</span>
-      <span style="color:#8b949e;font-size:12px;margin-left:10px;">{buffered}</span>
-      <div style="color:#e6edf3;font-size:14px;margin-top:4px;">{subj}</div>
-      {metrics_html}
-    </div>
-    <div style="padding:14px 16px;font-size:13px;color:#c9d1d9;
-                max-height:400px;overflow:hidden;position:relative;">
-      {body}
-      <div style="position:absolute;bottom:0;left:0;right:0;height:60px;
-                  background:linear-gradient(transparent,#0d1117);"></div>
-    </div>
-  </div>"""
-
-    if not buffer:
-        sections_html = """
-  <div style="text-align:center;padding:40px;color:#8b949e;">
-    No agent activity to report today.
-  </div>"""
-
-    # ── Issues & fixes — the other half of every warning above ────────────────
-    # Chairman directive 2026-08-17. Reports say what is wrong; this says what
-    # is being DONE about what is wrong, and closes each item exactly once.
-    # It renders even on a day with no buffered reports, because "the board
-    # fixed X" is worth sending on a quiet day and a quiet day is precisely
-    # when a stalled fix is easiest to miss.
-    issues_html = ""
+    # G8 (2026-12-27): the body used to be every buffered report pasted in
+    # full, 53-91 a day and up to 2.6 MB, mostly from frozen teams. The front
+    # page (digest_front_page.py) leads with the reconciled scoreboard, held
+    # stocks and their stops, First Eagle and everything broken; the other
+    # reports are saved in full to data/digest_archive/<date>.json and named
+    # by subject only. Every subject still appears in the email, so the
+    # receipt manifest below stays true.
     try:
-        import board_issue_ledger
-        issues_html = board_issue_ledger.digest_section()["html"]
+        import digest_front_page
+        front = digest_front_page.build(buffer, **digest_front_page.DEFAULTS)
+        sections_html = front["html"]
+        issues_html = ""          # the front page carries its own Issues & fixes
+        n_broken = len(front["broken"])
     except Exception as e:
-        # Loud, not silent. If this block vanishes quietly, the digest reverts
-        # to a list of complaints with no visible sign that the loop is broken,
-        # which is the state the directive was written to end.
-        logger.warning(f"  [EmailBuffer] issues section unavailable: {e}")
-        issues_html = ("<p style='color:#f85149;font-size:12px;'>Issues &amp; fixes "
-                       "section could not be built — the board-issue ledger is not "
-                       "reporting. Treat the alerts above as UNROUTED.</p>")
+        # Never lose the digest to its own formatting: fall back to subjects.
+        logger.error(f"  [EmailBuffer] front page failed, sending subjects only: {e}")
+        n_broken = None
+        sections_html = (
+            "<p style='color:#f85149;'>The digest front page could not be built "
+            f"({e}). Report subjects only:</p><ul>"
+            + "".join(f"<li>{i.get('sender_name', '')}: {i.get('subject', '')}</li>"
+                      for i in buffer) + "</ul>")
+        issues_html = ""
 
     html = f"""<!DOCTYPE html>
 <html>
@@ -778,7 +741,7 @@ def flush_digest(force: bool = False) -> bool:
       📋 Apex Capital — Daily Digest
     </h1>
     <p style="color:#8b949e;margin:6px 0 0 0;font-size:14px;">
-      {today} &nbsp;·&nbsp; {count} report(s) from your agents
+      {today} &nbsp;·&nbsp; {count} report(s) from your agents{'' if n_broken is None else f" &nbsp;·&nbsp; {n_broken} broken"}
     </p>
   </div>
 

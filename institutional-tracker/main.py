@@ -561,14 +561,29 @@ def run_daily(send_email: bool = True, include_backtest: bool = False):
     sells_executed = []
     if _alpaca_ok:
         logger.info("\nStep 2: Enforcing risk rules on open positions...")
-        entry_dates = {
-            ticker: datetime.strptime(date_str, "%Y-%m-%d")
-            for ticker, date_str in state["entry_dates"].items()
-        }
-        sells_executed = trader.enforce_risk_rules(
-            entry_dates,
-            exclude_tickers=_step0_closed_tickers,
-        )
+        # A broker timeout inside enforce_risk_rules, or one unparseable date
+        # in state.json, used to raise straight out of run_daily here: the
+        # short covers (2c), the CRO bulletin and everything after never ran
+        # and state was not saved (2026-12-27, open-bugs J4). An unreadable
+        # date is dropped (no 60-day sale on a guess; stop and take-profit
+        # still apply), a failed step is logged, and the run goes on. The
+        # resting broker stops (broker_stops.py) still guard every holding.
+        entry_dates = {}
+        for ticker, date_str in (state.get("entry_dates") or {}).items():
+            try:
+                entry_dates[ticker] = datetime.strptime(str(date_str)[:10], "%Y-%m-%d")
+            except (TypeError, ValueError):
+                logger.warning(f"  entry date for {ticker} unreadable ({date_str!r}); "
+                               f"no 60-day sale judged for it this run")
+        try:
+            sells_executed = trader.enforce_risk_rules(
+                entry_dates,
+                exclude_tickers=_step0_closed_tickers,
+            )
+        except Exception as _rr_e:
+            logger.error(f"  ❌ Step 2 risk rules failed this run (broker read?): {_rr_e}. "
+                         f"Holdings keep their resting broker stops; next run retries.")
+            sells_executed = []
 
         for sell in sells_executed:
             logger.info(f"  SOLD {sell['ticker']} — reason: {sell.get('reason','')}, "
@@ -920,7 +935,8 @@ def run_daily(send_email: bool = True, include_backtest: bool = False):
             logger.info(
                 f"  Trade review complete — {a.get('total_trades',0)} trades | "
                 f"Win rate: {a.get('win_rate','N/A')}% | "
-                f"vs SPY: {a.get('benchmark_delta',0):+.1f}pp"
+                f"firm vs SPY: "
+                f"{'N/A' if a.get('benchmark_delta') is None else format(a['benchmark_delta'], '+.1f') + 'pp'}"
             )
         except Exception as e:
             logger.warning(f"  Trade Review Team error: {e}")

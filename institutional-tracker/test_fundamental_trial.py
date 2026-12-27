@@ -158,11 +158,30 @@ class TestModels(unittest.TestCase):
         m = ft.model_dcf("PG", "staples", make_facts(), price)
         self.assertEqual(m.status, "OK", m.notes)
         self.assertEqual(ft.untraced(m.facts), [])
-        base = next(f for f in m.facts if f.label == "Free cash flow (base)")
-        # FY23 4.0, FY24 4.5, FY25 5.0, TTM 6.5-1.1=5.4 -> median 4.75
+        base = next(f for f in m.facts if f.label == "Owner cash flow (base)")
+        # FY23 4.0, FY24 4.5, FY25 5.0, TTM 6.5-1.1=5.4 -> median 4.75 (no stock-pay tag)
         self.assertAlmostEqual(base.value, 4.75e9)
+        self.assertTrue(any("No stock-based pay tag" in n for n in m.notes))
         self.assertTrue(any(f.is_judgment for f in m.facts))
         self.assertIsNotNone(m.growth_hist)
+
+    def test_dcf_values_cash_after_stock_pay(self):
+        """B13 (2026-12-27): Adobe's automatic value was $498 vs the $298
+        case, ~$113 of it from valuing FCF before ~$2.0B of stock pay."""
+        price = ft.Fact("X close", 40.0, "market:yahoo:2026-12-21")
+        sbc = dict([_flow("ShareBasedCompensation", [
+            ("2023-01-01", "2023-12-31", 1e9, "A-K23", "10-K"),
+            ("2024-01-01", "2024-12-31", 1e9, "A-K24", "10-K"),
+            ("2025-01-01", "2025-12-31", 1e9, "A-K", "10-K"),
+            ("2025-01-01", "2025-09-30", 0.75e9, "A-Q3", "10-Q"),
+            ("2026-01-01", "2026-09-30", 0.75e9, "A-Q3", "10-Q")])])
+        plain = ft.model_dcf("PG", "staples", make_facts(), price)
+        paid = ft.model_dcf("PG", "staples", make_facts(extra=sbc), price)
+        self.assertEqual(paid.status, "OK", paid.notes)
+        self.assertEqual(ft.untraced(paid.facts), [])
+        base = next(f for f in paid.facts if f.label == "Owner cash flow (base)")
+        self.assertAlmostEqual(base.value, 3.75e9)          # 4.75 - 1.0
+        self.assertLess(paid.value_per_share, plain.value_per_share * 0.85)
 
     def test_missing_input_means_no_call(self):
         f = make_facts()
@@ -534,6 +553,20 @@ class TestSplitAfterTheShareCount(unittest.TestCase):
                               closes_fn=closes_stub({"PG": {d: 10.0 for d in days}}),
                               today=today, splits_fn=boom)
         self.assertEqual(c["status"], "CHECK_DATA")
+
+
+class TestHandBuiltValueTravels(unittest.TestCase):
+    def test_thesis_model_value_reaches_the_call(self):
+        th = {"date": "2026-12-26", "written_by": "x", "why_market_wrong": "w" * 210,
+              "evidence": "e", "what_proves_it_wrong": "p",
+              "kill_criteria": [{"metric": "price", "op": "<", "value": 1, "why": "y"}],
+              "model_value_per_share": 298.0}
+        src = open(ft.__file__).read()
+        self.assertIn('"model_value_per_share": c.get("model_value_per_share")', src)
+        self.assertIn('th.get("model_value_per_share")', src)
+        t, why = ft.thesis_for("ADBE", date(2026, 12, 27), {"ADBE": th})
+        self.assertEqual(why, "")
+        self.assertEqual(t["model_value_per_share"], 298.0)
 
 
 if __name__ == "__main__":

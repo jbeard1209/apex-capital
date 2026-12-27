@@ -143,19 +143,37 @@ class AlpacaTrader:
         if not positions:
             return pd.DataFrame()
 
+        # alpaca-py declares current_price, market_value, unrealized_pl and
+        # unrealized_plpc Optional: the broker sends null for a symbol it cannot
+        # price (a halt, a ticker change, a delisting). float(None) on ONE such
+        # holding used to raise out of this read for EVERY holding, so the
+        # stop-loss, the short covers and reconciliation went dark for the
+        # whole book (2026-12-27, open-bugs J1). Unpriced reads NaN instead:
+        # no stop decision is made on it, and reconciliation counts it as
+        # STOP_LOSS_UNEVALUABLE (HIGH) rather than passing it.
+        nan = float("nan")
+
+        def _num(v, default=nan):
+            try:
+                return float(v) if v is not None else default
+            except (TypeError, ValueError):
+                return default
+
         rows = []
         for p in positions:
+            qty = _num(p.qty)
             # qty_available = shares not held for pending orders
-            qty_avail = float(getattr(p, "qty_available", p.qty) or p.qty)
+            qty_avail = _num(getattr(p, "qty_available", None), qty)
+            plpc = _num(getattr(p, "unrealized_plpc", None))
             rows.append({
                 "ticker":         p.symbol,
-                "qty":            float(p.qty),
+                "qty":            qty,
                 "qty_available":  qty_avail,
-                "avg_entry":      float(p.avg_entry_price),
-                "current_price":  float(p.current_price),
-                "market_value":   float(p.market_value),
-                "unrealized_pl":  float(p.unrealized_pl),
-                "unrealized_pct": float(p.unrealized_plpc) * 100,
+                "avg_entry":      _num(p.avg_entry_price),
+                "current_price":  _num(getattr(p, "current_price", None)),
+                "market_value":   _num(getattr(p, "market_value", None)),
+                "unrealized_pl":  _num(getattr(p, "unrealized_pl", None)),
+                "unrealized_pct": plpc * 100,
                 "side":           p.side,
             })
         return pd.DataFrame(rows)
@@ -213,10 +231,19 @@ class AlpacaTrader:
 
         Returns (shares, estimated_cost)
         """
+        # Why this call sized to zero, in words, for submit_buy's skip note.
+        # 2026-12-27: the VM's risk officer reported "88 of 280 approved
+        # orders failed at the broker" for Dec 23-25. None of the 88 reached
+        # the broker: each sized to zero shares here, and the one message
+        # ("insufficient buying power or no price") could not say which of
+        # three causes it was, while buying power was $298k at the time.
+        self.last_size_reason = None
         acct  = self.get_account()
         price = self.get_latest_price(ticker)
 
         if price is None or price <= 0:
+            self.last_size_reason = (f"no price for {ticker} "
+                                     f"(latest ask {price!r}; market closed?)")
             return 0, 0.0
 
         # ── 1. Conviction multiplier (CIT-2026-204 — half-Kelly sizing) ────
@@ -269,6 +296,17 @@ class AlpacaTrader:
 
         shares = int(max_dollars / price)
         cost   = shares * price
+        if shares <= 0:
+            if incremental <= 0:
+                self.last_size_reason = (
+                    f"already at target ({current_weight_pct:.1f}% held, "
+                    f"target {target_pct*100:.1f}%)")
+            elif acct["buying_power"] <= 0:
+                self.last_size_reason = "no buying power"
+            else:
+                self.last_size_reason = (
+                    f"one share (${price:,.2f}) costs more than the "
+                    f"${max_dollars:,.2f} budget")
 
         logger.info(
             f"  Position sizing [{ticker}]: "
@@ -386,7 +424,9 @@ class AlpacaTrader:
 
         if shares <= 0:
             logger.warning(f"  Cannot size position for {ticker} (insufficient buying power or price unavailable)")
-            self.last_buy_skip = "could not size: insufficient buying power or no price"
+            self.last_buy_skip = ("could not size: "
+                                  + (getattr(self, "last_size_reason", None)
+                                     or "insufficient buying power or no price"))
             return None
 
         # Cash floor: never let cash drop below 20% of portfolio value.
@@ -484,14 +524,21 @@ class AlpacaTrader:
             # Use qty_available (not held for pending orders) to avoid error 40310000
             qty_avail_col = "qty_available" if "qty_available" in pos_row.columns else "qty"
             qty = int(pos_row[qty_avail_col].values[0])
+            total = int(pos_row["qty"].values[0]) if "qty" in pos_row.columns else qty
+            # Long or short is the POSITION's sign, not qty_available's: while
+            # broker_stops' buy-stop rests above a short, the broker reports the
+            # short's qty_available as 0, so this read the INTC short as a fully
+            # reserved long, never freed our stop and returned "held for pending
+            # orders": the -7% stop and the momentum-short covers could not fire
+            # (2026-12-27, open-bugs J3).
+            is_short = total < 0
             # 2026-12-26 (open-bugs F1): a resting broker stop (broker_stops.py)
             # holds the whole position, so qty_available reads 0 and this returned
             # "held for pending orders" BEFORE submit_order, i.e. before the
             # order_ledger hook that frees the shares. Every code exit (-7% stop,
             # take-profit, 60-day sale, manager/board sells) would have gone
             # silent. Free our stop here and re-read.
-            total = int(pos_row["qty"].values[0]) if "qty" in pos_row.columns else qty
-            if total > 0 and qty < total:
+            if abs(qty) < abs(total):
                 try:
                     import broker_stops
                     if broker_stops.release(self.client, ticker):
@@ -510,9 +557,10 @@ class AlpacaTrader:
             # cover-above-50MA rule nor the -10% stop-loss could ever fire; six
             # shorts sat un-closeable, one of them (XLE) 3% ABOVE its 50MA and long
             # past its documented cover trigger.
-            is_short = qty < 0
-            if is_short:
-                cover_qty = abs(qty)
+            if is_short and qty != 0:
+                # Never let a short fall through to the SELL below: that would
+                # add to it. Cover what is free, at most the whole short.
+                cover_qty = min(abs(qty), abs(total))
                 order_req = self._MarketOrderRequest(
                     symbol=ticker,
                     qty=cover_qty,
@@ -649,8 +697,22 @@ class AlpacaTrader:
             elif hold_days is not None and hold_days >= HOLD_DAYS_MAX:
                 reason = f"max_hold ({hold_days} days)"
 
+            if pnl_pct != pnl_pct and reason is None:
+                logger.warning(f"  [enforce_risk_rules] {ticker}: the broker sent no "
+                               f"price, so its stop and take-profit cannot be judged "
+                               f"this run (the broker stop still rests).")
+
             if reason:
-                result = self.submit_sell(ticker, reason=reason)
+                # One sale that raises (a broker timeout, a refused order) must
+                # not leave the remaining holdings unjudged this run (2026-12-27,
+                # open-bugs J2). submit_sell catches its own errors today; this is
+                # the loop's guarantee, not submit_sell's.
+                try:
+                    result = self.submit_sell(ticker, reason=reason)
+                except Exception as e:
+                    logger.error(f"  [enforce_risk_rules] {ticker} {reason}: sell "
+                                 f"raised, next holding still judged: {e}")
+                    result = None
                 if result:
                     result["pnl_pct"] = pnl_pct
                     executed.append(result)
