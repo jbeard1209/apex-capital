@@ -189,5 +189,78 @@ class TestFECapIsFEOnly(unittest.TestCase):
             self.assertIsNotNone(risk_gate.position_pct_check("KO", "buy", 95, 100.0, self.SNAP))
 
 
+class TestUnverifiedBuyStillGetsAnOwner(unittest.TestCase):
+    """FE practice run, 2026-12-26: with the broker unreadable the gate says
+    ALLOW_UNVERIFIED, and order_ledger used to claim only verified entries, so
+    an FE buy landed with no pod and fell under the account-wide 7% stop."""
+
+    def test_unverified_fe_buy_is_claimed_for_pod_fe(self):
+        try:
+            from alpaca.trading.client import TradingClient
+        except Exception:
+            self.skipTest("alpaca SDK not installed")
+        import order_ledger, pod_ledger, risk_gate, single_writer, liveness
+        tmp = tempfile.TemporaryDirectory(); self.addCleanup(tmp.cleanup)
+        d = Path(tmp.name)
+        alloc = d / "pod_allocations.json"
+        alloc.write_text(json.dumps({"pods": {}, "reserve": {"balance": 0.0}}))
+        sent = []
+        orig_submit, orig_installed = TradingClient.submit_order, order_ledger._INSTALLED
+        def restore():
+            TradingClient.submit_order = orig_submit
+            order_ledger._INSTALLED = orig_installed
+        self.addCleanup(restore)
+        TradingClient.submit_order = lambda self, req=None, *a, **k: (
+            sent.append(req) or NS(id="x", symbol=req.symbol, status="new"))
+        order_ledger._INSTALLED = False
+        patches = [
+            mock.patch.object(pod_ledger, "_ALLOCATIONS_PATH", alloc),
+            mock.patch.object(order_ledger, "LEDGER", d / "ol.json"),
+            mock.patch.object(order_ledger, "PAUSE_FILE", d / "pause.json"),
+            mock.patch.object(order_ledger, "HOST_ID_FILE", d / ".host"),
+            mock.patch.object(risk_gate, "snapshot", lambda *a, **k: None),
+            mock.patch.object(risk_gate, "check",
+                              lambda **k: (True, "ALLOW_UNVERIFIED", "broker unreadable")),
+            mock.patch.object(risk_gate, "log", lambda *a, **k: None),
+            mock.patch.object(risk_gate, "reserve", lambda *a, **k: None),
+            mock.patch.object(single_writer, "check",
+                              lambda **k: (True, "ALLOW_SHADOW", "")),
+            mock.patch.object(liveness, "beat", lambda *a, **k: None),
+        ]
+        for pt in patches:
+            pt.start(); self.addCleanup(pt.stop)
+        order_ledger.install()
+        client = TradingClient.__new__(TradingClient)
+        req = NS(symbol="ADBE", qty=44, side="buy", limit_price=210.35, client_order_id=None)
+        with pod_ledger.attributing("pod_fe"):
+            client.submit_order(req)
+        self.assertEqual(len(sent), 1)
+        book = json.loads(alloc.read_text()).get("attribution", {})
+        self.assertEqual(book.get("ADBE", {}).get("pod"), "pod_fe")
+
+
+class TestBoardMeetingUsesFEStop(unittest.TestCase):
+    """F16 (2026-12-27): board_meeting judged every holding against -7%."""
+
+    def test_fe_name_at_minus_8_is_not_a_breach_other_names_are(self):
+        import board_meeting
+        with mock.patch.object(H, "own_exits_symbols",
+                               lambda held, now=None: {s for s in held if s == "ADBE"}):
+            self.assertFalse(board_meeting._stop_breached(
+                {"ticker": "ADBE", "pnl_pct": -8.0, "qty": 44}))
+            self.assertTrue(board_meeting._stop_breached(
+                {"ticker": "ADBE", "pnl_pct": -26.0, "qty": 44}))
+            self.assertTrue(board_meeting._stop_breached(
+                {"ticker": "MAR", "pnl_pct": -8.0, "qty": 10}))
+
+    def test_without_qty_or_on_error_it_keeps_minus_7(self):
+        import board_meeting
+        with mock.patch.object(H, "own_exits_symbols", lambda held, now=None: set(held)):
+            self.assertTrue(board_meeting._stop_breached({"ticker": "ADBE", "pnl_pct": -8.0}))
+        with mock.patch.object(H, "own_exits_symbols", side_effect=OSError("disk")):
+            self.assertTrue(board_meeting._stop_breached(
+                {"ticker": "ADBE", "pnl_pct": -8.0, "qty": 44}))
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=1)

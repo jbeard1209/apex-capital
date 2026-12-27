@@ -222,6 +222,9 @@ def compute_performance_metrics(account: dict,
         worst_position = {
             "ticker": worst["ticker"],
             "pnl_pct": float(worst["unrealized_pct"]),
+            # qty lets board_meeting ask fe_holdings whether this is a First
+            # Eagle holding on FE's own 25% stop (F16, 2026-12-27).
+            "qty": float(worst["qty"]) if "qty" in worst.index else None,
         }
         best_position = {
             "ticker": best["ticker"],

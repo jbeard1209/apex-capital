@@ -345,10 +345,32 @@ def _build_anonymous_briefing(reports: dict) -> dict:
 STOP_LOSS_BREACH_PCT = -7.0
 
 
-def _stop_breached(worst: dict) -> bool:
-    """Is the worst holding actually past the -7% stop?"""
+def _stop_pct_for(worst: dict) -> float:
+    """The stop that applies to this holding, in percent (negative).
+
+    F16 (2026-12-27): First Eagle holdings sell only on FE's own rules (25%
+    stop + thesis breaks; Jack, 2026-12-26 19:12Z). This judged every holding
+    against -7%, so an FE stock at -8% drew a board SELL proposal. Same rule
+    as every other exit path: fe_holdings decides, and anything it can't
+    verify (no qty, unreadable ledger, stale heartbeat) keeps -7%."""
     try:
-        return bool(worst) and float(worst.get("pnl_pct", 0) or 0) < STOP_LOSS_BREACH_PCT
+        qty = worst.get("qty")
+        if qty is not None:
+            import fe_holdings
+            stop, _ = fe_holdings.limits_for(
+                worst.get("ticker", ""),
+                fe_holdings.own_exits_symbols({str(worst.get("ticker", "")).upper(): float(qty)}))
+            if stop:
+                return -100.0 * float(stop)
+    except Exception:
+        pass
+    return STOP_LOSS_BREACH_PCT
+
+
+def _stop_breached(worst: dict) -> bool:
+    """Is the worst holding actually past its stop (-7%, or FE's own)?"""
+    try:
+        return bool(worst) and float(worst.get("pnl_pct", 0) or 0) < _stop_pct_for(worst)
     except (TypeError, ValueError):
         return False
 

@@ -58,6 +58,31 @@ def _pipeline_run_agents() -> dict:
 
 _PIPELINE_RUN_AGENTS = _pipeline_run_agents()
 
+
+def _first_eagle_agents() -> frozenset:
+    """Classes fe_pipeline loads (agent_roster's own derivation, not a list).
+
+    H6 (2026-12-26): these ran here too and their picks reached the Manager
+    ("approved via Agent fe_familybusiness" in July) and were booked as R&D, a
+    second First Eagle buying path beside its own trial-and-executor path.
+    (Those module names are kept out of this file: wiring_audit reads a name
+    here as "reachable from main.py" and would call the unscheduled executor
+    scheduled.)
+    First Eagle buys only through that path now, so its agents run only in
+    fe_pipeline. Fails CLOSED for them: if the derivation breaks, any class
+    whose file is agents/cos_fe_* is still treated as First Eagle's."""
+    try:
+        from agent_roster import dynamic_agent_registries
+        return frozenset(c for c, stem in dynamic_agent_registries().items()
+                         if stem == "fe_pipeline")
+    except Exception as exc:                      # pragma: no cover
+        logger.warning(f"  Could not derive First Eagle agents ({exc}); "
+                       f"skipping agents/cos_fe_* by file name")
+        return frozenset()
+
+
+_FE_AGENTS = _first_eagle_agents()
+
 # ── Suppress yfinance's noisy internal logging ────────────────────────────────
 # yfinance logs individual ticker download failures as ERROR/WARNING to the root
 # logger, which inflates our pipeline error counts (CIT flags 5000+ "errors").
@@ -554,6 +579,11 @@ class ResearchTeamCoordinator:
                         class_name = entry["class_name"]
                         if not os.path.exists(fpath):
                             skipped[class_name] = "source file missing"
+                            continue
+                        if (class_name in _FE_AGENTS
+                                or os.path.basename(fpath).startswith("cos_fe_")):
+                            skipped[class_name] = ("First Eagle agent: runs in First Eagle's "
+                                                   "own pipeline, which buys separately (H6)")
                             continue
                         spec   = importlib.util.spec_from_file_location(class_name, fpath)
                         module = importlib.util.module_from_spec(spec)
