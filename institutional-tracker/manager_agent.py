@@ -1043,6 +1043,12 @@ def _declared_team_for(decision: dict):
     # The order record names only what the source says.
     if "review" in source:
         return "manager_review"
+    # H7 (2026-12-27): main.py's 13F block-purchase rule sends
+    # source_agent="SignalEngine_13F", which names no team, so its orders were
+    # recorded as unattributed and land in the scoreboard's Unknown row. It is
+    # a rule, not a team (like the SH hedge): its own book.
+    if "signalengine" in source or "13f" in source:
+        return "signal_13f"
     pod = _resolve_pod_id(decision)
     known = (("ml" in source and pod == "pod2_ml")
              or ("pod3" in source and pod == "pod3_macro")

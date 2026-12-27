@@ -78,7 +78,7 @@ FE_TEAMS = frozenset({"pod_fe", "fe", "first eagle", "first_eagle"})
 # and therefore to the broker. Unknown is a row of its own, never folded into a
 # team: a lot nobody can trace is shown as unknown, not guessed.
 TEAM_ROWS = ("Macro/ETF", "R&D", "ML", "FI", "First Eagle", "Manager's own picks",
-             "SH hedge", "Momentum shorts", "Board", "Unknown")
+             "SH hedge", "Momentum shorts", "13F rule", "Board", "Unknown")
 UNKNOWN = "Unknown"
 # order_ledger "team" values (pod_ledger.attributing) -> row. Writers on main:
 # main.py/pod_ledger pod3_macro, fi_executor fi, fe_executor pod_fe, manager_agent
@@ -89,6 +89,7 @@ UNKNOWN = "Unknown"
 LEDGER_TEAM_ROWS = {"pod3_macro": "Macro/ETF", "pod1_rd": "R&D", "pod2_ml": "ML",
                     "fi": "FI", "hedge": "SH hedge", "board": "Board",
                     "manager_review": "Manager's own picks",
+                    "signal_13f": "13F rule",          # H7: main.py 13F block buys
                     **{t: "First Eagle" for t in FE_TEAMS}}
 TEAM_PREFIX = "team:"     # history CSV "book" value for a team row
 TEAM_HISTORY_PATH = BASE / "trade_team_history.json"   # tracked, deployed (not data/)

@@ -22646,7 +22646,7 @@ class TestEveryOrderRecordsTheTeamThatChoseIt(unittest.TestCase):
 
     def test_an_unknown_source_is_unattributed_not_rd(self):
         """H4: every unknown source_agent fell through to pod1_rd."""
-        self.assertIsNone(self._run(self._decision(source_agent="SignalEngine_13F_x")))
+        self.assertIsNone(self._run(self._decision(source_agent="SomeNewAgent_x")))
         self.assertEqual(self._run(self._decision(source_agent="ML_LongTerm")), "pod2_ml")
         self.assertEqual(self._run(self._decision(source_agent="pod3_macro_director")),
                          "pod3_macro")
@@ -35558,11 +35558,14 @@ class TestHedgeExemptionOutcomeTracking(unittest.TestCase):
 
         out = self.heo.grade_outcomes(snap=snap)
         self.assertEqual(1, out["graded"])
-        self.assertEqual(1, out["worked"])
+        # H9 (2026-12-27): this used to assert WORKED because the BOOK's beta
+        # fell (0.50 -> 0.30) after the hedge was gone. A hedge that is off the
+        # book reduces nothing; the fall was the SPY sale. Lost money -> FAILED.
+        self.assertEqual(1, out["failed"])
         rows = json.loads(self.heo.OUTCOMES_PATH.read_text())
-        self.assertEqual("WORKED", rows[0]["status"])
+        self.assertEqual("FAILED", rows[0]["status"])
         self.assertIsNotNone(rows[0]["ts_close"])
-        # SH BUY at 45, closed at 40 → −$500 P&L; still WORKED because beta shrank.
+        # SH BUY at 45, closed at 40 → −$500 P&L.
         self.assertAlmostEqual(-500.0, rows[0]["pnl_usd"], places=1)
 
     def test_failed_verdict_needs_both_flat_beta_and_loss(self):
@@ -35595,10 +35598,10 @@ class TestHedgeExemptionOutcomeTracking(unittest.TestCase):
         rows = []
         # 6 FAILED and 4 WORKED → 60% failure rate, > 40% threshold.
         for i in range(6):
-            rows.append({"id": f"f{i}", "status": "FAILED",
+            rows.append({"id": f"f{i}", "status": "FAILED", "grade_rule": "v2",
                          "ts_close": (now - timedelta(days=10 - i)).isoformat()})
         for i in range(4):
-            rows.append({"id": f"w{i}", "status": "WORKED",
+            rows.append({"id": f"w{i}", "status": "WORKED", "grade_rule": "v2",
                          "ts_close": (now - timedelta(days=1)).isoformat()})
         self.heo.OUTCOMES_PATH.write_text(json.dumps(rows))
         self.assertTrue(self.heo.is_enabled(), "state should default enabled")
@@ -35613,7 +35616,7 @@ class TestHedgeExemptionOutcomeTracking(unittest.TestCase):
     def test_auto_disable_does_not_fire_on_small_sample(self):
         """Three failures in three uses is bad luck, not a pattern."""
         now = datetime.now(timezone.utc)
-        rows = [{"id": f"f{i}", "status": "FAILED",
+        rows = [{"id": f"f{i}", "status": "FAILED", "grade_rule": "v2",
                  "ts_close": (now - timedelta(days=1)).isoformat()}
                 for i in range(3)]
         self.heo.OUTCOMES_PATH.write_text(json.dumps(rows))
@@ -42536,30 +42539,6 @@ class TestAStopLossBreachEmailIsUrgent(unittest.TestCase):
         src = (Path(__file__).parent / "reconciliation_check.py").read_text()
         self.assertIn("subject = critical_alert_subject(flags)", src)
 
-if __name__ == "__main__":
-    os.chdir(Path(__file__).parent)  # ensure relative paths resolve correctly
-    # Load EVERY TestCase in this module.
-    #
-    # This used to be a hand-maintained list of 34 addTests() calls, and on
-    # 2026-08-01 it did exactly what the firm's oldest bug class always does: a
-    # new test class was written, imported cleanly, passed when run directly —
-    # and never ran in the suite, because nobody added the line. The count stayed
-    # at 273 through two full green runs. A test that is not registered does not
-    # fail; it is silently absent, which is worse than a failing test because it
-    # reads as coverage. Same shape as a producer whose consumer does not exist.
-    #
-    # loadTestsFromModule cannot drop a class, so the registration step that
-    # could be forgotten no longer exists.
-    loader = unittest.TestLoader()
-    suite = loader.loadTestsFromModule(sys.modules[__name__])
-    n_classes = len({type(t).__name__ for t in suite._tests for t in t})
-    print("Discovered %d test class(es) in %s\n" % (n_classes, Path(__file__).name),
-          file=sys.stderr)
-    runner = unittest.TextTestRunner(verbosity=2)
-    result = runner.run(suite)
-    sys.exit(0 if result.wasSuccessful() else 1)
-
-
 class TestRDBreadthReadsTheScoresItWasGiven(unittest.TestCase):
     """F18 (2026-12-26): the R&D ML snapshot read each assignment's
     ``score_data``, but ``scan_and_assign`` stores the score under
@@ -42945,3 +42924,237 @@ class TestRDBreadthCountsEverySector(unittest.TestCase):
         _, breadth, regime = rtl.sector_breadth(rows)
         self.assertEqual(breadth, 0.4)
         self.assertEqual(regime, 0)
+
+
+class TestRDHistoryHasOneWriterAndBadRowsAreSkipped(unittest.TestCase):
+    """D16 + open half of F21 (2026-12-27). Measured: every rd_team_leader row
+    in rd_ml_history before 2026-12-26 had all-zero sector scores (Mac 264/419,
+    VM 238/239), and the VM file also held 261 ml_rd_bridge_agent rows with a
+    different breadth definition under the same names; the trainer kept the
+    last row per date, so its label flipped between writers."""
+
+    def _leader(self, scores, n=16, **kw):
+        row = {"date": "2026-12-20", "rd_macro_regime": kw.get("regime", 1),
+               "sector_scores": [{"sector": "S%d" % i, "score": scores, "rsi": 50 if scores == 0 else 60,
+                                  "ret_1m": 0 if scores == 0 else 1.5} for i in range(n)]}
+        row.update({k: v for k, v in kw.items() if k != "regime"})
+        return row
+
+    def test_zeroed_assigned_only_and_bridge_rows_are_not_usable(self):
+        from rd_history import rd_history_row_usable as ok, BREADTH_DEF
+        self.assertFalse(ok(self._leader(0)), "F18 zero signature")
+        self.assertFalse(ok(self._leader(9, n=8)), "F21: only the 8 assigned sectors")
+        self.assertFalse(ok(self._leader(9, source="rd_ml_bridge_agent")), "second writer")
+        self.assertFalse(ok({"date": "2026-07-03", "rd_macro_regime": -1}), "no sector scores")
+        self.assertTrue(ok(self._leader(9)))
+        self.assertTrue(ok(self._leader(9, n=8, breadth_def=BREADTH_DEF)))
+
+    def test_the_regime_trainer_reads_only_usable_rows(self):
+        import ml_regime_trainer as T
+        rows = [self._leader(9, regime=1),
+                dict(self._leader(9, regime=-1, source="rd_ml_bridge_agent")),
+                dict(self._leader(0, regime=-1), date="2026-12-21")]
+        tmp = Path(tempfile.mkdtemp()) / "rd_ml_history.json"
+        tmp.write_text(json.dumps(rows))
+        with patch.object(T, "RD_ML_HISTORY_PATH", tmp):
+            self.assertEqual(T._load_regime_by_date(), {"2026-12-20": 1})
+
+    def test_the_signal_extractor_ignores_bad_rows(self):
+        from predictive_model import rd_signal_extractor as X
+        rows = [dict(self._leader(9, regime=1), rd_sector_breadth=0.7),
+                dict(self._leader(0, regime=-1), rd_sector_breadth=0.0, date="2026-12-21")]
+        d = Path(tempfile.mkdtemp())
+        (d / "rd_ml_history.json").write_text(json.dumps(rows))
+        with patch.object(X, "DATA_DIR", d):
+            self.assertEqual(X.get_rd_signals_at_date("2026-12-21")["rd_macro_regime"], 1)
+
+    def test_the_bridge_no_longer_writes_rd_ml_history(self):
+        src = (Path(__file__).parent / "ml_rd_bridge_agent.py").read_text()
+        self.assertNotIn("_update_history(", src)
+        self.assertNotIn('"rd_ml_history.json"', src)
+
+    def test_rd_team_leader_stamps_its_breadth_definition(self):
+        src = (Path(__file__).parent / "rd_team_leader.py").read_text()
+        self.assertIn('"breadth_def":', src)
+
+
+class TestHedgeGradingMeasuresTheHedge(unittest.TestCase):
+    """H9 (2026-12-27). On the VM, 4 SH buys were graded WORKED with P&L
+    -$184..-$247. Two bugs: the stored side "OrderSide.BUY" failed the
+    BUY test, so every P&L had the wrong sign (they made money); and
+    "beta shrank" compared the whole book at grading with the book at open,
+    crediting a hedge sold weeks earlier with everything that changed since."""
+
+    def setUp(self):
+        import hedge_exemption_outcomes as heo
+        self.heo = heo
+        self.tmp = Path(tempfile.mkdtemp())
+        for attr, name in (("OUTCOMES_PATH", "o.json"), ("STATE_PATH", "s.json")):
+            p = patch.object(heo, attr, self.tmp / name); p.start(); self.addCleanup(p.stop)
+
+    def _row(self, side="OrderSide.BUY", days=3):
+        return {"id": "hedge-outcome-SH-x", "status": "OPEN", "symbol": "SH",
+                "side": side, "qty": 100.0, "price": 30.0, "pre_net_beta": 0.8,
+                "ts_open": (datetime.now(timezone.utc) - timedelta(days=days)).isoformat()}
+
+    def _grade(self, row, snap, quote=33.0, beta=None):
+        self.heo.OUTCOMES_PATH.write_text(json.dumps([row]))
+        import risk_gate as rg
+        with patch.object(rg, "_quote", lambda s: quote), \
+             patch.object(self.heo, "_pre_net_beta", beta or (lambda s: 0.1)):
+            self.heo.grade_outcomes(snap=snap)
+        return json.loads(self.heo.OUTCOMES_PATH.read_text())[0]
+
+    def test_an_enum_buy_side_is_a_buy(self):
+        r = self._grade(self._row(), {"portfolio_value": 1e5, "cash": 1e4, "positions": {}})
+        self.assertAlmostEqual(r["pnl_usd"], 300.0)   # bought 30, now 33, long
+
+    def test_a_hedge_sold_before_grading_gets_no_beta_credit(self):
+        r = self._grade(self._row(), {"portfolio_value": 1e5, "cash": 1e4, "positions": {}},
+                        quote=27.0)
+        self.assertEqual(r["status"], "FAILED", r.get("verdict_reason"))
+        self.assertEqual(r["grade_rule"], self.heo.GRADE_RULE)
+
+    def test_a_held_hedge_is_judged_with_and_without_it(self):
+        snap = {"portfolio_value": 1e5, "cash": 1e4,
+                "positions": {"SPY": {"qty": 100, "price": 500}, "SH": {"qty": 100, "price": 27.0}}}
+        beta = lambda s: 0.2 if "SH" in s["positions"] else 0.5
+        r = self._grade(self._row(days=20), snap, beta=beta)
+        self.assertEqual(r["status"], "WORKED")
+        self.assertEqual(r["close_net_beta_without_hedge"], 0.5)
+
+    def test_old_rule_rows_do_not_feed_the_kill_switch(self):
+        now = datetime.now(timezone.utc).isoformat()
+        rows = [{"id": "w%d" % i, "status": "WORKED", "ts_close": now, "side": "OrderSide.BUY",
+                 "price": 32.0, "close_price": 33.0, "qty": 100, "pnl_usd": -100.0}
+                for i in range(6)]
+        self.heo.OUTCOMES_PATH.write_text(json.dumps(rows))
+        s = self.heo.summary()
+        self.assertEqual((s["worked"], s["legacy_graded_ignored"]), (0, 6))
+        self.assertEqual(self.heo.legacy_report()[0]["pnl_usd_sign_fixed"], 100.0)
+        self.assertFalse(self.heo.maybe_auto_tighten()["acted"])
+
+    def test_record_use_stores_a_plain_side(self):
+        self.heo.record_use("SH", "OrderSide.BUY", 10, 30.0,
+                            {"portfolio_value": 1e5, "cash": 1e4, "positions": {}}, "r")
+        self.assertEqual(json.loads(self.heo.OUTCOMES_PATH.read_text())[0]["side"], "BUY")
+
+
+class TestEdgarToneReadsTheCompanysOwn8K(unittest.TestCase):
+    """G10 (2026-12-27): "No 8-K data" for all 30 tickers every night. EDGAR
+    full-text search matched other companies' filings, ignored the date window
+    and rebuilt the accession from "acc:file.htm" (always 404). And "miss"
+    matched inside "Commission", so a filing with no signal scored -1.00."""
+
+    RECENT = {"form": ["10-Q", "8-K", "8-K", "8-K"],
+              "filingDate": ["2026-12-20", "2026-12-18", "2026-12-10", "2026-09-01"],
+              "accessionNumber": ["a", "0000320193-26-000024", "0001-26-1", "old"],
+              "primaryDocument": ["q.htm", "aapl-8k.htm", "x.htm", "o.htm"],
+              "items": ["", "8.01", "2.02,9.01", "2.02"]}
+
+    def test_the_earnings_8k_in_the_window_is_chosen(self):
+        import edgar_transcript_agent as E
+        f = E.pick_8k(self.RECENT, "2026-11-27")
+        self.assertEqual(f["acc"], "0001-26-1")
+        self.assertIsNone(E.pick_8k(self.RECENT, "2026-12-25"))
+
+    def test_the_press_release_exhibit_is_read(self):
+        import edgar_transcript_agent as E
+        names = ["0000320193-26-000024-index.html", "0000320193-26-000024.txt",
+                 "aapl-8k.htm", "a8-kex991q4.htm", "R1.htm"]
+        self.assertEqual(E.pick_document(names, "aapl-8k.htm"), "a8-kex991q4.htm")
+        self.assertEqual(E.pick_document(["aapl-8k.htm"], "aapl-8k.htm"), "aapl-8k.htm")
+
+    def test_fetch_follows_submissions_then_the_filing_directory(self):
+        import edgar_transcript_agent as E
+        urls = []
+
+        class R:
+            def __init__(self, code, js=None, text=""):
+                self.status_code, self._js, self.text = code, js, text
+            def json(self):
+                return self._js
+
+        def fake_get(url, timeout=15):
+            urls.append(url)
+            if "submissions" in url:
+                recent = dict(self.RECENT, filingDate=[datetime.now(timezone.utc).strftime("%Y-%m-%d")] * 4)
+                return R(200, {"filings": {"recent": recent}})
+            if url.endswith("index.json"):
+                return R(200, {"directory": {"item": [{"name": "ex99-1.htm"}]}})
+            return R(200, text="<p>Revenue exceeded guidance; record quarter.</p>")
+        tmp = Path(tempfile.mkdtemp())
+        with patch.object(E, "_get", fake_get), patch.object(E, "get_cik", lambda t: "0000000001"), \
+             patch.object(E, "TONE_CACHE", str(tmp / "c.json")):
+            r = E.analyze_ticker("ZZZ")
+        self.assertEqual(r["status"], "ok")
+        self.assertGreater(r["mgmt_tone_score"], 0)
+        self.assertTrue(urls[0].startswith("https://data.sec.gov/submissions/CIK0000000001"))
+        self.assertTrue(urls[-1].endswith("/ex99-1.htm"), urls)
+
+    def test_commission_is_not_a_miss(self):
+        import edgar_transcript_agent as E
+        self.assertEqual(E.score_text("Securities and Exchange Commission Form 8-K"), 0.0)
+
+    def test_a_run_where_every_fetch_failed_is_degraded(self):
+        import edgar_transcript_agent as E
+        tmp = Path(tempfile.mkdtemp())
+        with patch.object(E, "fetch_recent_8k_text",
+                          lambda t, d=30: E._last_status.__setitem__(t, E.FETCH_FAILED)), \
+             patch.object(E, "DATA_DIR", str(tmp)), patch.object(E, "TONE_SIGNALS", str(tmp / "t.json")), \
+             patch.object(E.time, "sleep", lambda s: None):
+            out = E.run_edgar_transcript_analysis(["AAA", "BBB"])
+        self.assertTrue(out["degraded"])
+
+
+class TestThe13FRuleHasItsOwnBook(unittest.TestCase):
+    """H7 (2026-12-27): main.py's 13F buys carry source_agent
+    "SignalEngine_13F", which maps to no team, so they would land in Unknown."""
+
+    def test_13f_orders_declare_their_own_book_and_the_scoreboard_has_a_row(self):
+        import manager_agent as M, scoreboard as sb
+        d = {"source_agent": "SignalEngine_13F", "manager_action": "BUY_NEW", "ticker": "X"}
+        with patch.object(M, "_POD_LEDGER_AVAILABLE", False):
+            self.assertEqual(M._declared_team_for(d), "signal_13f")
+        self.assertEqual(sb.LEDGER_TEAM_ROWS["signal_13f"], "13F rule")
+        self.assertIn("13F rule", sb.TEAM_ROWS)
+        self.assertEqual(M._resolve_pod_id(d), "pod1_rd", "budget pod unchanged")
+
+
+class TestEveryTestClassIsDefinedBeforeTheSuiteRuns(unittest.TestCase):
+    """The __main__ block runs loadTestsFromModule at the point Python reaches
+    it, so a class written BELOW it does not exist yet and never runs when the
+    file is run as a script (slow_gate, the Mac/VM full-suite runs). Found
+    2026-12-27: 7 classes (F18, F19, G2, G3, G9, PR 151 scorecard, F21) had
+    been appended after it and had never run in a full-suite run."""
+
+    def test_the_main_block_is_the_last_statement(self):
+        import ast
+        tree = ast.parse(Path(__file__).read_text())
+        last = tree.body[-1]
+        self.assertIsInstance(last, ast.If, "the __main__ block must be last")
+        self.assertIn("__main__", ast.unparse(last.test))
+
+
+if __name__ == "__main__":
+    os.chdir(Path(__file__).parent)  # ensure relative paths resolve correctly
+    # Load EVERY TestCase in this module.
+    #
+    # This used to be a hand-maintained list of 34 addTests() calls, and on
+    # 2026-08-01 it did exactly what the firm's oldest bug class always does: a
+    # new test class was written, imported cleanly, passed when run directly —
+    # and never ran in the suite, because nobody added the line. The count stayed
+    # at 273 through two full green runs. A test that is not registered does not
+    # fail; it is silently absent, which is worse than a failing test because it
+    # reads as coverage. Same shape as a producer whose consumer does not exist.
+    #
+    # loadTestsFromModule cannot drop a class, so the registration step that
+    # could be forgotten no longer exists.
+    loader = unittest.TestLoader()
+    suite = loader.loadTestsFromModule(sys.modules[__name__])
+    n_classes = len({type(t).__name__ for t in suite._tests for t in t})
+    print("Discovered %d test class(es) in %s\n" % (n_classes, Path(__file__).name),
+          file=sys.stderr)
+    runner = unittest.TextTestRunner(verbosity=2)
+    result = runner.run(suite)
+    sys.exit(0 if result.wasSuccessful() else 1)

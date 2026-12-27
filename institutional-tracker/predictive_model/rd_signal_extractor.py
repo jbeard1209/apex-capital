@@ -118,6 +118,11 @@ def get_rd_signals_at_date(target_date) -> dict:
         import pandas as pd
         with open(history_path) as f:
             history = json.load(f)
+        # D16/F21 (2026-12-27): zeroed or other-definition rows are not R&D state.
+        import sys as _sys
+        _sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+        from rd_history import usable_rows
+        history = usable_rows(history)
         if not history:
             return dict(_DEFAULTS)
         target_ts = pd.Timestamp(target_date)

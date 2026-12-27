@@ -18,7 +18,9 @@ equity). A watchdog closes each row when the position closes — or after
 `_MAX_DAYS_OPEN` — and grades it against two questions the exemption is meant
 to answer:
 
-    (a) did net beta actually fall?
+    (a) is the hedge, while on the book, pulling net beta toward flat?
+        (book beta with it vs without it, at grading; a hedge already sold
+        gets no credit — H9, 2026-12-27, see _classify)
     (b) did the hedge lose money?
 
 A hedge that lost money but shrank net beta still counts as WORKED — the
@@ -156,6 +158,28 @@ def _finite(x) -> Optional[float]:
     return v if math.isfinite(v) else None
 
 
+GRADE_RULE = "v2"   # H9 (2026-12-27); rows graded before carry no grade_rule
+
+
+def _side_sign(side) -> float:
+    """+1 for a buy/long hedge, -1 for a sell/short one.
+
+    H9 (2026-12-27): the risk gate passes alpaca's enum, so the stored side is
+    "OrderSide.BUY". The old test `side.upper() in ("BUY", "LONG")` was False
+    for it, so every SH buy was scored as a short and every P&L had the wrong
+    sign: the 4 Sep-Oct SH buys that made ~$816 were recorded as losing it.
+    """
+    s = str(side or "").strip().upper().split(".")[-1]
+    return 1.0 if s in ("BUY", "LONG") else -1.0
+
+
+def _without(snap: dict, symbol: str) -> dict:
+    """The same snap with `symbol` taken off the book (cash unchanged)."""
+    pos = {k: v for k, v in ((snap or {}).get("positions") or {}).items()
+           if str(k).upper() != symbol}
+    return {**(snap or {}), "positions": pos}
+
+
 def _pre_net_beta(snap: dict) -> Optional[float]:
     """Beta-weighted net exposure the exemption is meant to reduce.
 
@@ -199,7 +223,8 @@ def record_use(symbol, side, qty, price, snap, reason) -> Optional[str]:
             "id": oid,
             "ts_open": now.isoformat(),
             "symbol": sym,
-            "side": str(side),
+            "side": "BUY" if _side_sign(side) > 0 else "SELL",
+            "side_raw": str(side),
             "qty": float(_finite(qty) or 0.0),
             "price": _finite(price),
             "pre_net_beta": pre_beta,
@@ -288,56 +313,60 @@ def _classify(row: dict, snap: Optional[dict]) -> tuple:
     qty = _finite(row.get("qty"))
     pnl_usd = None
     if all(v is not None for v in (close_price, open_price, qty)):
-        # Sign follows the side: a BUY hedge held long profits when price rises;
-        # a SELL/short hedge profits when price falls.
-        side = str(row.get("side", "")).upper()
-        direction = 1.0 if side in ("BUY", "LONG") else -1.0
-        pnl_usd = direction * (close_price - open_price) * abs(qty)
+        pnl_usd = _side_sign(row.get("side")) * (close_price - open_price) * abs(qty)
+
+    # H9 (2026-12-27): the hedge's OWN effect on beta, not the book's drift.
+    # This compared |book beta at grading| with |book beta at open|. A hedge
+    # sold the same day (the SH rule's usual pattern) is not on the book at
+    # grading, so the change was every other trade since; the four Sep-Oct
+    # rows were graded seven weeks late (grader broken Nov 15) and credited
+    # with a fall from 0.87 to 0.09 they had nothing to do with. Now: if the
+    # hedge is still held, compare the book with and without it; if it is
+    # gone, it reduces nothing and gets no beta credit.
+    hedge_reduced = None
+    beta_without = None
+    if still_held:
+        beta_without = _pre_net_beta(_without(snap, sym))
+        if close_beta is not None and beta_without is not None:
+            hedge_reduced = abs(close_beta) < abs(beta_without) - 1e-6
 
     close_fields = {
         "ts_close": now.isoformat(),
         "close_price": close_price,
         "close_net_beta": close_beta,
+        "close_net_beta_without_hedge": beta_without,
+        "still_held_at_grade": bool(still_held),
         "close_cash_usd": cash,
         "pnl_usd": None if pnl_usd is None else round(pnl_usd, 2),
+        "grade_rule": GRADE_RULE,
     }
+    pnl_txt = "P&L unknown" if pnl_usd is None else f"P&L ${pnl_usd:,.0f}"
+    lost_money = pnl_usd is not None and pnl_usd < 0
 
-    pre_beta = _finite(row.get("pre_net_beta"))
-    if pre_beta is None or close_beta is None:
+    # WORKED: the hedge, still on the book, pulls |beta| toward flat. Risk
+    # reduction is the exemption's job, so this holds even at a loss (policy
+    # ratified 2026-09-04). FAILED: no measurable risk reduction AND a loss.
+    # Everything else is UNKNOWN, which the auto-disable does not count.
+    if hedge_reduced:
+        return ("WORKED",
+                f"hedge held: |net beta| {abs(close_beta):.3f} with it vs "
+                f"{abs(beta_without):.3f} without; {pnl_txt}",
+                close_fields)
+    if lost_money:
+        why = ("hedge closed before grading, so it reduced no risk then"
+               if not still_held else
+               "hedge held but did not lower |net beta|" if hedge_reduced is False else
+               "hedge held but its beta effect could not be measured")
+        return ("FAILED", f"{why}; lost ${abs(pnl_usd):,.0f}", close_fields)
+    if hedge_reduced is None and still_held:
         return ("UNKNOWN",
                 "beta coverage insufficient to grade risk reduction "
-                "(pre or post net beta could not be measured)",
-                close_fields)
-
-    # A hedge WORKED if its own presence pulled the book toward flat — |beta|
-    # today is less than |beta| at open — regardless of whether the hedge
-    # itself made money. Risk reduction is the exemption's job.
-    #
-    # It FAILED if net beta did not fall AND the hedge lost money. Both halves
-    # missing their targets is the case the Chairman needs to see.
-    #
-    # Everything else (beta unchanged with positive P&L, beta rose with
-    # positive P&L, etc.) is UNKNOWN — the exemption's premise did not hold
-    # but the trade did not cost anything, so grading it as a failure would
-    # over-count and grading it as a win would let a broken premise pass.
-    beta_shrank = abs(close_beta) < abs(pre_beta) - 1e-6
-    lost_money  = pnl_usd is not None and pnl_usd < 0
-    if beta_shrank:
-        return ("WORKED",
-                f"|net beta| fell from {abs(pre_beta):.3f} to "
-                f"{abs(close_beta):.3f}; P&L "
-                f"{'' if pnl_usd is None else f'${pnl_usd:,.0f}'}",
-                close_fields)
-    if lost_money and not beta_shrank:
-        return ("FAILED",
-                f"|net beta| did not fall ({abs(pre_beta):.3f} → "
-                f"{abs(close_beta):.3f}) and hedge lost "
-                f"${abs(pnl_usd):,.0f}",
+                f"(with/without hedge could not be measured); {pnl_txt}",
                 close_fields)
     return ("UNKNOWN",
-            f"|net beta| did not fall ({abs(pre_beta):.3f} → "
-            f"{abs(close_beta):.3f}) but the hedge did not lose money "
-            f"({'flat/positive P&L' if pnl_usd is not None else 'P&L unknown'})",
+            ("hedge closed before grading (no risk reduction to credit) "
+             if not still_held else "hedge did not lower |net beta| ")
+            + f"but did not lose money ({pnl_txt})",
             close_fields)
 
 
@@ -379,7 +408,14 @@ def summary(recent_n: int = 20) -> dict:
     failing, and a fair rolling sample is the honest reading of that.
     """
     rows = _load_outcomes()
-    graded = [r for r in rows if r.get("status") in ("WORKED", "FAILED", "UNKNOWN")]
+    # H9 (2026-12-27): rows graded before GRADE_RULE (no grade_rule) had the
+    # P&L sign inverted and credited book drift as risk reduction, so they are
+    # evidence of nothing either way. They stay on disk, are listed by
+    # legacy_report(), and never feed the auto-disable.
+    legacy = [r for r in rows if r.get("status") in ("WORKED", "FAILED", "UNKNOWN")
+              and r.get("grade_rule") != GRADE_RULE]
+    graded = [r for r in rows if r.get("status") in ("WORKED", "FAILED", "UNKNOWN")
+              and r.get("grade_rule") == GRADE_RULE]
     graded.sort(key=lambda r: r.get("ts_close") or "")
     tail = graded[-recent_n:] if recent_n and len(graded) > recent_n else graded
     worked  = sum(1 for r in tail if r["status"] == "WORKED")
@@ -394,9 +430,28 @@ def summary(recent_n: int = 20) -> dict:
         "unknown": unknown,
         "failure_rate": (failed / denom) if denom > 0 else None,
         "graded_total": len(graded),
+        "legacy_graded_ignored": len(legacy),
         "open_total": sum(1 for r in rows if r.get("status") == "OPEN"),
         "all_total": len(rows),
     }
+
+
+def legacy_report() -> list:
+    """Old-rule rows with their P&L recomputed with the right sign (read-only).
+
+    The quote-at-grading close price is kept as it was; for a hedge sold
+    before grading it is not the exit fill, so this is an estimate.
+    """
+    out = []
+    for r in _load_outcomes():
+        if r.get("grade_rule") == GRADE_RULE or r.get("status") == "OPEN":
+            continue
+        cp, op, q = (_finite(r.get(k)) for k in ("close_price", "price", "qty"))
+        fixed = (None if None in (cp, op, q)
+                 else round(_side_sign(r.get("side")) * (cp - op) * abs(q), 2))
+        out.append({"id": r.get("id"), "old_status": r.get("status"),
+                    "old_pnl_usd": r.get("pnl_usd"), "pnl_usd_sign_fixed": fixed})
+    return out
 
 
 def maybe_auto_tighten() -> dict:
@@ -476,6 +531,7 @@ def main() -> int:
     logging.basicConfig(level=logging.INFO, format="%(message)s")
     r = grade_outcomes()
     print(json.dumps({"grade": r, "summary": summary(),
+                      "legacy_rows_sign_fixed": legacy_report(),
                       "enabled": is_enabled()}, indent=2))
     if args.tighten:
         print(json.dumps({"auto_tighten": maybe_auto_tighten()}, indent=2))
