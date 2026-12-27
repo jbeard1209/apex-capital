@@ -569,5 +569,39 @@ class TestHandBuiltValueTravels(unittest.TestCase):
         self.assertEqual(t["model_value_per_share"], 298.0)
 
 
+class TestThesisMustHoldOnEntry(unittest.TestCase):
+    """B18 (2026-12-27): ADBE's write-up said BUY while its own "Shares
+    outstanding > 386M" kill criterion already fired (SEC count 389.2M), so
+    fe_executor --exits would sell on its first check after the buy. A thesis
+    whose sell trigger is already hit, or whose hand-built value is below the
+    price, is not a BUY."""
+
+    def _run(self, kc, mv=None):
+        th = {"date": "2026-12-27", "written_by": "x", "why_market_wrong": "w" * 210,
+              "evidence": "e", "what_proves_it_wrong": "p", "kill_criteria": kc}
+        if mv is not None:
+            th["model_value_per_share"] = mv
+        c = {"ticker": "ADBE", "sector": "fe_other", "price": 209.3, "upside": 0.87,
+             "metrics": {"Shares outstanding": 389.2e6}}
+        m = ft.Model(value_per_share=391.5)
+        with mock.patch.object(ft, "factset_confirm", return_value={"status": "CONTRARIAN"}), \
+             mock.patch.object(ft, "thesis_for", return_value=(th, "")):
+            ft.finalize([(c, m, None)], [], date(2026, 12, 27), {})
+        return c, m
+
+    def test_kill_already_hit_is_not_a_buy(self):
+        c, m = self._run([{"metric": "Shares outstanding", "op": ">", "value": 386e6, "why": "y"}])
+        self.assertEqual(c["verdict"], "PASS")
+        self.assertTrue(any("already" in n for n in m.notes))
+
+    def test_hand_built_value_below_price_is_not_a_buy(self):
+        c, m = self._run([{"metric": "Shares outstanding", "op": ">", "value": 400e6, "why": "y"}], mv=180.0)
+        self.assertEqual(c["verdict"], "PASS")
+
+    def test_intact_thesis_stays_a_buy(self):
+        c, m = self._run([{"metric": "Shares outstanding", "op": ">", "value": 389.5e6, "why": "y"}], mv=276.0)
+        self.assertEqual(c["verdict"], "BUY")
+
+
 if __name__ == "__main__":
     unittest.main()

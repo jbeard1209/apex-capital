@@ -1092,6 +1092,21 @@ def finalize(batch: list[tuple[dict, Model, Optional[Fact]]], ledger: list[dict]
                         m.notes.append(f"Hand-built model (the thesis): ${mv:,.2f} a share, "
                                        f"{mv / c['price'] - 1:+.0%} vs price. Quote this one; the "
                                        f"automatic value above is a screen, not the case.")
+                    # B18 (2026-12-27): ADBE got a BUY while its own "shares >
+                    # 386M" kill already fired (SEC count 389.2M), so the
+                    # executor's exit check would sell it right after buying.
+                    # The case must hold on the day we buy it.
+                    hits, _ = kill_hits(th.get("kill_criteria"), c)
+                    if hits:
+                        m.notes.append("Thesis already broken on entry: " + "; ".join(hits)
+                                       + ". Fix the case or its sell trigger before any buy.")
+                        c["verdict"] = "PASS"
+                        continue
+                    if c.get("model_value_per_share") and c["model_value_per_share"] <= c["price"]:
+                        m.notes.append("Hand-built value is at or below the price: no margin "
+                                       "of safety, so not a buy.")
+                        c["verdict"] = "PASS"
+                        continue
                     continue
                 m.notes.append(f"FactSet stage: {fs['status']}; {why_not}")
                 c["verdict"] = "PASS"
