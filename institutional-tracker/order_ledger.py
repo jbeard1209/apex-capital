@@ -240,13 +240,16 @@ def _team_for(symbol, is_exit: bool) -> tuple:
     """(team, basis) for an order record.
 
     declared      the code said which team chose the order (pod_ledger.attributing)
-    owner         an exit nobody declared: the team that owns the shares
-                  (pod_ledger.owner_of). Open-bugs H17, 2026-12-27: every VM
-                  order record since Dec 23 (15 broker stops, the ANET sale)
-                  was "unattributed", because exits are placed by whichever
-                  program saw the price, outside any `attributing` block.
+    owner         an exit nobody declared: the team that claimed the shares
+                  when it bought them (pod_ledger.owner_of; adoptions skipped)
+    traced / traced_mixed  no claim: the 12-26 trade trace's opening team
+                  (pod_ledger.traced_owner)
     owner_unknown an exit of shares no team is on record as owning
     undeclared    an entry nobody declared: a finding, kept visible
+
+    Open-bugs H17, 2026-12-27: every VM order record since Dec 23 (15 broker
+    stops, the ANET sale) was "unattributed", because exits are placed by
+    whichever program saw the price, outside any `attributing` block.
     """
     declared = _declared_team()
     if declared and declared != "unattributed":
@@ -256,9 +259,16 @@ def _team_for(symbol, is_exit: bool) -> tuple:
     try:
         import pod_ledger
         owner = pod_ledger.owner_of(symbol)
+        if owner:
+            return owner, "owner"
+        # No team claimed these shares when buying (or the claim was only an
+        # adoption): the 12-26 trade trace names who opened them.
+        traced, basis = pod_ledger.traced_owner(symbol)
+        if traced:
+            return traced, basis
     except Exception:
-        owner = None
-    return (owner, "owner") if owner else ("unattributed", "owner_unknown")
+        pass
+    return "unattributed", "owner_unknown"
 
 
 def record(order_id, client_order_id, symbol, side, qty, source="", is_exit=False):

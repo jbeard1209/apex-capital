@@ -90,6 +90,9 @@ LEDGER_TEAM_ROWS = {"pod3_macro": "Macro/ETF", "pod1_rd": "R&D", "pod2_ml": "ML"
                     "fi": "FI", "hedge": "SH hedge", "board": "Board",
                     "manager_review": "Manager's own picks",
                     "signal_13f": "13F rule",          # H7: main.py 13F block buys
+                    # H17: an undeclared exit of a short the trace says the
+                    # momentum-short rule opened (pod_ledger.TRACE_ROW_TEAM).
+                    "momentum_shorts": "Momentum shorts",
                     **{t: "First Eagle" for t in FE_TEAMS}}
 TEAM_PREFIX = "team:"     # history CSV "book" value for a team row
 TEAM_HISTORY_PATH = BASE / "trade_team_history.json"   # tracked, deployed (not data/)

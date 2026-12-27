@@ -43321,9 +43321,21 @@ class TestAnExitCarriesTheTeamThatOwnsTheShares(unittest.TestCase):
             "pods": {"pod3_macro": {"positions": {"XLP": {"qty": 10}}}},
             "attribution": {"ABBV": {"pod": "pod1_rd", "source": "manageragent"},
                             "ADBE": {"pod": "pod_fe", "source": "feexecutor"},
-                            "INTC": {"pod": "unattributed", "source": "main"}}}))
+                            "INTC": {"pod": "unattributed", "source": "main"},
+                            # The VM's real shape (probe3): 13 of 15 held
+                            # names are pod1_rd only by the default adoption.
+                            "CLX": {"pod": "pod1_rd", "source": "adopted (was manageragent)"},
+                            "TMO": {"pod": "pod1_rd", "source": "adopted (was manageragent)"}}}))
+        self.trace = d / "trace.json"
+        self.trace.write_text(json.dumps({"orders": {
+            "c1": ["Manager's own picks", "proven", "CLX", "2026-11-03"],
+            "i1": ["Momentum shorts", "likely", "INTC", "2026-12-01"],
+            "t1": ["R&D", "proven", "TMO", "2026-09-01"],
+            "t2": ["Manager's own picks", "proven", "TMO", "2026-10-01"],
+            "u1": ["Unknown", "unknown", "ZZZZ", "2026-10-01"]}}))
         for obj, name, val in ((OL, "LEDGER", self.led), (OL, "HISTORY", d / "h.jsonl"),
-                               (pod_ledger, "_ALLOCATIONS_PATH", self.alloc)):
+                               (pod_ledger, "_ALLOCATIONS_PATH", self.alloc),
+                               (pod_ledger, "TRADE_TRACE_PATH", self.trace)):
             p = patch.object(obj, name, val); p.start(); self.addCleanup(p.stop)
 
     def _row(self):
@@ -43348,9 +43360,39 @@ class TestAnExitCarriesTheTeamThatOwnsTheShares(unittest.TestCase):
                          (self._row()["team"], self._row()["team_basis"]))
 
     def test_an_exit_of_unowned_shares_says_owner_unknown(self):
-        self.OL.record("o2", "c", "INTC", "OrderSide.BUY", 5, is_exit=True)
+        self.OL.record("o2", "c", "ZZZZ", "OrderSide.SELL", 5, is_exit=True)
         self.assertEqual(("unattributed", "owner_unknown"),
                          (self._row()["team"], self._row()["team_basis"]))
+
+    def test_an_adoption_is_not_an_owner(self):
+        """probe3: a default adoption made CLX look like R&D's. The trace says
+        the Manager's own pick opened it."""
+        self.assertIsNone(self.PL.owner_of("CLX"))
+        self.OL.record("o5", "c", "CLX", "OrderSide.SELL", 3, is_exit=True)
+        self.assertEqual(("manager_review", "traced"),
+                         (self._row()["team"], self._row()["team_basis"]))
+
+    def test_an_adopted_pod_position_is_not_an_owner_either(self):
+        import json as _j
+        d = _j.loads(self.alloc.read_text())
+        d["pods"]["pod1_rd"] = {"positions": {"DLTR": {"qty": 4, "signal_source": "adopted:manageragent"}}}
+        self.alloc.write_text(_j.dumps(d))
+        self.assertIsNone(self.PL.owner_of("DLTR"))
+
+    def test_the_short_cover_is_the_momentum_short_rules(self):
+        self.OL.record("o6", "c", "INTC", "OrderSide.BUY", 5, is_exit=True)
+        self.assertEqual(("momentum_shorts", "traced"),
+                         (self._row()["team"], self._row()["team_basis"]))
+
+    def test_teams_that_disagree_in_the_trace_are_flagged_mixed(self):
+        self.assertEqual(("manager_review", "traced_mixed"), self.PL.traced_owner("TMO"))
+
+    def test_every_trace_row_round_trips_through_the_scoreboard(self):
+        import scoreboard
+        for row, team in self.PL.TRACE_ROW_TEAM.items():
+            self.assertEqual(row, scoreboard.LEDGER_TEAM_ROWS.get(team), team)
+        self.assertEqual(set(self.PL.TRACE_ROW_TEAM),
+                         set(scoreboard.TEAM_ROWS) - {"Unknown"})
 
     def test_an_undeclared_entry_is_not_handed_to_the_owner(self):
         """An undeclared ADD to an R&D name is not R&D's decision."""
@@ -43410,24 +43452,34 @@ class TestAnExitCarriesTheTeamThatOwnsTheShares(unittest.TestCase):
         row = self._submit("ABBV", "OrderSide.BUY", "ALLOW_WITHIN_LIMITS", "main")
         self.assertEqual(("unattributed", "undeclared"), (row["team"], row["team_basis"]))
 
-    def test_the_backfill_only_proposes_and_reads_the_trace_second(self):
-        """Old rows: a proposal, never a rewrite of the server's records."""
-        import tempfile, order_team_backfill as B
-        tr = Path(tempfile.mkdtemp()) / "t.json"
-        tr.write_text(json.dumps({"orders": {
-            "a": ["R&D", "proven", "ANET", "2026-10-01"],
-            "b": ["Unknown", "unknown", "ANET", "2026-11-01"]}}))
-        rows = [{"order_id": "1", "symbol": "ADBE", "side": "OrderSide.SELL", "team": "unattributed"},
-                {"order_id": "2", "symbol": "ANET", "side": "OrderSide.SELL", "team": "unattributed"},
-                {"order_id": "3", "symbol": "ZZZ", "side": "OrderSide.SELL", "team": "unattributed"},
-                {"order_id": "4", "symbol": "XLP", "side": "buy", "team": "pod3_macro"}]
-        out = B.propose(rows, owner_of={"ADBE": "pod_fe"}.get, trace_path=tr)
+    def test_the_backfill_reads_the_real_ledger_and_only_proposes(self):
+        """probe3 on the VM read order_history.jsonl (4 test rows) and missed
+        order_ledger.json (529 rows: 513 with no team, 16 unattributed)."""
+        import order_team_backfill as B
+        self.led.write_text(json.dumps([
+            {"order_id": "c1", "symbol": "CLX", "side": "buy", "ts": "2026-11-03"},
+            {"order_id": "s1", "symbol": "ADBE", "side": "OrderSide.SELL",
+             "team": "unattributed", "ts": "2026-12-24"},
+            {"order_id": "s2", "symbol": "CLX", "side": "OrderSide.SELL",
+             "team": "unattributed", "ts": "2026-12-24"},
+            {"order_id": "s3", "symbol": "ZZZZ", "side": "OrderSide.SELL",
+             "team": "unattributed", "ts": "2026-12-24"},
+            {"order_id": "x", "symbol": "XLP", "side": "buy", "team": "pod3_macro",
+             "ts": "2026-12-24"}]))
+        rows = B._rows(ledger=self.led, history=self.led.parent / "none.jsonl")
+        self.assertEqual(5, len(rows))
+        out = B.propose(rows, trace_path=self.trace)
         got = {p["order_id"]: (p["proposed_team"], p["basis"]) for p in out}
-        self.assertEqual({"1": ("pod_fe", "owner_now"), "2": ("pod1_rd", "trade_trace"),
-                          "3": ("unattributed", "none")}, got)
+        self.assertEqual({"c1": ("manager_review", "trace_order_id"),
+                          "s1": ("pod_fe", "owner_now"),
+                          "s2": ("manager_review", "traced"),
+                          "s3": ("unattributed", "none")}, got)
+        before = self.led.read_text()
+        B.propose(rows, trace_path=self.trace)
+        self.assertEqual(before, self.led.read_text())
         src = (Path(__file__).parent / "order_team_backfill.py").read_text()
         self.assertNotIn("write_text(", src)
-        self.assertNotIn('open(HISTORY, "a")', src)
+        self.assertNotIn('"a")', src)
 
     def test_every_owner_value_has_a_scoreboard_row(self):
         """The owner is a pod id; a pod id with no row lands in Unknown."""
