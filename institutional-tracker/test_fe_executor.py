@@ -279,6 +279,11 @@ class TestThroughTheRealChokePoint(Base):
         self.addCleanup(risk_gate.clear_reservations)
         p = mock.patch.object(order_ledger, "LEDGER", self.tmp / "ledger.json")
         p.start(); self.addCleanup(p.stop)
+        # HISTORY too: without it each run appended a KO 165 "feexecutor" BUY to
+        # the LIVE data/order_history.jsonl — two on the VM at 2026-12-27
+        # 03:55-03:56 UTC, from the nightly gate. Nothing reached the broker.
+        p = mock.patch.object(order_ledger, "HISTORY", self.tmp / "history.jsonl")
+        p.start(); self.addCleanup(p.stop)
         import pod_ledger
         p = mock.patch.object(pod_ledger, "claim", lambda *a, **k: None)
         p.start(); self.addCleanup(p.stop)
