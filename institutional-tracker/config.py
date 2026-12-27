@@ -81,6 +81,11 @@ BROKER_STOP_PCT        = 0.15
 # stop + thesis breaks) can win. EMPTY until Jack approves FE skipping the
 # account-wide stops (asked 2026-12-26, unanswered): every holding gets a stop.
 BROKER_STOP_EXEMPT_PODS = ()
+# First Eagle names (fe_holdings.own_exits_symbols) get their resting broker
+# stop here instead of at BROKER_STOP_PCT: Jack ruled 2026-12-26 19:12Z that FE
+# names use only FE's own exits (FE_HARD_STOP 25% + thesis breaks). Wider than
+# 25% so FE's own code sells first; this only acts if every host is down.
+BROKER_STOP_FE_BACKSTOP_PCT = 0.30
 TAKE_PROFIT_PCT        = 0.20         # 20% take profit per position
 MAX_OPEN_POSITIONS     = 20           # Max simultaneous open positions
                                       # TRIAL 2026-07-27 → review 2026-08-17: raised 15→20.

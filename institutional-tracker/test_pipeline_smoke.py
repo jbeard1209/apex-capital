@@ -41433,6 +41433,46 @@ class TestHeldStocksKeepAStopAtTheBroker(unittest.TestCase):
         self.assertEqual(rows["MSCI"]["action"], "cancel")
         self.assertEqual(rows["ABBV"]["action"], "place")
 
+    def test_a_first_eagle_name_gets_a_30pct_backstop_not_the_15pct_stop(self):
+        """2026-12-27: Jack ruled (12-26 19:12Z) that First Eagle names follow
+        only FE's own exits (25% hard stop + thesis breaks). A 15% broker stop
+        would sell them first. They keep a resting stop for a dead VM, at 30%,
+        wider than FE's own 25% so FE's code exits first."""
+        import broker_stops as B
+        rows = {r["symbol"]: r for r in B.plan(
+            [self._pos("MSCI", 10, 500.0, 510.0), self._pos("ABBV", 21, 200.0, 210.0)],
+            [self._order("MSCI", 10, 425.0)], 0.15, backstop={"MSCI"}, backstop_pct=0.30)}
+        self.assertEqual((rows["MSCI"]["action"], rows["MSCI"]["stop_price"]), ("replace", 350.0))
+        self.assertIn("First Eagle", rows["MSCI"]["reason"])
+        self.assertEqual(rows["ABBV"]["stop_price"], 170.0)
+
+    def test_refresh_asks_fe_holdings_which_names_are_first_eagles(self):
+        import broker_stops as B, fe_holdings
+        c = MagicMock()
+        c.get_all_positions.return_value = [self._pos("MSCI", 10, 500.0, 510.0),
+                                            self._pos("ABBV", 21, 200.0, 210.0)]
+        c.get_orders.return_value = []
+        seen = {}
+        def own(held_qty=None, now=None):
+            seen.update(held_qty or {})
+            return {"MSCI"}
+        with patch.object(fe_holdings, "own_exits_symbols", side_effect=own):
+            rows = {r["symbol"]: r for r in B.refresh(c, apply=False)}
+        self.assertEqual(seen, {"MSCI": 10.0, "ABBV": 21.0})
+        self.assertEqual(rows["MSCI"]["stop_price"], 350.0)
+        self.assertEqual(rows["ABBV"]["stop_price"], 170.0)
+        c.submit_order.assert_not_called()
+
+    def test_a_broken_fe_check_leaves_every_name_on_the_15pct_stop(self):
+        import broker_stops as B, fe_holdings
+        with patch.object(fe_holdings, "own_exits_symbols", side_effect=RuntimeError("x")):
+            self.assertEqual(B.fe_backstop_symbols([self._pos("MSCI", 10, 500.0, 510.0)]), set())
+
+    def test_the_backstop_is_wider_than_first_eagles_own_stop(self):
+        import config
+        self.assertEqual(config.BROKER_STOP_FE_BACKSTOP_PCT, 0.30)
+        self.assertGreater(config.BROKER_STOP_FE_BACKSTOP_PCT, config.FE_HARD_STOP)
+
     def test_it_runs_at_the_level_jack_chose(self):
         """Jack, 2026-12-26: "Yes, at 15% below cost"."""
         import config
