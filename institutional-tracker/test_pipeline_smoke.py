@@ -25431,6 +25431,18 @@ class TestEveryBrokerPositionHasAnOwningPod(unittest.TestCase):
         by = {a["symbol"]: a["submitted_by"] for a in data["adoptions"]}
         self.assertEqual("manageragent", by["AAPL"], "the undeclared submitter must stay named")
 
+    def test_a_retired_claim_keeps_who_chose_it(self):
+        """H3 (trade trace 2026-12-26): 112 retired_claims kept the pod but not
+        the source, so who chose a closed position was lost."""
+        pods = {"pod1_rd": {"budget": 100, "positions": {
+            "CLOV": {"qty": 10, "avg_entry": 3.0, "current_price": 2.5,
+                     "signal_source": "rd_team_leader"}}}}
+        out, data = self._sync(pods, {},
+                               {"CLOV": {"pod": "pod1_rd", "source": "ReviewAgent"}})
+        r = data["retired_claims"][-1]
+        self.assertEqual((r["symbol"], r["signal_source"], r["attribution_source"]),
+                         ("CLOV", "rd_team_leader", "ReviewAgent"))
+
     def test_a_second_sync_is_idempotent_and_keeps_broker_quantities(self):
         pods = {"pod1_rd": {"budget": 100, "positions": {}}}
         broker = {"MSFT": {"qty": 8, "price": 500.0}}
@@ -35936,6 +35948,51 @@ class TestFastGateSplitIsTheOneWeShip(unittest.TestCase):
             "the path the Chairman queue and the report readers consult.")
 
 
+class TestEveryTestFileRunsInAGate(unittest.TestCase):
+    """A8 (2026-12-27): CI, the pre-push hook and slow_gate.py ran only
+    test_pipeline_smoke. test_fe_board, test_fe_executor, test_fe_funnel,
+    test_fe_holdings, test_fundamental_trial and test_liveness ran in no gate,
+    and test_fundamental_trial was already erroring on the Mac's Python 3.9
+    (statistics.correlation) with nobody told. First Eagle's own rules lived
+    in exactly those files. Every gate now finds side suites by glob, so a new
+    test_*.py file is covered the day it lands."""
+
+    HERE = Path(__file__).parent
+    GLOB = "ls test_*.py | grep -v '^test_pipeline_smoke.py$' | sed 's/[.]py$//'"
+
+    def _root(self):
+        try:
+            return Path(subprocess.check_output(
+                ["git", "rev-parse", "--show-toplevel"], cwd=str(self.HERE),
+                stderr=subprocess.DEVNULL).decode().strip())
+        except (subprocess.CalledProcessError, FileNotFoundError):
+            self.skipTest("not a git checkout (the VM is rsynced, not cloned)")
+
+    def test_slow_gate_lists_every_other_test_file(self):
+        import slow_gate
+        want = sorted(p.stem for p in self.HERE.glob("test_*.py")
+                      if p.name != "test_pipeline_smoke.py")
+        self.assertIn("test_fe_holdings", want)
+        self.assertEqual(slow_gate.side_suites(), want)
+
+    def test_slow_gate_runs_the_side_suites_in_both_zones(self):
+        src = (self.HERE / "slow_gate.py").read_text()
+        self.assertIn("side_suites()", src.split("def main")[1])
+
+    def test_ci_runs_the_side_suites_in_both_zones(self):
+        wf = (self._root() / ".github" / "workflows" / "tests.yml").read_text()
+        job = wf.split("side-suites:")[1]
+        self.assertIn(self.GLOB, job)
+        self.assertIn("env_tz: UTC", job)
+        self.assertIn("env_tz: America/New_York", job)
+
+    def test_the_pre_push_hook_runs_the_side_suites_in_both_zones(self):
+        hook = (self._root() / "scripts" / "git-hooks" / "pre-push").read_text()
+        self.assertEqual(hook.count(self.GLOB), 1, "computed once, run twice")
+        self.assertRegex(hook, r'TZ=UTC PYTHONUNBUFFERED=1 "\$PY" -m unittest -v \$SIDE_SUITES')
+        self.assertRegex(hook, r'\nPYTHONUNBUFFERED=1 "\$PY" -m unittest -v \$SIDE_SUITES')
+
+
 class TestCategorizerNeverMisrouteCarveOuts(unittest.TestCase):
     """Poison-pill test for the categorizer.
 
@@ -41829,6 +41886,30 @@ class TestScoreboardReconcilesToTheBroker(unittest.TestCase):
         b = sb.score(lots, 99900.0, self.SPY, "2026-12-22", {"CLOV": 100.0}, oq)
         self.assertEqual(b["status"], "DOES_NOT_RECONCILE")
         self.assertTrue(any("no row" in p for p in b["problems"]), b["problems"])
+
+    def test_same_day_round_trip_has_peak_capital(self):
+        """H5 (2026-12-27): FE's two same-day round trips showed peak $0."""
+        import scoreboard as sb
+        fills = [self._f(1, "LULU", "buy", 10, 100.0, "2026-07-01"),
+                 self._f(2, "LULU", "sell", 10, 99.0, "2026-07-01")]
+        lots, _ = sb.build_lots(fills, lambda f: sb.FE)
+        row = sb._row(list(lots.values()), self.SPY, "2026-12-22")
+        self.assertEqual(row["peak_capital_usd"], 1000.0)
+        self.assertEqual(row["return_on_peak_pct"], -1.0)
+
+    def test_a_short_is_benchmarked_against_shorting_spy(self):
+        """H10 (2026-12-27): a short lot's SPY twin is a short SPY position."""
+        import scoreboard as sb
+        fills = [self._f(1, "XYZ", "sell", 10, 50.0, "2026-06-01"),
+                 self._f(2, "XYZ", "buy", 10, 45.0, "2026-07-01"),
+                 self._f(3, "SH", "buy", 10, 50.0, "2026-06-01"),
+                 self._f(4, "SH", "sell", 10, 45.0, "2026-07-01")]
+        lots, _ = sb.build_lots(fills, lambda f: sb.LEGACY)
+        # SPY 110 -> 105: shorting $500 of SPY made +$22.73; buying it lost that
+        self.assertAlmostEqual(sb.spy_same_money(lots["1"], self.SPY, "2026-12-22"),
+                               -500 * (105 / 110 - 1), 2)
+        self.assertAlmostEqual(sb.spy_same_money(lots["3"], self.SPY, "2026-12-22"),
+                               500 * (105 / 110 - 1), 2)
 
     def test_every_order_ledger_team_writer_has_a_row(self):
         """Producer -> consumer: every pod_ledger.attributing("x") literal in the
