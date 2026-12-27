@@ -471,6 +471,11 @@ ADOPTION_RULE = ("Chairman 2026-11-20: an unclaimed broker position is owned by 
                  "(research picks and the short book). Idle pods adopt nothing.")
 
 
+# Owners whose positions are claimed in `attribution` but deliberately kept out
+# of `pods` (no budget book here). sync_from_broker never re-adopts their names.
+BOOKLESS_OWNERS = frozenset({"pod_fe"})
+
+
 def adoption_pod(symbol: str, pods: dict) -> Optional[str]:
     """Which pod owns an unclaimed broker position (see ADOPTION_RULE)."""
     try:
@@ -593,6 +598,20 @@ def sync_from_broker(broker_positions: Dict[str, dict],
     # module that submitted the undeclared order, so the gap stays named
     # (`adopted` in the return value, `adoptions` in the ledger).
     adopted: List[dict] = []
+    # I16 (2026-12-27): First Eagle keeps no book in `pods` — its records are
+    # fe_orders.json, and its claim lives only in `attribution`. Without this,
+    # every FE buy looked unowned here, was adopted into pod1_rd, and its pod_fe
+    # claim was overwritten, so fe_holdings handed it back to the account-wide
+    # stops and R&D's budget was charged for it. A claim by an owner that
+    # deliberately has no pod book is kept as it is and counted under that owner.
+    book = data.get("attribution") or {}
+    for sym in sorted(unattributed):
+        owner = (book.get(sym) or {}).get("pod")
+        if owner in BOOKLESS_OWNERS and owner not in pods:
+            u = unattributed.pop(sym)
+            attributed.add(sym)
+            deployed[owner] = round(deployed.get(owner, 0.0)
+                                    + abs(u["qty"]) * u["price"], 2)
     for sym in sorted(unattributed):
         pod_id = adoption_pod(sym, pods)
         if not pod_id:

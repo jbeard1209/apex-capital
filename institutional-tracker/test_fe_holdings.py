@@ -394,3 +394,60 @@ class TestOnlyFirstEaglesOwnExitsSellItsNames(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main(verbosity=1)
+
+
+class TestReconciliationKeepsFirstEaglesClaim(unittest.TestCase):
+    """2026-12-27 (I16): the VM's pod_allocations.json has books for R&D, ML and
+    Macro only. An FE buy is claimed in `attribution` as pod_fe, but no pod's
+    `positions` holds it, so the next reconciliation (sync_from_broker, run by
+    reconciliation_check) treated ADBE as unowned, adopted it into R&D and
+    overwrote the pod_fe claim. fe_holdings then saw R&D as the owner, so the
+    account-wide stop, +20% and 60-day rules could sell a First Eagle holding,
+    and R&D's budget was charged for it."""
+
+    VM_SHAPE = {"pods": {
+        "pod1_rd": {"budget": 30000.0, "positions": {"KO": {"qty": 10, "avg_entry": 60.0,
+                                                          "current_price": 61.0}}},
+        "pod2_ml": {"budget": 0.0, "idle": True, "positions": {}},
+        "pod3_macro": {"budget": 30000.0, "positions": {}}},
+        "reserve": {"balance": 10000.0},
+        "attribution": {"ADBE": {"pod": "pod_fe", "source": "feexecutor", "at": "2026-12-30T15:00:00"},
+                        "KO": {"pod": "pod1_rd", "source": "record_trade", "at": "2026-11-01T15:00:00"}}}
+
+    def setUp(self):
+        import pod_ledger
+        self.P = pod_ledger
+        tmp = tempfile.TemporaryDirectory(); self.addCleanup(tmp.cleanup)
+        self.alloc = Path(tmp.name) / "pod_allocations.json"
+        self.alloc.write_text(json.dumps(self.VM_SHAPE))
+        p = mock.patch.object(pod_ledger, "_ALLOCATIONS_PATH", self.alloc)
+        p.start(); self.addCleanup(p.stop)
+        self.broker = {"ADBE": {"qty": 44, "price": 210.0, "avg_entry": 210.35},
+                       "KO": {"qty": 10, "price": 61.0, "avg_entry": 60.0},
+                       "XOM": {"qty": 5, "price": 110.0, "avg_entry": 100.0}}
+
+    def test_sync_leaves_the_fe_buy_with_first_eagle(self):
+        out = self.P.sync_from_broker(self.broker, apply=True)
+        data = json.loads(self.alloc.read_text())
+        self.assertEqual(data["attribution"]["ADBE"]["pod"], "pod_fe")
+        self.assertNotIn("ADBE", data["pods"]["pod1_rd"]["positions"])
+        self.assertNotIn("ADBE", [a["symbol"] for a in out["adopted"]])
+        self.assertNotIn("ADBE", out["unattributed_symbols"])
+        self.assertIn("ADBE", out["attributed_symbols"])
+        self.assertAlmostEqual(out["deployed_by_pod"]["pod_fe"], 44 * 210.0)
+        # R&D is charged for KO and the unclaimed XOM it adopts, not for ADBE
+        self.assertAlmostEqual(data["pods"]["pod1_rd"]["deployed_value"], 610.0 + 550.0)
+
+    def test_unclaimed_positions_still_follow_the_adoption_rule(self):
+        out = self.P.sync_from_broker(self.broker, apply=True)
+        self.assertIn("XOM", [a["symbol"] for a in out["adopted"] if a["pod"] == "pod1_rd"])
+
+    def test_fe_holdings_still_sees_pod_fe_after_reconciliation(self):
+        self.P.sync_from_broker(self.broker, apply=True)
+        self.assertEqual(H._explicit_pod("ADBE"), "pod_fe")
+
+    def test_closed_fe_holding_is_not_counted(self):
+        out = self.P.sync_from_broker({k: v for k, v in self.broker.items() if k != "ADBE"},
+                                      apply=True)
+        self.assertNotIn("ADBE", out["attributed_symbols"])
+        self.assertEqual(out["deployed_by_pod"].get("pod_fe", 0.0), 0.0)
