@@ -76,6 +76,17 @@ def trim_order_plan(qty_held, pct):
     return ("SELL" if q > 0 else "BUY", n)
 
 
+# The ONE place the account type is decided. The client below is built from it
+# and the startup log line reads it, so the two can no longer disagree: until
+# 2026-12-27 the client was `paper=True` while the log said "Trading mode: LIVE"
+# (hard-coded), in every broker_stops and pipeline log (open-bugs H19).
+PAPER = True
+
+
+def trading_mode_label(paper: bool = PAPER) -> str:
+    return "PAPER (Alpaca paper account)" if paper else "LIVE (real money)"
+
+
 class AlpacaTrader:
     """
     Wraps the alpaca-py SDK for paper trading operations.
@@ -95,7 +106,7 @@ class AlpacaTrader:
             self.client = TradingClient(
                 api_key=ALPACA_API_KEY,
                 secret_key=ALPACA_SECRET_KEY,
-                paper=True,
+                paper=PAPER,
             )
             self.data_client = StockHistoricalDataClient(
                 api_key=ALPACA_API_KEY,
@@ -111,7 +122,7 @@ class AlpacaTrader:
             self._OrderStatus         = OrderStatus
 
             logger.info("Alpaca trading client initialized")
-            logger.info(f"  Trading mode: LIVE")
+            logger.info(f"  Trading mode: {trading_mode_label(PAPER)}")
         except ImportError:
             logger.error("alpaca-py not installed. Run: pip install alpaca-py")
             raise

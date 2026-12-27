@@ -35958,6 +35958,46 @@ class TestFastGateSplitIsTheOneWeShip(unittest.TestCase):
             "the path the Chairman queue and the report readers consult.")
 
 
+class TestTheTradingModeLabelIsTheAccountItConnectsTo(unittest.TestCase):
+    """H19, 2026-12-27: AlpacaTrader built its client with paper=True and then
+    logged "Trading mode: LIVE" from a hard-coded string, so every broker_stops
+    and pipeline log called the paper account live. The label must come from
+    the same value the client is built from."""
+
+    def _init_log(self, paper):
+        import logging
+        import alpaca_trader as at
+        seen = {}
+
+        class FakeClient:
+            def __init__(self, *a, **k):
+                seen.update(k)
+
+        logs = []
+        h = logging.Handler(); h.emit = lambda r: logs.append(r.getMessage())
+        at.logger.addHandler(h); old = at.logger.level; at.logger.setLevel(logging.INFO)
+        try:
+            with patch.object(at, "PAPER", paper, create=True), \
+                 patch("alpaca.trading.client.TradingClient", FakeClient), \
+                 patch("alpaca.data.historical.StockHistoricalDataClient", FakeClient):
+                at.AlpacaTrader()
+        finally:
+            at.logger.removeHandler(h); at.logger.setLevel(old)
+        return seen, [m for m in logs if "Trading mode" in m]
+
+    def test_the_paper_account_is_logged_as_paper(self):
+        seen, lines = self._init_log(True)
+        self.assertIs(seen.get("paper"), True)
+        self.assertEqual(len(lines), 1, lines)
+        self.assertIn("PAPER", lines[0])
+        self.assertNotIn("LIVE", lines[0])
+
+    def test_the_label_follows_the_flag_the_client_is_built_with(self):
+        seen, lines = self._init_log(False)
+        self.assertIs(seen.get("paper"), False)
+        self.assertIn("LIVE", lines[0])
+
+
 class TestEveryTestFileRunsInAGate(unittest.TestCase):
     """A8 (2026-12-27): CI, the pre-push hook and slow_gate.py ran only
     test_pipeline_smoke. test_fe_board, test_fe_executor, test_fe_funnel,
