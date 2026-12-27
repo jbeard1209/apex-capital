@@ -663,6 +663,29 @@ class TestTickerChange(_Held, Base):
         self.assertEqual(out[0]["ticker"], "KO")
         self.assertEqual(out[0]["status"], "not_held")
 
+    def test_one_empty_positions_read_does_not_close_fe_records(self):
+        # PR 174 self-review: closing the record on the FIRST miss meant one
+        # empty answer from the broker (a glitch) would mark every FE holding
+        # exited for good, and FE would never judge them again. Now: an empty
+        # account read with FE holdings on record is "can't tell" (no
+        # heartbeat); a single symbol must be missing on two runs.
+        self._held(now=40.0)
+        self.broker.positions.clear()
+        out = X.exits(self.broker.handle("vm"))
+        self.assertEqual(out[0]["status"], "unverified")
+        self.assertFalse(X._load(X.ORDERS, [])[0].get("exited"))
+        import fe_holdings
+        self.assertFalse(fe_holdings.heartbeat_fresh())
+
+    def test_a_symbol_missing_twice_is_closed(self):
+        self._held(now=40.0)
+        del self.broker.positions["KO"]
+        self.broker.positions["PG"] = (5, 100.0)
+        X.exits(self.broker.handle("vm"))
+        self.assertFalse(X._load(X.ORDERS, [])[0].get("exited"))
+        X.exits(self.broker.handle("vm"))
+        self.assertTrue(X._load(X.ORDERS, [])[0].get("exited"))
+
 
 class TestNoBuyOnABrokenOrStaleCase(Base):
     def test_I8_no_buy_when_a_later_rerun_already_breaks_the_thesis(self):

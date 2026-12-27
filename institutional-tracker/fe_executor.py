@@ -537,6 +537,15 @@ def exits(client=None, *, live: bool = True, prices: dict | None = None) -> list
     calls = _load(CALLS, [])
     props = _load(PROPOSALS, [])
     positions = _positions(client)
+    if not positions:
+        # FE has holdings on record but the account shows none at all: treat
+        # it as an unreadable account, not as "everything was sold". Nothing
+        # is closed and no heartbeat is written, so if it persists the
+        # firm-wide stops take over and Jack is emailed (fe_holdings).
+        logger.error("[FEExec] the broker shows no positions while FE holds %s on "
+                     "record: nothing judged", [o["ticker"] for o in orders])
+        return [{"ticker": o["ticker"], "qty": 0, "status": "unverified",
+                 "reasons": ["broker showed no positions"]} for o in orders]
     out = []
     touched = []          # orders whose record changed (split, exit, gone)
     failed = 0            # live sells the broker refused
@@ -546,17 +555,23 @@ def exits(client=None, *, live: bool = True, prices: dict | None = None) -> list
         if pos is None:
             # Sold by the broker backstop, or the ticker changed (merger,
             # rename). Before (open-bugs I7) this was skipped in silence and
-            # still counted as checked. Say so; once live, close the record
-            # so it does not repeat (a renamed holding then keeps the normal
-            # stops under its new symbol, as it is in no FE record).
+            # still counted as checked. Say so; once live and missing on two
+            # runs in a row (one odd read must not close it), close the record
+            # (a renamed holding then keeps the normal stops under its new
+            # symbol, as it is in no FE record).
             why = ["the broker no longer holds it (sold by a broker stop, "
                    "or the ticker changed)"]
             logger.warning("[FEExec] %s: %s", t, why[0])
             if live:
-                o.update(exited=_now(), exit_reasons=why)
+                if o.get("missing_since"):
+                    o.update(exited=_now(), exit_reasons=why)
+                else:
+                    o["missing_since"] = _now()
                 touched.append(o)
             out.append({"ticker": t, "qty": 0, "reasons": why, "status": "not_held"})
             continue
+        if o.pop("missing_since", None):
+            touched.append(o)
         if split_adjust(o, pos):
             touched.append(o)
         price = (prices or {}).get(t) or _f(getattr(pos, "current_price", None))
