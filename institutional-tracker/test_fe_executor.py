@@ -587,6 +587,20 @@ class TestDisarmedExitsKeepTheGenericStops(_Held, Base):
         self.assertFalse(fe_holdings.heartbeat_fresh(),
                          "dry-run exits kept KO exempt from every live stop")
 
+    def test_I6_disarming_ends_the_exemption_at_once_not_26h_later(self):
+        # An armed run wrote a fresh heartbeat; Jack then removes the arm
+        # file. The next (dry) run must end the exemption now: a heartbeat is
+        # good for 26 h, and in that window FE's stop only prints while the
+        # generic stops stand down.
+        import fe_holdings
+        self._held(now=55.0)
+        self.arm()
+        X.exits(self.broker.handle("vm"))
+        self.assertTrue(fe_holdings.heartbeat_fresh())
+        X.ARM_FILE.unlink()
+        X.exits(self.broker.handle("vm"))
+        self.assertFalse(fe_holdings.heartbeat_fresh())
+
     def test_I6_armed_exits_do_keep_the_exemption(self):
         self._held(now=55.0)
         self.arm()

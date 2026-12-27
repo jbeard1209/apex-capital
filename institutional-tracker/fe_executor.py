@@ -496,6 +496,14 @@ def split_adjust(order: dict, pos) -> float | None:
     return r
 
 
+def _clear_heartbeat() -> None:
+    try:
+        import fe_holdings
+        fe_holdings.HEARTBEAT.unlink(missing_ok=True)
+    except Exception as e:  # pragma: no cover
+        logger.warning("[FEExec] heartbeat clear failed: %s", e)
+
+
 def _heartbeat(n: int) -> None:
     try:
         import fe_holdings
@@ -581,6 +589,12 @@ def exits(client=None, *, live: bool | None = None, prices: dict | None = None) 
     # but the 30% broker backstop.
     if live and not failed:
         _heartbeat(len(orders))
+    elif not live:
+        # Disarmed with FE holdings: end the exemption NOW. A heartbeat stays
+        # fresh for FE_EXITS_HEARTBEAT_HOURS (26 h); left alone, FE names would
+        # sit that long with FE's stop only printing and the generic stops
+        # standing down.
+        _clear_heartbeat()
     if touched:
         allo = _load(ORDERS, [])
         done = {o["client_order_id"]: o for o in touched}
