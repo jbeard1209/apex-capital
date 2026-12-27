@@ -191,7 +191,7 @@ def _score_etf(etf: str) -> Optional[dict]:
       vol_pts    (0–2): 18–35% annualised vol — enough movement to capture
     """
     try:
-        df = yf.download(etf, period="300d", progress=False, auto_adjust=True)
+        df = yf.download(etf, period="300d", progress=False, auto_adjust=True, threads=False)
         if isinstance(df.columns, pd.MultiIndex):
             df.columns = df.columns.get_level_values(0)
         if len(df) < 30:
