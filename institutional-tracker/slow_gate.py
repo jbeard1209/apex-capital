@@ -56,7 +56,7 @@ def side_suites() -> list[str]:
 
 
 def _run_zone(zone: str | None, cmd: list[str] | None = None,
-              label: str = "smoke") -> dict:
+              label: str = "smoke", cwd: Path | None = None) -> dict:
     """Run test_pipeline_smoke.py under `zone` (or the local zone if None).
 
     Returns a summary dict; also writes the full log to LOG_DIR so a failure
@@ -75,10 +75,10 @@ def _run_zone(zone: str | None, cmd: list[str] | None = None,
     try:
         with open(log_path, "w") as f:
             r = subprocess.run(
-                cmd or [sys.executable, str(SUITE)],
+                cmd or [sys.executable, str((cwd or BASE_DIR) / SUITE.name)],
                 stdout=f, stderr=subprocess.STDOUT,
                 env=env, timeout=TIMEOUT_S,
-                cwd=str(BASE_DIR),
+                cwd=str(cwd or BASE_DIR),
             )
         ok = (r.returncode == 0)
         detail = f"exit_code={r.returncode}"
@@ -116,11 +116,27 @@ def _run_zone(zone: str | None, cmd: list[str] | None = None,
 
 def main() -> int:
     zones = [None, "UTC"]
-    zone_results = [_run_zone(z) for z in zones]
-    side = side_suites()
-    if side:
-        side_cmd = [sys.executable, "-m", "unittest", "-v", *side]
-        zone_results += [_run_zone(z, side_cmd, "side") for z in zones]
+    # F12 (2026-12-27): run in a throwaway copy, never the live tree. The
+    # suite rewrote ~10 live report files every night from here.
+    import isolated_tree
+    try:
+        tree = isolated_tree.build()
+    except Exception as e:
+        tree = None
+        now = datetime.now().isoformat()
+        zone_results = [{"zone": "-", "suite": "setup", "ok": False,
+                         "detail": f"isolated tree failed: {e}", "started": now,
+                         "finished": now, "log": "", "ran": "", "failures": []}]
+        side = side_suites()
+    if tree is not None:
+        try:
+            zone_results = [_run_zone(z, cwd=tree) for z in zones]
+            side = side_suites()
+            if side:
+                side_cmd = [sys.executable, "-m", "unittest", "-v", *side]
+                zone_results += [_run_zone(z, side_cmd, "side", cwd=tree) for z in zones]
+        finally:
+            isolated_tree.remove(tree)
     all_ok = all(z["ok"] for z in zone_results)
 
     report = {
@@ -130,7 +146,7 @@ def main() -> int:
         "ok":          all_ok,
         "zones":       zone_results,
         "host":        os.uname().nodename,
-        "suite":       str(SUITE.relative_to(BASE_DIR)),
+        "suite":       SUITE.name,
         "side_suites": side,
     }
     DATA_DIR.mkdir(parents=True, exist_ok=True)
@@ -139,7 +155,7 @@ def main() -> int:
     verdict = "OK" if all_ok else "FAILED"
     print(f"[slow_gate] {verdict}: " + " ".join(
         f"{z['suite']}/{z['zone']}={z['ok']}" for z in zone_results))
-    print(f"[slow_gate] report: {REPORT.relative_to(BASE_DIR)}")
+    print(f"[slow_gate] report: {REPORT}")
     return 0 if all_ok else 1
 
 

@@ -151,6 +151,13 @@ def _load_regime_by_date() -> dict[str, int]:
     regime_map: dict[str, int] = {}
 
     if isinstance(data, list):
+        # D16/F21 (2026-12-27): only rows rd_history trusts. Every R&D row
+        # before 2026-12-26 was zeroed (always -1 = BEAR), and bridge rows used
+        # another breadth definition, so the "last row per date" alternated.
+        from rd_history import usable_rows
+        n_all = len(data)
+        data = usable_rows(data)
+        logger.info(f"rd_ml_history: {len(data)} of {n_all} rows usable as regime labels")
         for entry in data:
             date_val = entry.get("date")
             regime   = entry.get("rd_macro_regime") if "rd_macro_regime" in entry \

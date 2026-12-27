@@ -472,6 +472,9 @@ def sector_breadth(assignments: list) -> tuple:
     return rows, breadth, regime
 
 
+from rd_history import BREADTH_DEF  # D16/F21: rd_ml_history row definition
+
+
 class RDTeamLeader:
     """
     Director of the Research & Development Team.
@@ -1508,6 +1511,8 @@ class RDTeamLeader:
                 # Market regime
                 "rd_macro_regime":       _regime,
                 "rd_sector_breadth":     _breadth,
+                "breadth_def":           (BREADTH_DEF if assignment_payload.get("all_scored")
+                                          else "assigned_only"),
                 "rd_cro_risk_level":     _risk_map.get(_cro_risk_str, 1),
                 "rd_intl_sentiment":     _intl_sent,
                 "rd_intl_score_raw":     _intl_raw,

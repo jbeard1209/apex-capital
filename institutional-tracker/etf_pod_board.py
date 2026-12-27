@@ -1163,6 +1163,18 @@ def _send_board_summary(
         sys.path.insert(0, str(BASE))
         from email_sender import send_daily_report  # type: ignore
 
+        # 2026-12-27: during the Chairman freeze this email read "APPROVED ...
+        # Execution proceeds per board governance" for XLP/XLU/XLY (digest
+        # 2026-12-26), while the order choke point refuses every buy. Say so.
+        held = None
+        try:
+            import risk_gate as _rg
+            _p = _rg.pause_state()
+            if _p and (_p.get("freeze") or _p.get("active")):
+                held = ("FIRM FREEZE" if _p.get("freeze") else "BUY PAUSE")
+        except Exception:
+            held = None
+
         buys  = [o for o in orders if o["action"] == "BUY"  and not o.get("skipped")]
         sells = [o for o in orders if o["action"] == "SELL"]
 
@@ -1196,13 +1208,15 @@ def _send_board_summary(
         </table>
         <h3 style="color:#f0883e;">Risk Flags</h3>
         {flags_html}
-        <p style="color:#6e7681;font-size:11px;">Risk Officer flags acknowledged. Execution proceeds per board governance.</p>
+        <p style="color:#6e7681;font-size:11px;">{(f"{held} in force: these BUYs will NOT be sent. The order gate refuses every new buy; sells still go out.") if (held and buys) else "Risk Officer flags acknowledged. Execution proceeds per board governance."}</p>
         </body></html>
         """
 
         success = send_daily_report(
             html_body=html,
-            subject=f"ETF Pod 3 Board — {final_vote} | Target: {', '.join(final_etfs)}",
+            subject=(f"ETF Pod 3 Board — {final_vote}"
+                     + (f" but HELD ({held}: no buys sent)" if (held and buys) else "")
+                     + f" | Target: {', '.join(final_etfs)}"),
             sender_name="ETF Pod Board",
         )
         if success:

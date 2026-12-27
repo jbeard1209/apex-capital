@@ -13,8 +13,8 @@ Saves to data/edgar_tone_signals.json for use as ML feature.
 Updates alt_data_signals.json with mgmt_tone_score.
 
 Uses SEC EDGAR free API (no key required):
-  https://efts.sec.gov/LATEST/search-index?q="earnings call"&dateRange=custom&...
-  https://data.sec.gov/submissions/CIK{cik}.json
+  https://data.sec.gov/submissions/CIK{cik}.json   (the company's filing list)
+  https://www.sec.gov/Archives/edgar/data/{cik}/{acc}/index.json
 
 Runs: Weekly (Sunday 6 AM), and on-demand.
 """
@@ -58,8 +58,7 @@ GUIDANCE_CUT_WORDS = [
     "below consensus", "below analyst estimates", "miss", "revenue miss",
 ]
 
-EDGAR_API = "https://efts.sec.gov/LATEST/search-index"
-USER_AGENT = "Apex Capital Research research@apexcap.internal"
+USER_AGENT = "ApexCapital research@apexcapital.com"
 
 
 def _load_json(path, default):
@@ -95,11 +94,17 @@ def score_text(text: str) -> float:
         return 0.0
     
     text_lower = text.lower()
-    
-    neg_count  = sum(1 for w in UNCERTAINTY_WORDS if w in text_lower)
-    neg_count += sum(2 for w in GUIDANCE_CUT_WORDS if w in text_lower)
-    pos_count  = sum(1 for w in POSITIVE_WORDS if w in text_lower)
-    
+
+    # Whole words only. A substring test counted "miss" (a guidance-cut word,
+    # weight 2) inside "Commission", which every SEC filing names, so filings
+    # with no other signal scored -1.00 (G10, 2026-12-27).
+    def _has(w):
+        return re.search(r"\b" + re.escape(w) + r"\b", text_lower) is not None
+
+    neg_count  = sum(1 for w in UNCERTAINTY_WORDS if _has(w))
+    neg_count += sum(2 for w in GUIDANCE_CUT_WORDS if _has(w))
+    pos_count  = sum(1 for w in POSITIVE_WORDS if _has(w))
+
     total = neg_count + pos_count
     if total == 0:
         return 0.0
@@ -109,107 +114,148 @@ def score_text(text: str) -> float:
 
 
 def get_cik(ticker: str) -> Optional[str]:
-    """Get SEC CIK number for a ticker from local cache or EDGAR."""
-    # Check local cik_map
+    """SEC CIK (10 digits) for a ticker.
+
+    G10 (2026-12-27): SEC's own ticker file comes first, through
+    fe_edgar_fundamentals._get_cik (refreshed every few days, first listing
+    wins). The old local maps are only a fallback when SEC cannot be reached.
+    """
+    try:
+        from fe_edgar_fundamentals import _get_cik as _sec_cik
+        cik = _sec_cik(ticker)
+        if cik:
+            return str(cik).zfill(10)
+    except Exception as e:
+        logger.debug(f"  SEC ticker map lookup failed for {ticker}: {e}")
     cik_map = _load_json(os.path.join(DATA_DIR, "cik_map.json"), {})
     if ticker in cik_map:
-        return cik_map[ticker]
-    
-    # Also check sec_ticker_map.json
+        return str(cik_map[ticker]).zfill(10)
     sec_map = _load_json(os.path.join(DATA_DIR, "sec_ticker_map.json"), {})
     if ticker in sec_map:
         return str(sec_map[ticker]).zfill(10)
-    
-    try:
-        import requests
-        resp = requests.get(
-            f"https://efts.sec.gov/LATEST/search-index?q=\"{ticker}\"&dateRange=custom",
-            headers={"User-Agent": USER_AGENT},
-            timeout=10,
-        )
-        # Simpler: use EDGAR company search
-        resp2 = requests.get(
-            f"https://www.sec.gov/cgi-bin/browse-edgar?company=&CIK={ticker}&type=8-K&dateb=&owner=include&count=1&search_text=&action=getcompany&output=atom",
-            headers={"User-Agent": USER_AGENT},
-            timeout=10,
-        )
-        import re
-        match = re.search(r"CIK=(\d+)", resp2.text)
-        if match:
-            cik = match.group(1).zfill(10)
-            cik_map[ticker] = cik
-            _save_json(os.path.join(DATA_DIR, "cik_map.json"), cik_map)
-            return cik
-    except Exception as e:
-        logger.debug(f"  CIK lookup error for {ticker}: {e}")
     return None
+
+
+SUBMISSIONS_URL = "https://data.sec.gov/submissions/CIK{cik}.json"
+ARCHIVE_DIR_URL = "https://www.sec.gov/Archives/edgar/data/{cik}/{acc}/"
+TEXT_CAP = 10000
+_EX99 = re.compile(r"ex-?99", re.I)
+
+# Why a fetch returned nothing, per ticker, for the run summary. A ticker with
+# no 8-K in the window is a normal quiet month; a FAILED fetch is a broken
+# input, and a run where every ticker failed is DEGRADED (exit 2).
+NO_FILING, FETCH_FAILED = "no_filing", "fetch_failed"
+_last_status: dict = {}
+
+
+def pick_8k(recent: dict, cutoff: str) -> Optional[dict]:
+    """Choose the 8-K to read from a submissions ``filings.recent`` block.
+
+    Only 8-Ks filed on/after ``cutoff`` (YYYY-MM-DD). An earnings release
+    (item 2.02, "Results of Operations") beats any other 8-K; otherwise the
+    newest. Returns {"acc", "date", "primary", "items"} or None.
+    """
+    forms = recent.get("form") or []
+    out = []
+    for i, form in enumerate(forms):
+        if form != "8-K":
+            continue
+        date = (recent.get("filingDate") or [""] * len(forms))[i]
+        if not date or date < cutoff:
+            continue
+        out.append({"acc": recent["accessionNumber"][i], "date": date,
+                    "primary": (recent.get("primaryDocument") or [""] * len(forms))[i],
+                    "items": (recent.get("items") or [""] * len(forms))[i] or ""})
+    if not out:
+        return None
+    out.sort(key=lambda f: f["date"], reverse=True)
+    earnings = [f for f in out if "2.02" in f["items"].split(",")]
+    return (earnings or out)[0]
+
+
+def pick_document(names: list, primary: str) -> Optional[str]:
+    """The exhibit 99 press release if the filing has one (that is where an
+    earnings 8-K's words are; the 8-K cover page is boilerplate), else the
+    primary document."""
+    docs = [n for n in names if n.lower().endswith((".htm", ".html", ".txt"))
+            and not n.lower().endswith("-index.html") and "index-headers" not in n.lower()
+            and not re.fullmatch(r"\d{10}-\d{2}-\d{6}\.txt", n)]
+    ex = sorted(n for n in docs if _EX99.search(n))
+    if ex:
+        return ex[0]
+    return primary or (docs[0] if docs else None)
+
+
+def _get(url: str, timeout: int = 15):
+    import requests
+    return requests.get(url, headers={"User-Agent": USER_AGENT}, timeout=timeout)
 
 
 def fetch_recent_8k_text(ticker: str, days_back: int = 30) -> Optional[str]:
     """
-    Fetch the most recent 8-K filing text for a ticker.
-    Returns the filing text (truncated to 5000 chars) or None.
+    Fetch the text of the ticker's most recent 8-K (earnings release first).
+    Returns the text (capped at TEXT_CAP chars) or None; the reason for a None
+    is left in _last_status[ticker] (NO_FILING or FETCH_FAILED).
+
+    G10 (2026-12-27): this used EDGAR full-text search for the quoted ticker.
+    That (a) matched any company's filing that mentions the string, (b) ignored
+    the date window (startdt without enddt), and (c) rebuilt the accession
+    number from the hit's _id "0001213900-21-015541:file.htm" with
+    replace(":", "-"), so the index URL was always a 404. Every ticker came
+    back "No 8-K data" (tone 0) every night. Now: the company's own filing
+    list from data.sec.gov/submissions, then the filing's directory listing.
     """
-    # Check cache
     cache = _load_json(TONE_CACHE, {})
     cache_key = f"{ticker}_{datetime.now(timezone.utc).strftime('%Y%m%d')}"
     if cache_key in cache:
+        _last_status[ticker] = "ok"
         return cache[cache_key]
 
     cik = get_cik(ticker)
     if not cik:
+        _last_status[ticker] = FETCH_FAILED
+        logger.warning(f"  {ticker}: no SEC CIK found")
         return None
 
     try:
-        import requests
-        # Get recent 8-K filings
-        cutoff = (datetime.now(timezone.utc) - timedelta(days=days_back)).strftime("%Y-%m-%d")
-        url = f"https://efts.sec.gov/LATEST/search-index?q=%22{ticker}%22&dateRange=custom&startdt={cutoff}&forms=8-K&_source=hits.hits._source.period_of_report,hits.hits._source.file_date,hits.hits._source.display_date_filed"
-        resp = requests.get(url, headers={"User-Agent": USER_AGENT}, timeout=15)
+        resp = _get(SUBMISSIONS_URL.format(cik=cik))
         if resp.status_code != 200:
-            return None
-        
-        data = resp.json()
-        hits = data.get("hits", {}).get("hits", [])
-        if not hits:
-            return None
-        
-        # Get the first (most recent) filing's accession number
-        first = hits[0].get("_source", {})
-        acc_no = hits[0].get("_id", "").replace(":", "-")
-        if not acc_no:
+            raise RuntimeError(f"submissions HTTP {resp.status_code}")
+        recent = (resp.json().get("filings") or {}).get("recent") or {}
+        cutoff = (datetime.now(timezone.utc) - timedelta(days=days_back)).strftime("%Y-%m-%d")
+        filing = pick_8k(recent, cutoff)
+        if filing is None:
+            _last_status[ticker] = NO_FILING
             return None
 
-        # Fetch the filing index
-        acc_clean = acc_no.replace("-", "")
-        idx_url = f"https://www.sec.gov/Archives/edgar/data/{int(cik)}/{acc_clean}/{acc_no}-index.htm"
-        idx_resp = requests.get(idx_url, headers={"User-Agent": USER_AGENT}, timeout=15)
-        if idx_resp.status_code != 200:
-            return None
-
-        # Find the primary document (htm/txt)
-        doc_match = re.search(r'href="(/Archives/edgar/data/\d+/\d+/[^"]+\.(?:htm|txt))"', idx_resp.text)
-        if not doc_match:
-            return None
-
-        doc_url = "https://www.sec.gov" + doc_match.group(1)
-        doc_resp = requests.get(doc_url, headers={"User-Agent": USER_AGENT}, timeout=15)
+        acc = filing["acc"].replace("-", "")
+        base = ARCHIVE_DIR_URL.format(cik=int(cik), acc=acc)
+        idx = _get(base + "index.json")
+        if idx.status_code != 200:
+            raise RuntimeError(f"filing index HTTP {idx.status_code}")
+        names = [it.get("name", "") for it in (idx.json().get("directory") or {}).get("item", [])]
+        doc = pick_document(names, filing["primary"])
+        if not doc:
+            raise RuntimeError("no readable document in filing")
+        doc_resp = _get(base + doc)
         if doc_resp.status_code != 200:
-            return None
+            raise RuntimeError(f"document HTTP {doc_resp.status_code}")
 
-        # Strip HTML
         text = re.sub(r"<[^>]+>", " ", doc_resp.text)
-        text = re.sub(r"\s+", " ", text).strip()[:5000]
-        
-        # Cache it
+        text = re.sub(r"&#?\w+;", " ", text)
+        text = re.sub(r"\s+", " ", text).strip()[:TEXT_CAP]
+        if not text:
+            raise RuntimeError("empty document")
+
         cache[cache_key] = text
         _save_json(TONE_CACHE, {k: v for k, v in list(cache.items())[-200:]})
-        
-        time.sleep(0.5)  # SEC rate limit courtesy
+        _last_status[ticker] = "ok"
+        time.sleep(0.2)  # SEC asks for <= 10 requests/second
         return text
 
     except Exception as e:
-        logger.debug(f"  8-K fetch error for {ticker}: {e}")
+        _last_status[ticker] = FETCH_FAILED
+        logger.warning(f"  8-K fetch failed for {ticker}: {e}")
         return None
 
 
@@ -220,20 +266,27 @@ def analyze_ticker(ticker: str, days_back: int = 30) -> dict:
     """
     text = fetch_recent_8k_text(ticker, days_back)
     if not text:
-        return {"ticker": ticker, "mgmt_tone_score": 0.0, "filing_count": 0, "summary": "No 8-K data"}
+        status = _last_status.get(ticker, FETCH_FAILED)
+        return {"ticker": ticker, "mgmt_tone_score": 0.0, "filing_count": 0,
+                "status": status,
+                "summary": (f"No 8-K in the last {days_back} days" if status == NO_FILING
+                            else "8-K fetch FAILED")}
 
     score = score_text(text)
     
     # Extract tone keywords found
     text_lower = text.lower()
-    neg_found = [w for w in UNCERTAINTY_WORDS[:5] if w in text_lower]
-    pos_found = [w for w in POSITIVE_WORDS[:5] if w in text_lower]
+    neg_found = [w for w in UNCERTAINTY_WORDS + GUIDANCE_CUT_WORDS
+                 if re.search(r"\b" + re.escape(w) + r"\b", text_lower)]
+    pos_found = [w for w in POSITIVE_WORDS
+                 if re.search(r"\b" + re.escape(w) + r"\b", text_lower)]
     
     summary = f"Tone={score:+.2f}: pos=[{', '.join(pos_found[:3])}] neg=[{', '.join(neg_found[:3])}]"
     return {
         "ticker":           ticker,
         "mgmt_tone_score":  score,
         "filing_count":     1,
+        "status":           "ok",
         "summary":          summary,
         "analyzed_at":      datetime.now(timezone.utc).isoformat(),
     }
@@ -307,8 +360,15 @@ def run_edgar_transcript_analysis(tickers: Optional[list[str]] = None, days_back
         except Exception:
             pass
 
-    logger.info(f"  Done: {len(results)} analyzed, {len(bearish)} bearish")
-    return {"tickers_analyzed": len(results), "results": results, "bearish": bearish}
+    n_failed = sum(1 for r in results.values() if r.get("status") == FETCH_FAILED)
+    n_read = sum(1 for r in results.values() if r.get("status") == "ok")
+    degraded = bool(results) and n_failed == len(results)
+    logger.info(f"  Done: {len(results)} tickers, {n_read} 8-Ks read, "
+                f"{n_failed} fetches failed, {len(bearish)} bearish")
+    if degraded:
+        logger.error("  EVERY 8-K fetch failed: tone is missing data, not neutral.")
+    return {"tickers_analyzed": len(results), "results": results, "bearish": bearish,
+            "n_read": n_read, "n_failed": n_failed, "degraded": degraded}
 
 
 if __name__ == "__main__":
@@ -322,5 +382,5 @@ if __name__ == "__main__":
     # flagged bearish" with RC=0 every night for months; the return code is
     # the only part of that line the cron wrapper can act on.
     if result.get("degraded"):
-        print("DEGRADED — no tickers from any source")
+        print("DEGRADED — no tickers from any source, or every 8-K fetch failed")
         sys.exit(2)

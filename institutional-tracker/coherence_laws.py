@@ -896,7 +896,15 @@ def law_runs_match_schedule(now: Optional[datetime] = None) -> LawResult:
         return LawResult(name, CANNOT_TELL,
                          "could not read this host's schedule — `crontab -l` failed. "
                          "Owner: whoever owns this host's scheduler.", src)
-    if intended == 0:
+    # 2026-12-27: zero runs TODAY is not zero runs anywhere. main.py's lines
+    # are weekday-only (`1-5`), so every Saturday and Sunday this read 0 and
+    # the designated host was accused of "schedules main.py ZERO times. The
+    # pipeline is not scheduled anywhere" (digest 2026-12-26). Only a crontab
+    # with no main.py line at all is that violation; a weekend falls through to
+    # the heartbeat comparison, where a weekend start is still an overrun.
+    if intended == 0 and _crontab_pipeline_lines():
+        pass
+    elif intended == 0:
         designated = _designated_pipeline_host()
         if designated and _this_host() != designated:
             return LawResult(name, CANNOT_TELL,
@@ -959,6 +967,20 @@ def law_runs_match_schedule(now: Optional[datetime] = None) -> LawResult:
                      n_examined=len(starts))
 
 
+def _crontab_pipeline_lines() -> Optional[list]:
+    """This host's live crontab lines that run main.py; None if unreadable."""
+    import subprocess
+    try:
+        out = subprocess.run(["crontab", "-l"], capture_output=True,
+                             text=True, timeout=20)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if out.returncode != 0:
+        return None
+    return [ln.strip() for ln in out.stdout.splitlines()
+            if ln.strip() and not ln.strip().startswith("#") and "main.py" in ln]
+
+
 def _scheduled_pipeline_runs_today(now: datetime) -> Optional[int]:
     """How many main.py runs this host's own scheduler asks for today.
 
@@ -976,21 +998,13 @@ def _scheduled_pipeline_runs_today(now: datetime) -> Optional[int]:
     0 is only safe because the caller acts on it: on the DESIGNATED host, zero
     scheduled runs is a violation, not an excuse.
     """
-    import subprocess
-    try:
-        out = subprocess.run(["crontab", "-l"], capture_output=True,
-                             text=True, timeout=20)
-    except (OSError, subprocess.SubprocessError):
-        return None
-    if out.returncode != 0:
+    lines = _crontab_pipeline_lines()
+    if lines is None:
         return None
     weekday = now.weekday() < 5
     count = 0
     saw_any = False
-    for line in out.stdout.splitlines():
-        line = line.strip()
-        if not line or line.startswith("#") or "main.py" not in line:
-            continue
+    for line in lines:
         saw_any = True
         parts = line.split()
         if len(parts) < 5:

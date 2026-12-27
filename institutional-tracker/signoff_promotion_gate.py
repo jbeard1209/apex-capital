@@ -53,10 +53,10 @@ def _parse(ts: str):
         return None
 
 
-def _run(cmd: list) -> tuple[bool, str]:
+def _run(cmd: list, cwd: str | None = None) -> tuple[bool, str]:
     """Run a checker script; return (passed, short tail of output)."""
     try:
-        p = subprocess.run(cmd, cwd=HERE, capture_output=True, text=True, timeout=900)
+        p = subprocess.run(cmd, cwd=cwd or HERE, capture_output=True, text=True, timeout=900)
         tail = (p.stdout + p.stderr).strip().splitlines()[-1:] or [""]
         return p.returncode == 0, tail[0][:200]
     except Exception as e:  # a checker that won't even run is a fail-closed NOT-READY
@@ -118,7 +118,17 @@ def evaluate() -> dict:
     checks.append(("migration audit clean", ok, tail, True))
 
     # 6) Tests + wiring green on current HEAD ---------------------------------
-    ok_s, tail_s = _run([sys.executable, "test_pipeline_smoke.py"])
+    # F12 (2026-12-27): the suite runs in a throwaway copy. Run in the live
+    # tree (cwd=HERE) it overwrote live report files every day at 08:30 UTC.
+    try:
+        import isolated_tree
+        tree = isolated_tree.build()
+        try:
+            ok_s, tail_s = _run([sys.executable, "test_pipeline_smoke.py"], cwd=str(tree))
+        finally:
+            isolated_tree.remove(tree)
+    except Exception as e:
+        ok_s, tail_s = False, f"isolated tree failed: {type(e).__name__}: {e}"
     checks.append(("smoke tests green", ok_s, tail_s, True))
     ok_w, tail_w = _run([sys.executable, "wiring_audit.py"])
     checks.append(("wiring audit clean", ok_w, tail_w, True))

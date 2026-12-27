@@ -236,10 +236,46 @@ def _declared_team() -> str:
         return "unattributed"
 
 
-def record(order_id, client_order_id, symbol, side, qty, source=""):
+def _team_for(symbol, is_exit: bool) -> tuple:
+    """(team, basis) for an order record.
+
+    declared      the code said which team chose the order (pod_ledger.attributing)
+    owner         an exit nobody declared: the team that claimed the shares
+                  when it bought them (pod_ledger.owner_of; adoptions skipped)
+    traced / traced_mixed  no claim: the 12-26 trade trace's opening team
+                  (pod_ledger.traced_owner)
+    owner_unknown an exit of shares no team is on record as owning
+    undeclared    an entry nobody declared: a finding, kept visible
+
+    Open-bugs H17, 2026-12-27: every VM order record since Dec 23 (15 broker
+    stops, the ANET sale) was "unattributed", because exits are placed by
+    whichever program saw the price, outside any `attributing` block.
+    """
+    declared = _declared_team()
+    if declared and declared != "unattributed":
+        return declared, "declared"
+    if not is_exit:
+        return "unattributed", "undeclared"
+    try:
+        import pod_ledger
+        owner = pod_ledger.owner_of(symbol)
+        if owner:
+            return owner, "owner"
+        # No team claimed these shares when buying (or the claim was only an
+        # adoption): the 12-26 trade trace names who opened them.
+        traced, basis = pod_ledger.traced_owner(symbol)
+        if traced:
+            return traced, basis
+    except Exception:
+        pass
+    return "unattributed", "owner_unknown"
+
+
+def record(order_id, client_order_id, symbol, side, qty, source="", is_exit=False):
     """Append one placed order. Never raises — a ledger failure must not stop a
     trade, and a missing entry still gets caught by the stamp check."""
     try:
+        team, team_basis = _team_for(symbol, is_exit)
         led = _load_ledger()
         led.append({
             "order_id": str(order_id),
@@ -250,7 +286,10 @@ def record(order_id, client_order_id, symbol, side, qty, source=""):
             "source": source or (parse_stamp(client_order_id) or {}).get("source", ""),
             # The team that CHOSE the order (pod_ledger.attributing), not the
             # program that placed it. 81% of trades had no team on 2026-12-23.
-            "team": _declared_team(),
+            # An exit nobody declared carries the team that owns the shares
+            # (H17); "team_basis" says which of the two it is.
+            "team": team,
+            "team_basis": team_basis,
             "agent": _PROPOSER.get(),
             "host": _host_tag(),
             "ts": datetime.now(timezone.utc).isoformat(),
@@ -367,6 +406,47 @@ def _position_cap_gate(req, snap) -> None:
     raise RiskLimitBlocked(f"BLOCK_POSITION_PCT: {pct['reason']}")
 
 
+# Who may sell a First Eagle holding while it follows only FE's own exits:
+# FE's own exit step and the resting broker backstop (FE's 30% stop).
+_FE_EXIT_SOURCES = frozenset({"feexecutor", "brokerstops"})
+
+
+def _fe_own_exit_guard(req, src, verdict, snap) -> None:
+    """Refuse a SELL of a First Eagle holding from anything but FE's own exits.
+
+    Jack, 2026-12-26 19:12Z: FE holdings use only FE's own 25% stop and thesis
+    breaks. fe_holdings carried that rule to main.py's stops, canary,
+    reconciliation and review_agent, but five sell paths never asked it
+    (open-bugs I11, 2026-12-27): board_meeting CLOSE/TRIM (daily cron and
+    main.py Step 12), deputy_monitor's 7% stop and 7% drift trim (a 10% FE name
+    trimmed to 7% the day it is bought), deputy_agents and manager_agent. Every
+    order passes here, so a sell path added later cannot forget it either.
+
+    Only while fe_holdings says the exemption holds (switch on, FE bought every
+    share, ledger says pod_fe, FE's exits checked in recently). When FE's exits
+    are not running that set is empty and every stop applies again, so this
+    can never leave FE's shares with no live stop. Buys, covers and an
+    unreadable broker pass untouched."""
+    if verdict != "ALLOW_EXIT" or "sell" not in str(getattr(req, "side", "")).lower():
+        return
+    if src in _FE_EXIT_SOURCES:
+        return
+    sym = str(getattr(req, "symbol", "")).upper()
+    held = {str(k).upper(): float((v or {}).get("qty") or 0)
+            for k, v in ((snap or {}).get("positions") or {}).items()}
+    if held.get(sym, 0) <= 0:
+        return
+    try:
+        import fe_holdings
+        own = fe_holdings.own_exits_symbols(held)
+    except Exception:
+        return
+    if sym in own:
+        raise RiskLimitBlocked(
+            f"BLOCK_FE_OWN_EXITS: {sym} is a First Eagle holding; only First Eagle's own "
+            f"exits (25% stop, thesis breaks) sell it, not {src or 'unknown'}")
+
+
 def _reprotect(client, symbol) -> None:
     """Put back a broker stop on what is left of `symbol` after an exit freed
     ours (broker_stops.refresh for that one symbol). Never raises."""
@@ -394,6 +474,7 @@ def install():
         req = order_data if order_data is not None else kwargs.get("order_data")
         src = _caller_module()
         stamp = None
+        _rg_verdict = None        # the gate's verdict, for the record's team (H17)
 
         # Single-writer guard. This is the only point every order in the firm
         # passes through, so it is the only place the check cannot be forgotten
@@ -442,6 +523,7 @@ def install():
                 price=getattr(req, "limit_price", None),
                 snap=_snap,
             )
+            _rg_verdict = verdict
             if verdict != "ALLOW_WITHIN_LIMITS":
                 risk_gate.log(getattr(req, "symbol", ""), getattr(req, "side", ""),
                               getattr(req, "qty", 0), verdict, reason, allowed)
@@ -458,6 +540,15 @@ def install():
                 # verdict names the rule that fired (BLOCK_CASH_FLOOR, …), so
                 # one prefix classifies the whole family.
                 raise RiskLimitBlocked(f"{verdict}: {reason}")
+            # Before the broker-stop release below: a refused sell must not
+            # first strip the holding of its resting stop.
+            try:
+                _fe_own_exit_guard(req, src, verdict, _snap)
+            except RiskLimitBlocked as _fe_blk:
+                risk_gate.log(getattr(req, "symbol", ""), getattr(req, "side", ""),
+                              getattr(req, "qty", 0), "BLOCK_FE_OWN_EXITS", str(_fe_blk), False)
+                logger.warning(f"  [order_ledger] {_fe_blk}")
+                raise
             if verdict == "ALLOW_EXIT" and src != _clean("broker_stops", 24):
                 # A resting broker stop (broker_stops.py) reserves the shares,
                 # so this exit would be rejected "insufficient qty available".
@@ -568,7 +659,13 @@ def install():
                    getattr(order, "symbol", getattr(req, "symbol", "")),
                    getattr(order, "side", getattr(req, "side", "")),
                    getattr(order, "qty", getattr(req, "qty", "")),
-                   source=src)
+                   source=src,
+                   # An exit: the gate said it reduces a position, or (gate
+                   # unreadable) it is a sale. A short opened with the gate
+                   # down finds no owner and stays "unattributed".
+                   is_exit=(_rg_verdict == "ALLOW_EXIT"
+                            or (_rg_verdict in (None, "ALLOW_UNVERIFIED")
+                                and "sell" in str(getattr(req, "side", "")).lower())))
         except Exception:
             pass
         return order
