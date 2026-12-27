@@ -104,6 +104,36 @@ class TestTagFallbacks(unittest.TestCase):
         self.assertFalse(f["debt_reported"])
 
 
+class TestBalanceSheetIsTheLatestQuarter(unittest.TestCase):
+    """B16 (2026-12-27): the screen read cash and debt only from the Dec 31
+    frame of LAST year. In Dec 2026 that is a year old: DECK showed $2.09B
+    net cash (its holiday-quarter high, Dec 2025) against $1.21B at Sep 30
+    2026, while shares came from the latest quarter. Balance-sheet items must
+    come from the newest quarter the company filed, all from the same one."""
+
+    def test_newest_quarter_wins_and_items_come_from_one_period(self):
+        cik, q3, q4 = 910521, "CY2026Q3I", "CY2025Q4I"
+        fr = {"CashAndCashEquivalentsAtCarryingValue": {q3: {cik: 1.21e9}, q4: {cik: 2.09e9}},
+              "Assets": {q3: {cik: 4.0e9}, q4: {cik: 4.5e9}},
+              "LiabilitiesCurrent": {q3: {cik: 1.0e9}, q4: {cik: 1.3e9}}}
+        f = F.fundamentals(fr, cik, [2025], [q3, q4], [])
+        self.assertEqual((f["cash"], f["assets"], f["cur_liab"]), (1.21e9, 4.0e9, 1.0e9))
+        self.assertEqual(f["balance_period"], q3)
+
+    def test_debt_missing_in_new_quarter_falls_back_to_older_not_zero(self):
+        # A 10-Q that tags debt under a tag we don't read must not turn
+        # a leveraged company debt-free: keep the older reported debt.
+        cik, q3, q4 = 7, "CY2026Q3I", "CY2025Q4I"
+        fr = {"CashAndCashEquivalentsAtCarryingValue": {q3: {cik: 1.0}, q4: {cik: 2.0}},
+              "LongTermDebt": {q4: {cik: 50.0}}}
+        f = F.fundamentals(fr, cik, [2025], [q3, q4], [])
+        self.assertEqual((f["cash"], f["debt"], f["debt_reported"]), (1.0, 50.0, True))
+
+    def test_build_asks_for_recent_quarters_first(self):
+        self.assertEqual(F.balance_periods(date(2026, 12, 27)),
+                         ["CY2026Q4I", "CY2026Q3I", "CY2026Q2I", "CY2026Q1I", "CY2025Q4I"])
+
+
 class TestCikMap(unittest.TestCase):
     def test_first_listing_wins_and_stale_map_is_rebuilt(self):
         import os
