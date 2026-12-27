@@ -43410,6 +43410,25 @@ class TestAnExitCarriesTheTeamThatOwnsTheShares(unittest.TestCase):
         row = self._submit("ABBV", "OrderSide.BUY", "ALLOW_WITHIN_LIMITS", "main")
         self.assertEqual(("unattributed", "undeclared"), (row["team"], row["team_basis"]))
 
+    def test_the_backfill_only_proposes_and_reads_the_trace_second(self):
+        """Old rows: a proposal, never a rewrite of the server's records."""
+        import tempfile, order_team_backfill as B
+        tr = Path(tempfile.mkdtemp()) / "t.json"
+        tr.write_text(json.dumps({"orders": {
+            "a": ["R&D", "proven", "ANET", "2026-10-01"],
+            "b": ["Unknown", "unknown", "ANET", "2026-11-01"]}}))
+        rows = [{"order_id": "1", "symbol": "ADBE", "side": "OrderSide.SELL", "team": "unattributed"},
+                {"order_id": "2", "symbol": "ANET", "side": "OrderSide.SELL", "team": "unattributed"},
+                {"order_id": "3", "symbol": "ZZZ", "side": "OrderSide.SELL", "team": "unattributed"},
+                {"order_id": "4", "symbol": "XLP", "side": "buy", "team": "pod3_macro"}]
+        out = B.propose(rows, owner_of={"ADBE": "pod_fe"}.get, trace_path=tr)
+        got = {p["order_id"]: (p["proposed_team"], p["basis"]) for p in out}
+        self.assertEqual({"1": ("pod_fe", "owner_now"), "2": ("pod1_rd", "trade_trace"),
+                          "3": ("unattributed", "none")}, got)
+        src = (Path(__file__).parent / "order_team_backfill.py").read_text()
+        self.assertNotIn("write_text(", src)
+        self.assertNotIn('open(HISTORY, "a")', src)
+
     def test_every_owner_value_has_a_scoreboard_row(self):
         """The owner is a pod id; a pod id with no row lands in Unknown."""
         import scoreboard
