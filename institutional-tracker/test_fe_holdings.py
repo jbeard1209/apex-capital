@@ -22,7 +22,12 @@ NOW = datetime(2026, 12, 26, 15, 0, tzinfo=timezone.utc)
 class Base(unittest.TestCase):
     def setUp(self):
         self.tmp = Path(tempfile.mkdtemp())
-        for k, v in {"ORDERS": self.tmp / "o.json", "HEARTBEAT": self.tmp / "hb.json"}.items():
+        self.urgent = []
+        p = mock.patch.object(H, "send_urgent", lambda subj, body: self.urgent.append(subj))
+        p.start()
+        self.addCleanup(p.stop)
+        for k, v in {"ORDERS": self.tmp / "o.json", "HEARTBEAT": self.tmp / "hb.json",
+                     "STALE_ALERT": self.tmp / "stale.json"}.items():
             p = mock.patch.object(H, k, v)
             p.start()
             self.addCleanup(p.stop)
@@ -55,10 +60,67 @@ class TestExemptOnlyWhenEverythingAgrees(Base):
     def test_stale_heartbeat_means_normal_stops(self):
         # If FE's own exits job stops running, nothing must replace the
         # generic stops for its names.
-        H.write_heartbeat(1, now=NOW - timedelta(hours=30))
+        H.write_heartbeat(1, now=NOW - timedelta(hours=80))  # NOW is Sat after Christmas: 30 h is not stale
         self.assertEqual(self.own(), set())
         H.HEARTBEAT.unlink()
         self.assertEqual(self.own(), set())
+
+    def test_stale_exits_while_holding_emails_jack_once_per_6h(self):
+        # Fallback + alarm (2026-12-27): FE's shares go back to the firm-wide
+        # stops AND Jack hears at once that FE's own exits are not running.
+        H.write_heartbeat(1, now=NOW - timedelta(hours=80))  # NOW is Sat after Christmas: 30 h is not stale
+        self.assertEqual(self.own(), set())
+        self.assertEqual(len(self.urgent), 1)
+        self.assertIn("stop-loss breach", self.urgent[0].lower())
+        self.own()                                       # same hour: no repeat
+        self.assertEqual(len(self.urgent), 1)
+        H.own_exits_symbols({"KO": 80}, now=NOW + timedelta(hours=7))
+        self.assertEqual(len(self.urgent), 2)
+
+    def test_no_alert_when_fe_holds_nothing_or_switch_off(self):
+        H.write_heartbeat(1, now=NOW - timedelta(hours=80))  # NOW is Sat after Christmas: 30 h is not stale
+        self.assertEqual(self.own({"PG": 10}), set())    # FE's KO not held
+        self.cfg(False)
+        self.own()
+        self.assertEqual(self.urgent, [])
+
+    def test_fresh_heartbeat_no_alert(self):
+        self.own()
+        self.assertEqual(self.urgent, [])
+
+    # ── weekends and market holidays (2026-12-27) ──────────────────────────
+    # The 26 h window was wall-clock. With exits running on trading days only,
+    # Friday's check is 64 h old by Monday's open, so every Monday (and after
+    # every holiday) FE's names fell back to the 7% stop / 60-day rule and Jack
+    # got an urgent email, before Monday's exits run. Days the market is shut
+    # now extend the window by 24 h each; a missed TRADING day still trips it.
+    def _fresh(self, hb, now):
+        H.write_heartbeat(1, now=hb)
+        return H.heartbeat_fresh(now)
+
+    def test_friday_close_to_monday_open_is_fresh(self):
+        self.assertTrue(self._fresh(datetime(2027, 1, 8, 21, 5, tzinfo=timezone.utc),
+                                    datetime(2027, 1, 11, 13, 40, tzinfo=timezone.utc)))
+
+    def test_holiday_weekend_is_fresh(self):
+        # Mon 2027-01-18 is Martin Luther King Jr. Day (NYSE closed).
+        self.assertTrue(self._fresh(datetime(2027, 1, 15, 21, 5, tzinfo=timezone.utc),
+                                    datetime(2027, 1, 19, 13, 40, tzinfo=timezone.utc)))
+        # Fri 2026-12-25 Christmas, then the weekend.
+        self.assertTrue(self._fresh(datetime(2026, 12, 24, 21, 5, tzinfo=timezone.utc),
+                                    datetime(2026, 12, 28, 13, 40, tzinfo=timezone.utc)))
+
+    def test_a_missed_trading_day_is_still_stale(self):
+        # Friday's run, then no run on Monday (a trading day): stale on Tuesday.
+        self.assertFalse(self._fresh(datetime(2027, 1, 8, 21, 5, tzinfo=timezone.utc),
+                                     datetime(2027, 1, 12, 13, 40, tzinfo=timezone.utc)))
+        # Midweek, 27 h: stale as before.
+        self.assertFalse(self._fresh(datetime(2027, 1, 12, 13, 0, tzinfo=timezone.utc),
+                                     datetime(2027, 1, 13, 16, 0, tzinfo=timezone.utc)))
+
+    def test_holiday_list_covers_the_next_years(self):
+        for y in (2026, 2027, 2028):
+            self.assertTrue(any(d.year == y for d in H.NYSE_HOLIDAYS), y)
 
     def test_heartbeat_from_the_future_is_not_trusted(self):
         H.write_heartbeat(1, now=NOW + timedelta(hours=3))
@@ -264,6 +326,74 @@ class TestBoardMeetingUsesFEStop(unittest.TestCase):
         with mock.patch.object(H, "own_exits_symbols", side_effect=OSError("disk")):
             self.assertTrue(board_meeting._stop_breached(
                 {"ticker": "ADBE", "pnl_pct": -8.0, "qty": 44}))
+
+
+class TestOnlyFirstEaglesOwnExitsSellItsNames(unittest.TestCase):
+    """open-bugs I11 (2026-12-27). fe_holdings was consulted by main.py's
+    stops, canary, reconciliation and review_agent, but five other sell paths
+    never asked it: board_meeting CLOSE/TRIM (daily 13:30 UTC cron and main.py
+    Step 12), deputy_monitor's 7% stop and 7% drift trim, deputy_agents and
+    manager_agent. A 10% FE name would be trimmed to 7% the day it was bought.
+    The guard sits in order_ledger, where every order passes."""
+
+    def setUp(self):
+        import order_ledger as L
+        self.L = L
+        self.snap = {"positions": {"KO": {"qty": 80, "price": 55.0}}}
+
+    def guard(self, src, own=frozenset({"KO"}), side="OrderSide.SELL", sym="KO", snap=None):
+        req = NS(symbol=sym, side=side, qty=10)
+        with mock.patch.object(H, "own_exits_symbols", lambda held, now=None: set(own)):
+            return self.L._fe_own_exit_guard(req, src, "ALLOW_EXIT",
+                                             self.snap if snap is None else snap)
+
+    def test_board_trim_and_deputy_stop_are_refused(self):
+        for src in ("boardmeeting", "deputymonitor", "deputyagents", "manageragent", "main"):
+            with self.assertRaises(self.L.RiskLimitBlocked, msg=src):
+                self.guard(src)
+
+    def test_fe_own_exit_and_broker_backstop_go_through(self):
+        self.assertIsNone(self.guard("feexecutor"))
+        self.assertIsNone(self.guard("brokerstops"))
+
+    def test_not_an_fe_name_or_exemption_off_goes_through(self):
+        self.assertIsNone(self.guard("boardmeeting", sym="PG"))
+        self.assertIsNone(self.guard("boardmeeting", own=frozenset()))   # stale -> fallback
+
+    def test_buys_and_unreadable_broker_go_through(self):
+        self.assertIsNone(self.guard("boardmeeting", side="OrderSide.BUY"))
+        self.assertIsNone(self.guard("boardmeeting", snap={}))
+
+
+    def test_through_the_real_order_path(self):
+        # The patched TradingClient.submit_order, as every caller uses it:
+        # a sell of FE's KO from this (non-FE) module never reaches the broker.
+        import config  # noqa: F401  installs order_ledger
+        import broker_stops
+        import risk_gate
+        import single_writer
+        from alpaca.trading.client import TradingClient
+        from alpaca.trading.requests import MarketOrderRequest
+        from alpaca.trading.enums import OrderSide, TimeInForce
+        tmp = Path(tempfile.mkdtemp())
+        sent = []
+        snap = {"cash": 2e4, "portfolio_value": 1e5, "open_buys": {},
+                "positions": {"KO": {"qty": 80, "price": 55.0}}}
+        released = []
+        with mock.patch.object(TradingClient, "post", lambda self, path, data=None: sent.append(data)), \
+                mock.patch.object(risk_gate, "snapshot", lambda *a, **k: snap), \
+                mock.patch.object(H, "own_exits_symbols", lambda held, now=None: {"KO"}), \
+                mock.patch.object(broker_stops, "release", lambda c, s: released.append(s) or 0), \
+                mock.patch.object(self.L, "LEDGER", tmp / "ledger.json"), \
+                mock.patch.object(risk_gate, "GATE_LOG", tmp / "gate.json"), \
+                mock.patch.object(single_writer, "BLOCK_LOG", tmp / "sw.json"):
+            c = TradingClient("fake", "fake", paper=True)
+            with self.assertRaises(Exception) as cm:
+                c.submit_order(MarketOrderRequest(symbol="KO", qty=24, side=OrderSide.SELL,
+                                                  time_in_force=TimeInForce.DAY))
+        self.assertIn("BLOCK_FE_OWN_EXITS", str(cm.exception))
+        self.assertEqual(sent, [])
+        self.assertEqual(released, [], "a refused sell released KO's broker stop")
 
 
 if __name__ == "__main__":

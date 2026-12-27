@@ -935,7 +935,8 @@ def run_daily(send_email: bool = True, include_backtest: bool = False):
             logger.info(
                 f"  Trade review complete — {a.get('total_trades',0)} trades | "
                 f"Win rate: {a.get('win_rate','N/A')}% | "
-                f"vs SPY: {a.get('benchmark_delta',0):+.1f}pp"
+                f"firm vs SPY: "
+                f"{'N/A' if a.get('benchmark_delta') is None else format(a['benchmark_delta'], '+.1f') + 'pp'}"
             )
         except Exception as e:
             logger.warning(f"  Trade Review Team error: {e}")

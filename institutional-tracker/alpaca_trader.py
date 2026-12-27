@@ -242,10 +242,19 @@ class AlpacaTrader:
 
         Returns (shares, estimated_cost)
         """
+        # Why this call sized to zero, in words, for submit_buy's skip note.
+        # 2026-12-27: the VM's risk officer reported "88 of 280 approved
+        # orders failed at the broker" for Dec 23-25. None of the 88 reached
+        # the broker: each sized to zero shares here, and the one message
+        # ("insufficient buying power or no price") could not say which of
+        # three causes it was, while buying power was $298k at the time.
+        self.last_size_reason = None
         acct  = self.get_account()
         price = self.get_latest_price(ticker)
 
         if price is None or price <= 0:
+            self.last_size_reason = (f"no price for {ticker} "
+                                     f"(latest ask {price!r}; market closed?)")
             return 0, 0.0
 
         # ── 1. Conviction multiplier (CIT-2026-204 — half-Kelly sizing) ────
@@ -298,6 +307,17 @@ class AlpacaTrader:
 
         shares = int(max_dollars / price)
         cost   = shares * price
+        if shares <= 0:
+            if incremental <= 0:
+                self.last_size_reason = (
+                    f"already at target ({current_weight_pct:.1f}% held, "
+                    f"target {target_pct*100:.1f}%)")
+            elif acct["buying_power"] <= 0:
+                self.last_size_reason = "no buying power"
+            else:
+                self.last_size_reason = (
+                    f"one share (${price:,.2f}) costs more than the "
+                    f"${max_dollars:,.2f} budget")
 
         logger.info(
             f"  Position sizing [{ticker}]: "
@@ -415,7 +435,9 @@ class AlpacaTrader:
 
         if shares <= 0:
             logger.warning(f"  Cannot size position for {ticker} (insufficient buying power or price unavailable)")
-            self.last_buy_skip = "could not size: insufficient buying power or no price"
+            self.last_buy_skip = ("could not size: "
+                                  + (getattr(self, "last_size_reason", None)
+                                     or "insufficient buying power or no price"))
             return None
 
         # Cash floor: never let cash drop below 20% of portfolio value.
