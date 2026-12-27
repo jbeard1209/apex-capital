@@ -245,3 +245,7 @@ institutional-tracker/data/fe_exits_heartbeat.json
 # into it) and its SEC/price cache. Per-host runtime state.
 institutional-tracker/data/fe_funnel_latest.json
 institutional-tracker/data/fe_funnel_cache/
+
+# G8 (2026-12-27): full text of every report the daily digest filed instead of
+# pasting (digest_front_page.archive). Runtime output on each host, never code.
+institutional-tracker/data/digest_archive/
