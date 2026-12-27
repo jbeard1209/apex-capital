@@ -25431,6 +25431,18 @@ class TestEveryBrokerPositionHasAnOwningPod(unittest.TestCase):
         by = {a["symbol"]: a["submitted_by"] for a in data["adoptions"]}
         self.assertEqual("manageragent", by["AAPL"], "the undeclared submitter must stay named")
 
+    def test_a_retired_claim_keeps_who_chose_it(self):
+        """H3 (trade trace 2026-12-26): 112 retired_claims kept the pod but not
+        the source, so who chose a closed position was lost."""
+        pods = {"pod1_rd": {"budget": 100, "positions": {
+            "CLOV": {"qty": 10, "avg_entry": 3.0, "current_price": 2.5,
+                     "signal_source": "rd_team_leader"}}}}
+        out, data = self._sync(pods, {},
+                               {"CLOV": {"pod": "pod1_rd", "source": "ReviewAgent"}})
+        r = data["retired_claims"][-1]
+        self.assertEqual((r["symbol"], r["signal_source"], r["attribution_source"]),
+                         ("CLOV", "rd_team_leader", "ReviewAgent"))
+
     def test_a_second_sync_is_idempotent_and_keeps_broker_quantities(self):
         pods = {"pod1_rd": {"budget": 100, "positions": {}}}
         broker = {"MSFT": {"qty": 8, "price": 500.0}}
@@ -35936,6 +35948,51 @@ class TestFastGateSplitIsTheOneWeShip(unittest.TestCase):
             "the path the Chairman queue and the report readers consult.")
 
 
+class TestEveryTestFileRunsInAGate(unittest.TestCase):
+    """A8 (2026-12-27): CI, the pre-push hook and slow_gate.py ran only
+    test_pipeline_smoke. test_fe_board, test_fe_executor, test_fe_funnel,
+    test_fe_holdings, test_fundamental_trial and test_liveness ran in no gate,
+    and test_fundamental_trial was already erroring on the Mac's Python 3.9
+    (statistics.correlation) with nobody told. First Eagle's own rules lived
+    in exactly those files. Every gate now finds side suites by glob, so a new
+    test_*.py file is covered the day it lands."""
+
+    HERE = Path(__file__).parent
+    GLOB = "ls test_*.py | grep -v '^test_pipeline_smoke.py$' | sed 's/[.]py$//'"
+
+    def _root(self):
+        try:
+            return Path(subprocess.check_output(
+                ["git", "rev-parse", "--show-toplevel"], cwd=str(self.HERE),
+                stderr=subprocess.DEVNULL).decode().strip())
+        except (subprocess.CalledProcessError, FileNotFoundError):
+            self.skipTest("not a git checkout (the VM is rsynced, not cloned)")
+
+    def test_slow_gate_lists_every_other_test_file(self):
+        import slow_gate
+        want = sorted(p.stem for p in self.HERE.glob("test_*.py")
+                      if p.name != "test_pipeline_smoke.py")
+        self.assertIn("test_fe_holdings", want)
+        self.assertEqual(slow_gate.side_suites(), want)
+
+    def test_slow_gate_runs_the_side_suites_in_both_zones(self):
+        src = (self.HERE / "slow_gate.py").read_text()
+        self.assertIn("side_suites()", src.split("def main")[1])
+
+    def test_ci_runs_the_side_suites_in_both_zones(self):
+        wf = (self._root() / ".github" / "workflows" / "tests.yml").read_text()
+        job = wf.split("side-suites:")[1]
+        self.assertIn(self.GLOB, job)
+        self.assertIn("env_tz: UTC", job)
+        self.assertIn("env_tz: America/New_York", job)
+
+    def test_the_pre_push_hook_runs_the_side_suites_in_both_zones(self):
+        hook = (self._root() / "scripts" / "git-hooks" / "pre-push").read_text()
+        self.assertEqual(hook.count(self.GLOB), 1, "computed once, run twice")
+        self.assertRegex(hook, r'TZ=UTC PYTHONUNBUFFERED=1 "\$PY" -m unittest -v \$SIDE_SUITES')
+        self.assertRegex(hook, r'\nPYTHONUNBUFFERED=1 "\$PY" -m unittest -v \$SIDE_SUITES')
+
+
 class TestCategorizerNeverMisrouteCarveOuts(unittest.TestCase):
     """Poison-pill test for the categorizer.
 
@@ -41433,6 +41490,46 @@ class TestHeldStocksKeepAStopAtTheBroker(unittest.TestCase):
         self.assertEqual(rows["MSCI"]["action"], "cancel")
         self.assertEqual(rows["ABBV"]["action"], "place")
 
+    def test_a_first_eagle_name_gets_a_30pct_backstop_not_the_15pct_stop(self):
+        """2026-12-27: Jack ruled (12-26 19:12Z) that First Eagle names follow
+        only FE's own exits (25% hard stop + thesis breaks). A 15% broker stop
+        would sell them first. They keep a resting stop for a dead VM, at 30%,
+        wider than FE's own 25% so FE's code exits first."""
+        import broker_stops as B
+        rows = {r["symbol"]: r for r in B.plan(
+            [self._pos("MSCI", 10, 500.0, 510.0), self._pos("ABBV", 21, 200.0, 210.0)],
+            [self._order("MSCI", 10, 425.0)], 0.15, backstop={"MSCI"}, backstop_pct=0.30)}
+        self.assertEqual((rows["MSCI"]["action"], rows["MSCI"]["stop_price"]), ("replace", 350.0))
+        self.assertIn("First Eagle", rows["MSCI"]["reason"])
+        self.assertEqual(rows["ABBV"]["stop_price"], 170.0)
+
+    def test_refresh_asks_fe_holdings_which_names_are_first_eagles(self):
+        import broker_stops as B, fe_holdings
+        c = MagicMock()
+        c.get_all_positions.return_value = [self._pos("MSCI", 10, 500.0, 510.0),
+                                            self._pos("ABBV", 21, 200.0, 210.0)]
+        c.get_orders.return_value = []
+        seen = {}
+        def own(held_qty=None, now=None):
+            seen.update(held_qty or {})
+            return {"MSCI"}
+        with patch.object(fe_holdings, "own_exits_symbols", side_effect=own):
+            rows = {r["symbol"]: r for r in B.refresh(c, apply=False)}
+        self.assertEqual(seen, {"MSCI": 10.0, "ABBV": 21.0})
+        self.assertEqual(rows["MSCI"]["stop_price"], 350.0)
+        self.assertEqual(rows["ABBV"]["stop_price"], 170.0)
+        c.submit_order.assert_not_called()
+
+    def test_a_broken_fe_check_leaves_every_name_on_the_15pct_stop(self):
+        import broker_stops as B, fe_holdings
+        with patch.object(fe_holdings, "own_exits_symbols", side_effect=RuntimeError("x")):
+            self.assertEqual(B.fe_backstop_symbols([self._pos("MSCI", 10, 500.0, 510.0)]), set())
+
+    def test_the_backstop_is_wider_than_first_eagles_own_stop(self):
+        import config
+        self.assertEqual(config.BROKER_STOP_FE_BACKSTOP_PCT, 0.30)
+        self.assertGreater(config.BROKER_STOP_FE_BACKSTOP_PCT, config.FE_HARD_STOP)
+
     def test_it_runs_at_the_level_jack_chose(self):
         """Jack, 2026-12-26: "Yes, at 15% below cost"."""
         import config
@@ -41829,6 +41926,30 @@ class TestScoreboardReconcilesToTheBroker(unittest.TestCase):
         b = sb.score(lots, 99900.0, self.SPY, "2026-12-22", {"CLOV": 100.0}, oq)
         self.assertEqual(b["status"], "DOES_NOT_RECONCILE")
         self.assertTrue(any("no row" in p for p in b["problems"]), b["problems"])
+
+    def test_same_day_round_trip_has_peak_capital(self):
+        """H5 (2026-12-27): FE's two same-day round trips showed peak $0."""
+        import scoreboard as sb
+        fills = [self._f(1, "LULU", "buy", 10, 100.0, "2026-07-01"),
+                 self._f(2, "LULU", "sell", 10, 99.0, "2026-07-01")]
+        lots, _ = sb.build_lots(fills, lambda f: sb.FE)
+        row = sb._row(list(lots.values()), self.SPY, "2026-12-22")
+        self.assertEqual(row["peak_capital_usd"], 1000.0)
+        self.assertEqual(row["return_on_peak_pct"], -1.0)
+
+    def test_a_short_is_benchmarked_against_shorting_spy(self):
+        """H10 (2026-12-27): a short lot's SPY twin is a short SPY position."""
+        import scoreboard as sb
+        fills = [self._f(1, "XYZ", "sell", 10, 50.0, "2026-06-01"),
+                 self._f(2, "XYZ", "buy", 10, 45.0, "2026-07-01"),
+                 self._f(3, "SH", "buy", 10, 50.0, "2026-06-01"),
+                 self._f(4, "SH", "sell", 10, 45.0, "2026-07-01")]
+        lots, _ = sb.build_lots(fills, lambda f: sb.LEGACY)
+        # SPY 110 -> 105: shorting $500 of SPY made +$22.73; buying it lost that
+        self.assertAlmostEqual(sb.spy_same_money(lots["1"], self.SPY, "2026-12-22"),
+                               -500 * (105 / 110 - 1), 2)
+        self.assertAlmostEqual(sb.spy_same_money(lots["3"], self.SPY, "2026-12-22"),
+                               500 * (105 / 110 - 1), 2)
 
     def test_every_order_ledger_team_writer_has_a_row(self):
         """Producer -> consumer: every pod_ledger.attributing("x") literal in the
@@ -42470,7 +42591,7 @@ class TestRDBreadthReadsTheScoresItWasGiven(unittest.TestCase):
     def test_the_snapshot_uses_it(self):
         src = open(os.path.join(os.path.dirname(os.path.abspath(__file__)),
                                 "rd_team_leader.py")).read()
-        self.assertIn("sector_breadth(assignments)", src)
+        self.assertIn("sector_breadth(assignment_payload", src)
 
 
 class TestFICreditReadsRealSpreads(unittest.TestCase):
@@ -42804,3 +42925,23 @@ class TestFrozenTeamsEarnTheirWayBack(unittest.TestCase):
         got = krp.fetch_scoreboard(run=lambda a, **k: R(
             "no frozen-team scorecard yet at x" if "frozen_team" in a[-1] else "board\n"), local=True)
         self.assertNotIn(krp.FROZEN_TXT, got)
+
+
+class TestRDBreadthCountsEverySector(unittest.TestCase):
+    """F21 (2026-12-27). After F18, breadth was measured over the 8 ASSIGNED
+    sectors, which are the top 8 by score, so it was near 100% by
+    construction and the regime label went from always-BEAR to almost
+    always-BULL. Breadth must count every scored sector."""
+
+    def test_the_snapshot_reads_all_scored(self):
+        src = open(os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                                "rd_team_leader.py")).read()
+        self.assertIn('sector_breadth(assignment_payload.get("all_scored")', src)
+
+    def test_weak_unassigned_sectors_pull_breadth_down(self):
+        import rd_team_leader as rtl
+        rows = [{"sector_name": "S%d" % i, "score_data": {"score": s}}
+                for i, s in enumerate([12, 11, 10, 9, 2, 2, 2, 2, 1, 1])]
+        _, breadth, regime = rtl.sector_breadth(rows)
+        self.assertEqual(breadth, 0.4)
+        self.assertEqual(regime, 0)

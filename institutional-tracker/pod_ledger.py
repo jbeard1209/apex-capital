@@ -549,6 +549,11 @@ def sync_from_broker(broker_positions: Dict[str, dict],
                     "claimed_qty": _f(pos.get("qty")),
                     "last_price": _f(pos.get("current_price"), _f(pos.get("avg_entry"))),
                     "opened_at": pos.get("opened_at"),
+                    # H3 (2026-12-26): who chose it. Both were dropped here,
+                    # so 112 closed positions kept a pod and no chooser.
+                    "signal_source": pos.get("signal_source") or "",
+                    "attribution_source": ((data.get("attribution") or {})
+                                           .get(sym) or {}).get("source") or "",
                     "retired_at": _now_iso(),
                     "reason": "the broker does not hold it — closed elsewhere, or "
                               "never opened on this host",

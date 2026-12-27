@@ -86,7 +86,33 @@ def exempt_symbols() -> set:
         return set()
 
 
-def plan(positions, open_orders, pct: float, exempt=None) -> List[dict]:
+def fe_backstop_symbols(positions) -> set:
+    """First Eagle names that follow only FE's own exits (fe_holdings rules:
+    switched on, heartbeat fresh, every share bought by FE, ledger says pod_fe).
+    Jack, 2026-12-26 19:12Z: FE names skip the account-wide stops and use FE's
+    own 25% stop. They still get a resting broker stop, at the wider
+    BROKER_STOP_FE_BACKSTOP_PCT, in case every host is down. Unknown -> empty
+    set, i.e. the normal 15% stop."""
+    try:
+        import fe_holdings
+        held = {str(getattr(p, "symbol", "")).upper(): _f(getattr(p, "qty", None)) or 0.0
+                for p in positions or []}
+        return set(fe_holdings.own_exits_symbols(held))
+    except Exception as e:
+        logger.warning(f"  [broker_stops] First Eagle list unavailable, normal stops apply: {e}")
+        return set()
+
+
+def _fe_backstop_pct() -> float:
+    try:
+        import config
+        return float(getattr(config, "BROKER_STOP_FE_BACKSTOP_PCT", 0.30))
+    except Exception:
+        return 0.30
+
+
+def plan(positions, open_orders, pct: float, exempt=None,
+         backstop=None, backstop_pct: float = 0.30) -> List[dict]:
     """Pure: what each holding needs. Sends nothing.
 
     positions: broker position objects (symbol, qty, avg_entry_price, current_price).
@@ -115,7 +141,11 @@ def plan(positions, open_orders, pct: float, exempt=None) -> List[dict]:
             out.append(row)
             continue
         long = qty > 0
-        stop = round(entry * (1 - pct) if long else entry * (1 + pct), 2)
+        p_ = pct
+        if sym in (backstop or set()):
+            p_ = backstop_pct
+            row["reason"] = f"First Eagle backstop {backstop_pct:.0%} (FE's own exits act first)"
+        stop = round(entry * (1 - p_) if long else entry * (1 + p_), 2)
         row.update(side="sell" if long else "buy", stop_price=stop, abs_qty=abs(qty))
         # A stop already through the market would fire at once: that is a sale
         # decision, not insurance. The code's own -7% exit owns that case.
@@ -166,7 +196,8 @@ def refresh(client, apply: bool = False) -> List[dict]:
     from alpaca.trading.enums import QueryOrderStatus, OrderSide, TimeInForce
     positions = client.get_all_positions()
     orders = client.get_orders(GetOrdersRequest(status=QueryOrderStatus.OPEN, limit=500))
-    rows = plan(positions, orders, pct, exempt=exempt_symbols())
+    rows = plan(positions, orders, pct, exempt=exempt_symbols(),
+                backstop=fe_backstop_symbols(positions), backstop_pct=_fe_backstop_pct())
     if not (apply and enabled):
         return rows
     for r in rows:
