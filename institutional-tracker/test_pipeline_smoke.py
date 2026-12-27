@@ -42470,7 +42470,7 @@ class TestRDBreadthReadsTheScoresItWasGiven(unittest.TestCase):
     def test_the_snapshot_uses_it(self):
         src = open(os.path.join(os.path.dirname(os.path.abspath(__file__)),
                                 "rd_team_leader.py")).read()
-        self.assertIn("sector_breadth(assignments)", src)
+        self.assertIn("sector_breadth(assignment_payload", src)
 
 
 class TestFICreditReadsRealSpreads(unittest.TestCase):
@@ -42804,3 +42804,23 @@ class TestFrozenTeamsEarnTheirWayBack(unittest.TestCase):
         got = krp.fetch_scoreboard(run=lambda a, **k: R(
             "no frozen-team scorecard yet at x" if "frozen_team" in a[-1] else "board\n"), local=True)
         self.assertNotIn(krp.FROZEN_TXT, got)
+
+
+class TestRDBreadthCountsEverySector(unittest.TestCase):
+    """F21 (2026-12-27). After F18, breadth was measured over the 8 ASSIGNED
+    sectors, which are the top 8 by score, so it was near 100% by
+    construction and the regime label went from always-BEAR to almost
+    always-BULL. Breadth must count every scored sector."""
+
+    def test_the_snapshot_reads_all_scored(self):
+        src = open(os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                                "rd_team_leader.py")).read()
+        self.assertIn('sector_breadth(assignment_payload.get("all_scored")', src)
+
+    def test_weak_unassigned_sectors_pull_breadth_down(self):
+        import rd_team_leader as rtl
+        rows = [{"sector_name": "S%d" % i, "score_data": {"score": s}}
+                for i, s in enumerate([12, 11, 10, 9, 2, 2, 2, 2, 1, 1])]
+        _, breadth, regime = rtl.sector_breadth(rows)
+        self.assertEqual(breadth, 0.4)
+        self.assertEqual(regime, 0)
