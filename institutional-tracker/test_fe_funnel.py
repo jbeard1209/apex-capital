@@ -134,6 +134,20 @@ class TestBalanceSheetIsTheLatestQuarter(unittest.TestCase):
                          ["CY2026Q4I", "CY2026Q3I", "CY2026Q2I", "CY2026Q1I", "CY2025Q4I"])
 
 
+class TestCapexFallbackTags(unittest.TestCase):
+    """B17 (2026-12-27): the screen read capex only from
+    PaymentsToAcquirePropertyPlantAndEquipment. LOPE tags it
+    PaymentsToAcquireProductiveAssets, so its free cash flow was operating
+    cash flow with no capex taken off, which pushed it up the ranking."""
+
+    def test_productive_assets_tag_is_capex(self):
+        cik, p = 1434588, "CY2025"
+        fr = {"NetCashProvidedByUsedInOperatingActivities": {p: {cik: 273.5}},
+              "PaymentsToAcquireProductiveAssets": {p: {cik: 34.8}}}
+        f = F.fundamentals(fr, cik, [2025], ["CY2025Q4I"], [])
+        self.assertAlmostEqual(f["years"][2025]["fcf"], 238.7)
+
+
 class TestCikMap(unittest.TestCase):
     def test_first_listing_wins_and_stale_map_is_rebuilt(self):
         import os
