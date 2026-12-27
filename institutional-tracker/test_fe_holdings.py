@@ -451,3 +451,63 @@ class TestReconciliationKeepsFirstEaglesClaim(unittest.TestCase):
                                       apply=True)
         self.assertNotIn("ADBE", out["attributed_symbols"])
         self.assertEqual(out["deployed_by_pod"].get("pod_fe", 0.0), 0.0)
+
+
+class TestTraceDecidedPositionsStayUnattributed(unittest.TestCase):
+    """2026-12-27 (I17): Jack asked for INTC (the momentum-short rule's) and TMO
+    (no surviving record) to come out of R&D's book. The Nov-20 adoption rule in
+    sync_from_broker gives every unclaimed broker position to R&D (or Macro for
+    ETFs), so moving them by hand lasted until the next reconciliation. A
+    position pinned as unattributed (`"pinned": true`, written from the trade
+    trace) now stays unattributed; everything else still follows the rule."""
+
+    def setUp(self):
+        import pod_ledger
+        self.P = pod_ledger
+        tmp = tempfile.TemporaryDirectory(); self.addCleanup(tmp.cleanup)
+        self.alloc = Path(tmp.name) / "pod_allocations.json"
+        pin = lambda why: {"pod": "unattributed", "source": "trade trace 12-26: " + why,
+                           "at": "2026-12-28T15:00:00", "pinned": True}
+        self.alloc.write_text(json.dumps({"pods": {
+            "pod1_rd": {"budget": 60000.0, "positions": {
+                "ABBV": {"qty": 22, "avg_entry": 200.0, "current_price": 220.0}}},
+            "pod2_ml": {"budget": 0.0, "idle": True, "positions": {}},
+            "pod3_macro": {"budget": 30000.0, "positions": {}}},
+            "reserve": {"balance": 10000.0},
+            "attribution": {"ABBV": {"pod": "pod1_rd", "source": "record_trade"},
+                            "INTC": pin("momentum-short rule"), "TMO": pin("no record")}}))
+        p = mock.patch.object(pod_ledger, "_ALLOCATIONS_PATH", self.alloc)
+        p.start(); self.addCleanup(p.stop)
+        self.broker = {"ABBV": {"qty": 22, "price": 220.0}, "INTC": {"qty": -77, "price": 61.0},
+                       "TMO": {"qty": 7, "price": 728.0}, "XOM": {"qty": 5, "price": 110.0}}
+
+    def test_pinned_positions_are_not_adopted(self):
+        out = self.P.sync_from_broker(self.broker, apply=True)
+        data = json.loads(self.alloc.read_text())
+        self.assertEqual(sorted(out["unattributed_symbols"]), ["INTC", "TMO"])
+        self.assertNotIn("INTC", data["pods"]["pod1_rd"]["positions"])
+        self.assertNotIn("TMO", data["pods"]["pod1_rd"]["positions"])
+        self.assertTrue(data["attribution"]["INTC"]["pinned"])
+        self.assertEqual(data["attribution"]["TMO"]["pod"], "unattributed")
+        # the rest of Jack's Nov-20 rule still applies
+        self.assertIn("XOM", data["pods"]["pod1_rd"]["positions"])
+
+    def test_books_still_add_up_to_the_broker(self):
+        r = self.P.reconcile_to_broker(self.broker, 90000.0, 20000.0)
+        self.assertAlmostEqual(r["pod_deployed_total"] + r["unattributed_value"],
+                               r["broker_positions_value"], places=2)
+        self.assertAlmostEqual(r["unattributed_value"], 77 * 61.0 + 7 * 728.0, places=2)
+
+    def test_an_undeclared_order_does_not_unpin(self):
+        self.P.claim("INTC", None, "main")          # e.g. the short rule adds to INTC
+        self.P.sync_from_broker(self.broker, apply=True)
+        data = json.loads(self.alloc.read_text())
+        self.assertNotIn("INTC", data["pods"]["pod1_rd"]["positions"])
+        self.assertTrue(data["attribution"]["INTC"].get("pinned"))
+
+    def test_a_team_that_really_buys_it_takes_it(self):
+        self.P.claim("TMO", "pod_fe", "feexecutor")
+        self.P.sync_from_broker(self.broker, apply=True)
+        data = json.loads(self.alloc.read_text())
+        self.assertEqual(data["attribution"]["TMO"]["pod"], "pod_fe")
+        self.assertFalse(data["attribution"]["TMO"].get("pinned", False))
