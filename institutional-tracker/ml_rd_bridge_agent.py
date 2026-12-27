@@ -7,7 +7,8 @@ Reads the full R&D output stack, extracts richer per-ticker features than
 the 7 simplified aggregate signals currently in rd_ml_history.json, and
 writes data/rd_ml_bridge_signals.json for the inference pipeline to use.
 
-Also appends a richer snapshot to rd_ml_history.json and queues any newly
+Until 2026-12-27 also appended a snapshot to rd_ml_history.json (F21: no
+longer; rd_team_leader is its one writer). Queues any newly
 detected feature opportunities as IMPLEMENT suggestions in ml_suggestions.json.
 
 Schedule (Mac crontab):
@@ -16,7 +17,7 @@ Schedule (Mac crontab):
 Key outputs
 -----------
   data/rd_ml_bridge_signals.json  — per-ticker R&D features + regime context
-  data/rd_ml_history.json         — appended with richer snapshot
+  (data/rd_ml_history.json is no longer written here: F21, 2026-12-27)
   data/ml_suggestions.json        — new feature IDEAS (REVIEW) if found
 """
 
@@ -47,7 +48,6 @@ _EARNINGS_PREDS    = DATA / "earnings_predictions.json"
 
 # ── Output files ───────────────────────────────────────────────────────────
 _BRIDGE_OUT        = DATA / "rd_ml_bridge_signals.json"
-_ML_HISTORY        = DATA / "rd_ml_history.json"
 _ML_SUGGESTIONS    = DATA / "ml_suggestions.json"
 
 #: Latest-state features. Each run computes current per-ticker R&D features
@@ -260,86 +260,6 @@ def _default_regime() -> dict:
 
 
 # =============================================================================
-# HISTORY UPDATE
-# =============================================================================
-
-def _update_history(ticker_features: dict, regime: dict, research: dict, sector_assign: dict) -> None:
-    """Append a richer snapshot to rd_ml_history.json."""
-    history = _load(_ML_HISTORY)
-    if not isinstance(history, list):
-        history = []
-
-    now = datetime.now(timezone.utc)
-
-    # Aggregate sector signals (mean across all scored sectors)
-    all_scored = sector_assign.get("all_scored", [])
-    sector_snapshots = []
-    for s in all_scored:
-        sd = s.get("score_data", {})
-        sector_snapshots.append({
-            "sector":   s.get("sector_name", ""),
-            "etf":      s.get("etf", ""),
-            "rsi":      float(sd.get("rsi_14", 50) or 50),
-            "trend":    (sd.get("trend") or "neutral").upper(),
-            "ret_1m":   float(sd.get("ret_1m_pct", 0) or 0),
-            "ret_3m":   float(sd.get("ret_3m_pct", 0) or 0),
-            "vol_20d":  float(sd.get("volatility_20d", 20) or 20),
-            "pct_50ma": float(sd.get("pct_from_50ma", 0) or 0),
-        })
-
-    # Summary stats from research report
-    summary = research.get("summary", {}) or {}
-    recs    = research.get("recommendations", []) or []
-    convictions = [float(r.get("conviction", 0) or 0) for r in recs if r.get("conviction")]
-
-    # Derive simplified aggregate signals (keep backwards compat)
-    spy_trend = "bull" if regime.get("rd_regime_bull") else ("bear" if regime.get("rd_regime_bear") else "neutral")
-    macro_map = {"bull": 1, "neutral": 0, "bear": -1}
-
-    bullish_sectors = sum(1 for ss in sector_snapshots if ss["trend"] == "BULLISH")
-    sector_breadth  = bullish_sectors / max(len(sector_snapshots), 1)
-
-    cro_risk = sector_assign.get("cro_risk_level", "LOW")
-    cro_map  = {"LOW": 0, "MEDIUM": 1, "HIGH": 2, "CRITICAL": 3}
-
-    snapshot = {
-        "ts":                    now.isoformat(),
-        "date":                  now.strftime("%Y-%m-%d"),
-        "source":                "rd_ml_bridge_agent",
-        # Backwards-compatible aggregate fields
-        "rd_macro_regime":       macro_map.get(spy_trend, 0),
-        "rd_sector_breadth":     round(sector_breadth, 4),
-        "rd_cro_risk_level":     cro_map.get(cro_risk, 0),
-        "rd_intl_sentiment":     0.0,   # international data not yet integrated
-        "rd_intl_score_raw":     0,
-        "rd_n_high_conviction":  int(summary.get("high_conviction", 0)),
-        "rd_avg_conviction":     round(sum(convictions) / max(len(convictions), 1), 4),
-        # New richer regime fields
-        "regime":                regime,
-        # Per-sector detail
-        "sector_scores":         sector_snapshots,
-        # Ticker coverage stats
-        "n_tickers_tracked":     len(ticker_features),
-        "pct_tickers_bullish":   round(
-            sum(1 for v in ticker_features.values() if v.get("rd_ticker_trend_bullish")) /
-            max(len(ticker_features), 1), 4
-        ),
-        "pct_action_buy":        round(
-            sum(1 for v in ticker_features.values() if v.get("rd_ticker_action_buy")) /
-            max(len(ticker_features), 1), 4
-        ),
-    }
-
-    history.append(snapshot)
-    # Keep last 365 snapshots (2 per day × 365 = ~730 max; trim to 500)
-    if len(history) > 500:
-        history = history[-500:]
-
-    _save(_ML_HISTORY, history)
-    log.info(f"rd_ml_history.json updated ({len(history)} snapshots total)")
-
-
-# =============================================================================
 # SUGGESTION GENERATOR
 # =============================================================================
 
@@ -480,8 +400,13 @@ def run():
     log.info(f"Wrote rd_ml_bridge_signals.json — {len(ticker_features)} tickers, "
              f"regime: {'BULL' if regime_context.get('rd_regime_bull') else 'BEAR' if regime_context.get('rd_regime_bear') else 'NEUTRAL'}")
 
-    # ── update rd_ml_history.json with richer snapshot ─────────────────────
-    _update_history(ticker_features, regime_context, research, sector_assign)
+    # F21 (2026-12-27): no longer appends to rd_ml_history.json. Its rows used
+    # a different breadth (share of BULLISH trends) and regime (SPY trend)
+    # under the same field names as rd_team_leader's, so ml_regime_trainer's
+    # last-row-per-date label flipped between the two writers, and its
+    # history[-500:] trim deleted rd_team_leader's older rows (VM: 500 rows,
+    # earliest Nov 1). rd_team_leader is the one writer; this agent's regime
+    # view is in rd_ml_bridge_signals.json above.
 
     # ── check for new feature opportunities ───────────────────────────────
     _check_and_suggest(ticker_features, regime_context)

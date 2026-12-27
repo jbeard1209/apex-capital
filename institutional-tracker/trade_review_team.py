@@ -57,6 +57,13 @@ logger = logging.getLogger("trade_review_team")
 STATE_PATH        = "data/state.json"
 MANAGER_LOG_PATH  = "data/manager_decisions.json"
 REVIEW_RPT_PATH   = "data/trade_review_report.json"
+# The firm-level "vs SPY" comes from here, not from summed trade percents (G8).
+SCOREBOARD_PATH   = "data/scoreboard.json"
+
+
+def _pp(v) -> str:
+    """'+1.2pp' or 'N/A' — an unknown benchmark is never printed as a number."""
+    return "N/A" if v is None else f"{v:+.1f}pp"
 
 
 # =============================================================================
@@ -163,17 +170,76 @@ class PerformanceAnalystAgent:
     hold-duration patterns, and failure mode classification.
     """
 
-    def _spy_return(self, start: str, end: str) -> float:
-        """SPY return (%) between two ISO date strings."""
+    # ── SPY benchmark (G8, 2026-12-27) ───────────────────────────────────────
+    # This used to download SPY once PER TRADE and return 0.0 on any failure,
+    # then report SUM(trade %) - SUM(SPY %) as "vs SPY ... pp". Two errors:
+    #   1. a failed lookup is not "SPY was flat"; with hundreds of downloads a
+    #      rate limit turned the whole benchmark into 0 and "vs SPY" into the
+    #      plain sum of trade percents;
+    #   2. a sum of percents is a return on nothing: 300 trades of +1% "beat SPY
+    #      by 300pp" whatever their size. On 2026-12-26 the digest and the CRO's
+    #      grade said "+57.7pp vs SPY" while the broker-reconciled scoreboard had
+    #      the firm $18,587 behind SPY.
+    # Now: one SPY download for the whole window; an unknown SPY return stays
+    # None and that trade is left out of the comparison (and counted); the
+    # per-trade number is an AVERAGE; and the firm-level `benchmark_delta` is
+    # the scoreboard's, which is rebuilt from broker fills.
+    def _spy_closes(self, trades: list[dict]):
+        """SPY daily closes covering every trade, or None if unavailable."""
+        dates = [d for t in trades for d in (t.get("entry_date"), t.get("exit_date")) if d]
+        if not dates:
+            return None
         try:
-            df = yf.download("SPY", start=start, end=end,
-                             progress=False, auto_adjust=True)
-            if df.empty or len(df) < 2:
-                return 0.0
-            prices = df["Close"]
-            return float((prices.iloc[-1] - prices.iloc[0]) / prices.iloc[0] * 100)
+            start = (date.fromisoformat(min(dates)) - timedelta(days=7)).isoformat()
+            end = (date.fromisoformat(max(dates)) + timedelta(days=2)).isoformat()
+            df = yf.download("SPY", start=start, end=end, progress=False, auto_adjust=True)
+            if df is None or df.empty:
+                return None
+            close = df["Close"]
+            if isinstance(close, pd.DataFrame):      # newer yfinance: one column per ticker
+                close = close.iloc[:, 0]
+            close = close.dropna()
+            return close if len(close) >= 2 else None
+        except Exception as e:
+            logger.warning(f"  [Performance Analyst] SPY prices unavailable: {e}")
+            return None
+
+    @staticmethod
+    def _spy_return(closes, start: str, end: str) -> Optional[float]:
+        """SPY return (%) from the last close on/before `start` to the last
+        close on/before `end`; None when it cannot be known."""
+        if closes is None or not start or not end:
+            return None
+        try:
+            s = closes[closes.index <= pd.Timestamp(start)]
+            e = closes[closes.index <= pd.Timestamp(end)]
+            if s.empty or e.empty:
+                return None
+            p0, p1 = float(s.iloc[-1]), float(e.iloc[-1])
+            return (p1 - p0) / p0 * 100 if p0 else None
         except Exception:
-            return 0.0
+            return None
+
+    @staticmethod
+    def _firm_vs_spy(path: Optional[str] = None) -> dict:
+        """Firm vs SPY from the reconciled scoreboard: account P&L % minus SPY %
+        since inception, on the same $100,000. Empty dict if the scoreboard is
+        missing or does not reconcile (then no number is shown at all)."""
+        try:
+            with open(path or SCOREBOARD_PATH) as f:
+                board = json.load(f)
+            a = board.get("account") or {}
+            if board.get("status") != "RECONCILED":
+                return {"why": f"scoreboard {board.get('date')} is {board.get('status')}"}
+            if a.get("pnl_pct") is None or a.get("spy_since_inception_pct") is None:
+                return {"why": "scoreboard has no account or SPY figure"}
+            return {
+                "pp": round(float(a["pnl_pct"]) - float(a["spy_since_inception_pct"]), 2),
+                "usd": a.get("vs_spy_usd"),
+                "as_of": board.get("date"),
+            }
+        except (OSError, ValueError, TypeError) as e:
+            return {"why": f"scoreboard unavailable: {e}"}
 
     def _classify_failure(self, trade: dict) -> Optional[str]:
         """Classify why a losing trade lost, if discernible."""
@@ -207,6 +273,8 @@ class PerformanceAnalystAgent:
                 "best_trade":      None,
                 "worst_trade":     None,
                 "benchmark_delta": None,
+                "avg_excess_per_trade_pp": None,
+                "spy_trades_compared": 0,
                 "failure_modes":   {},
                 "sector_stats":    {},
                 "lessons":         ["Insufficient trade history — no closed positions yet."],
@@ -225,13 +293,17 @@ class PerformanceAnalystAgent:
         best  = max(trades, key=lambda t: t["pnl_pct"])
         worst = min(trades, key=lambda t: t["pnl_pct"])
 
-        # Benchmark comparison (SPY for same periods)
-        portfolio_total = sum(t["pnl_pct"] for t in trades)
-        spy_total       = 0.0
+        # Benchmark comparison. Per trade: the AVERAGE of (trade % - SPY % over
+        # the same dates), only where SPY is known. Firm level: the scoreboard.
+        closes = self._spy_closes(trades)
+        excess = []
         for t in trades:
-            if t.get("entry_date") and t.get("exit_date"):
-                spy_total += self._spy_return(t["entry_date"], t["exit_date"])
-        benchmark_delta = portfolio_total - spy_total
+            r = self._spy_return(closes, t.get("entry_date"), t.get("exit_date"))
+            if r is not None:
+                excess.append(t["pnl_pct"] - r)
+        avg_excess = (sum(excess) / len(excess)) if excess else None
+        firm = self._firm_vs_spy()
+        benchmark_delta = firm.get("pp")          # None unless the scoreboard reconciles
 
         # Failure mode breakdown
         failure_modes: dict[str, int] = defaultdict(int)
@@ -304,13 +376,13 @@ class PerformanceAnalystAgent:
                 "This suggests excessive reaction to short-term noise. "
                 "Consider requiring minimum 7-day hold before momentum-reversal exits."
             )
-        if benchmark_delta < -5:
+        if benchmark_delta is not None and benchmark_delta < -5:
             pattern_flags.append(
                 f"UNDERPERFORMING SPY by {abs(benchmark_delta):.1f}pp: "
                 "Portfolio is generating less alpha than a passive index. "
                 "Reassess the momentum-capture strategy's sector and timing parameters."
             )
-        elif benchmark_delta > 5:
+        elif benchmark_delta is not None and benchmark_delta > 5:
             pattern_flags.append(
                 f"OUTPERFORMING SPY by {benchmark_delta:.1f}pp: "
                 "Strategy is generating genuine alpha. Continue current approach."
@@ -348,9 +420,9 @@ class PerformanceAnalystAgent:
                 f"Worst trade: {worst['ticker']} ({worst['pnl_pct']:.1f}%). "
                 "Understand what went wrong before re-entering similar setups."
             )
-        if benchmark_delta != 0:
+        if benchmark_delta is not None:
             lessons.append(
-                f"vs SPY (same periods): {benchmark_delta:+.1f}pp. "
+                f"Firm vs SPY (reconciled scoreboard, same $100k): {benchmark_delta:+.1f}pp. "
                 + ("Active management is adding value." if benchmark_delta > 0 else
                    "Consider reducing active bets and letting more capital track momentum ETFs.")
             )
@@ -365,7 +437,7 @@ class PerformanceAnalystAgent:
                     "non-obvious pattern in the data and state it as an actionable lesson.",
                     f"{len(trades)} closed trades | win rate {win_rate:.0f}% | "
                     f"avg win +{avg_win:.1f}% vs avg loss {avg_loss:.1f}% | "
-                    f"avg hold {avg_hold:.0f}d | vs SPY {benchmark_delta:+.1f}pp\n"
+                    f"avg hold {avg_hold:.0f}d | {_pp(benchmark_delta)} vs SPY\n"
                     f"Failure modes: {fm}\n"
                     f"Win rate by hold-period: {win_by_hold}\n"
                     "2 sentences: the most important lesson the rule-based analysis missed.",
@@ -378,7 +450,8 @@ class PerformanceAnalystAgent:
 
         logger.info(
             f"  [Performance Analyst] Win rate: {win_rate:.0f}% | "
-            f"Avg P&L: {avg_pnl:+.2f}% | vs SPY: {benchmark_delta:+.1f}pp"
+            f"Avg P&L: {avg_pnl:+.2f}% | firm vs SPY: {_pp(benchmark_delta)} | "
+            f"avg trade vs SPY: {_pp(avg_excess)} on {len(excess)}/{len(trades)} trades"
         )
 
         return {
@@ -390,8 +463,13 @@ class PerformanceAnalystAgent:
             "avg_hold_days":     round(avg_hold, 1),
             "best_trade":        {"ticker": best["ticker"],  "pnl_pct": best["pnl_pct"]},
             "worst_trade":       {"ticker": worst["ticker"], "pnl_pct": worst["pnl_pct"]},
-            "benchmark_delta":   round(benchmark_delta, 2),
-            "spy_total_same_periods": round(spy_total, 2),
+            "benchmark_delta":   benchmark_delta,
+            "benchmark_source":  (f"scoreboard (broker fills) {firm.get('as_of')}"
+                                  if benchmark_delta is not None else
+                                  f"unavailable: {firm.get('why', 'unknown')}"),
+            "firm_vs_spy_usd":   firm.get("usd"),
+            "avg_excess_per_trade_pp": round(avg_excess, 2) if avg_excess is not None else None,
+            "spy_trades_compared": len(excess),
             "failure_modes":     dict(failure_modes),
             "hold_distribution": hold_distribution,
             "win_rate_by_hold":  win_by_hold,
@@ -454,7 +532,7 @@ class ReviewTeamLeader:
         total   = analytics["total_trades"]
         win_r   = analytics.get("win_rate") or 0
         avg_p   = analytics.get("avg_pnl_pct") or 0
-        bd      = analytics.get("benchmark_delta") or 0
+        bd      = analytics.get("benchmark_delta")     # None = unknown, never "0 = matched SPY"
         fails   = analytics.get("failure_modes", {})
 
         grade_impact = "NEUTRAL"
@@ -463,17 +541,18 @@ class ReviewTeamLeader:
         if total < 3:
             notes.append("Too few closed trades for statistical significance.")
         else:
-            if win_r >= 55 and bd >= 0:
+            # POSITIVE needs a KNOWN benchmark: an unknown one is not "beat SPY".
+            if win_r >= 55 and bd is not None and bd >= 0:
                 grade_impact = "POSITIVE"
-                notes.append(f"Strong historical performance: {win_r:.0f}% win rate, +{bd:.1f}pp vs SPY.")
-            elif win_r < 40 or bd < -5:
+                notes.append(f"Strong historical performance: {win_r:.0f}% win rate, {_pp(bd)} vs SPY.")
+            elif win_r < 40 or (bd is not None and bd < -5):
                 grade_impact = "NEGATIVE"
                 notes.append(
-                    f"Weak historical performance: {win_r:.0f}% win rate, {bd:+.1f}pp vs SPY. "
+                    f"Weak historical performance: {win_r:.0f}% win rate, {_pp(bd)} vs SPY. "
                     "Should weigh against Manager Agent grade."
                 )
             else:
-                notes.append(f"Adequate historical performance: {win_r:.0f}% win rate, {bd:+.1f}pp vs SPY.")
+                notes.append(f"Adequate historical performance: {win_r:.0f}% win rate, {_pp(bd)} vs SPY.")
 
             if fails.get("stop_loss_triggered", 0) > total * 0.3:
                 grade_impact = "NEGATIVE"
@@ -540,7 +619,7 @@ class ReviewTeamLeader:
                     f"Closed trades: {analytics['total_trades']} | "
                     f"Win rate: {analytics.get('win_rate','?')}% | "
                     f"Avg P&L: {analytics.get('avg_pnl_pct',0):+.1f}% | "
-                    f"vs SPY: {analytics.get('benchmark_delta',0):+.1f}pp\n"
+                    f"Firm vs SPY: {_pp(analytics.get('benchmark_delta'))}\n"
                     f"Top lessons: {_lessons}\n"
                     f"Patterns: {_patterns}\n"
                     f"Directives: {_dir_text}\n\n"
@@ -574,7 +653,7 @@ class ReviewTeamLeader:
         logger.info(
             f"  Summary: {analytics['total_trades']} trades | "
             f"Win rate: {analytics.get('win_rate','N/A')}% | "
-            f"vs SPY: {analytics.get('benchmark_delta',0):+.1f}pp"
+            f"firm vs SPY: {_pp(analytics.get('benchmark_delta'))}"
         )
         logger.info(f"  Manager directives: {len(manager_directives)}")
         logger.info(f"  Pattern flags: {len(analytics.get('pattern_flags', []))}")
@@ -605,7 +684,8 @@ def _build_html_report(report: dict) -> str:
         "#f0883e" if (a["win_rate"] or 0) >= 40 else
         "#f85149"
     )
-    bd_color  = "#3fb950" if (a["benchmark_delta"] or 0) >= 0 else "#f85149"
+    bd_color  = ("#8b949e" if a.get("benchmark_delta") is None else
+                 "#3fb950" if a["benchmark_delta"] >= 0 else "#f85149")
     pnl_color = "#3fb950" if (a["avg_pnl_pct"] or 0) >= 0 else "#f85149"
 
     # Trade rows (most recent 20)
@@ -683,8 +763,9 @@ def _build_html_report(report: dict) -> str:
       <div style="font-size:22px;font-weight:bold;color:{pnl_color};">{'—' if a.get('avg_pnl_pct') is None else f"{a['avg_pnl_pct']:+.2f}%"}</div>
     </div>
     <div>
-      <div style="color:#8b949e;font-size:11px;text-transform:uppercase;">vs SPY (same periods)</div>
-      <div style="font-size:22px;font-weight:bold;color:{bd_color};">{'—' if a.get('benchmark_delta') is None else f"{a['benchmark_delta']:+.2f}pp"}</div>
+      <div style="color:#8b949e;font-size:11px;text-transform:uppercase;">Firm vs SPY (reconciled scoreboard)</div>
+      <div style="font-size:22px;font-weight:bold;color:{bd_color};">{_pp(a.get('benchmark_delta'))}{'' if a.get('firm_vs_spy_usd') is None else f" (${a['firm_vs_spy_usd']:+,.0f})"}</div>
+      <div style="color:#8b949e;font-size:11px;">avg closed trade vs SPY: {_pp(a.get('avg_excess_per_trade_pp'))} on {a.get('spy_trades_compared', 0)} of {a['total_trades']}</div>
     </div>
     <div>
       <div style="color:#8b949e;font-size:11px;text-transform:uppercase;">Avg Hold</div>
@@ -755,25 +836,35 @@ def _build_html_report(report: dict) -> str:
 # EMAIL
 # =============================================================================
 
+def _subject_and_metrics(report: dict) -> tuple:
+    """Subject line and key metrics. "vs SPY" is the reconciled firm number,
+    or N/A; the per-trade average is labelled as such (G8)."""
+    a = report["analytics"]
+    wr = a.get("win_rate")
+    subject = (
+        f"Apex Capital — Trade Review | "
+        f"Win Rate:{'N/A' if wr is None else wr}% | "
+        f"Firm vs SPY:{_pp(a.get('benchmark_delta'))} | "
+        f"{datetime.now().strftime('%b %d, %Y')}"
+    )
+    usd = a.get("firm_vs_spy_usd")
+    key_metrics = {
+        "Closed Trades":  str(a["total_trades"]),
+        "Win Rate":       "N/A" if wr is None else f"{wr:.1f}%",
+        "Avg P&L":        "N/A" if a.get("avg_pnl_pct") is None else f"{a['avg_pnl_pct']:+.2f}%",
+        "Firm vs SPY":    _pp(a.get("benchmark_delta")) + ("" if usd is None else f" (${usd:+,.0f})"),
+        "Avg trade vs SPY": _pp(a.get("avg_excess_per_trade_pp")),
+    }
+    return subject, key_metrics
+
+
 def _email_chairman(report: dict) -> None:
     try:
         from email_sender import send_daily_report
         from creative_agent import polish_email
 
         html    = _build_html_report(report)
-        a       = report["analytics"]
-        subject = (
-            f"Apex Capital — Trade Review | "
-            f"Win Rate:{a.get('win_rate','N/A')}% | "
-            f"vs SPY:{a.get('benchmark_delta',0):+.1f}pp | "
-            f"{datetime.now().strftime('%b %d, %Y')}"
-        )
-        key_metrics = {
-            "Closed Trades":  str(a["total_trades"]),
-            "Win Rate":       f"{a.get('win_rate',0):.1f}%",
-            "Avg P&L":        f"{a.get('avg_pnl_pct',0):+.2f}%",
-            "vs SPY":         f"{a.get('benchmark_delta',0):+.2f}pp",
-        }
+        subject, key_metrics = _subject_and_metrics(report)
         polished = polish_email(html, subject, "review_team", key_metrics)
         success  = send_daily_report(html_body=polished, subject=subject, paper_day=0,
                                      sender_name="review_team")

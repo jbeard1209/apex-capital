@@ -516,20 +516,6 @@ class TestUnknownTickerDoesNotSinkTheBatch(unittest.TestCase):
         self.assertIn("not in the trial universe", out[0]["notes"][0])
 
 
-class TestHandBuiltValueTravels(unittest.TestCase):
-    def test_thesis_model_value_reaches_the_call(self):
-        th = {"date": "2026-12-26", "written_by": "x", "why_market_wrong": "w" * 210,
-              "evidence": "e", "what_proves_it_wrong": "p",
-              "kill_criteria": [{"metric": "price", "op": "<", "value": 1, "why": "y"}],
-              "model_value_per_share": 298.0}
-        src = open(ft.__file__).read()
-        self.assertIn('"model_value_per_share": c.get("model_value_per_share")', src)
-        self.assertIn('th.get("model_value_per_share")', src)
-        t, why = ft.thesis_for("ADBE", date(2026, 12, 27), {"ADBE": th})
-        self.assertEqual(why, "")
-        self.assertEqual(t["model_value_per_share"], 298.0)
-
-
 class TestSplitAfterTheShareCount(unittest.TestCase):
     """open-bugs I13 (2026-12-27). The share count is the 10-Q cover page;
     prices are Yahoo's split-adjusted closes. After a 2:1 split between the
@@ -567,6 +553,20 @@ class TestSplitAfterTheShareCount(unittest.TestCase):
                               closes_fn=closes_stub({"PG": {d: 10.0 for d in days}}),
                               today=today, splits_fn=boom)
         self.assertEqual(c["status"], "CHECK_DATA")
+
+
+class TestHandBuiltValueTravels(unittest.TestCase):
+    def test_thesis_model_value_reaches_the_call(self):
+        th = {"date": "2026-12-26", "written_by": "x", "why_market_wrong": "w" * 210,
+              "evidence": "e", "what_proves_it_wrong": "p",
+              "kill_criteria": [{"metric": "price", "op": "<", "value": 1, "why": "y"}],
+              "model_value_per_share": 298.0}
+        src = open(ft.__file__).read()
+        self.assertIn('"model_value_per_share": c.get("model_value_per_share")', src)
+        self.assertIn('th.get("model_value_per_share")', src)
+        t, why = ft.thesis_for("ADBE", date(2026, 12, 27), {"ADBE": th})
+        self.assertEqual(why, "")
+        self.assertEqual(t["model_value_per_share"], 298.0)
 
 
 if __name__ == "__main__":

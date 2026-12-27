@@ -260,6 +260,13 @@ GOVERNED_REFUSALS = ("BLOCK_", "POD BUDGET", "SINGLEWRITERBLOCKED",
                      "SINGLE-WRITER", "RISKLIMITBLOCKED", "CIRCUIT BREAKER")
 
 
+# manager_agent writes "not placed: <why>" when submit_buy declined to send
+# an order. Unless <why> is a firm control (a BLOCK_ verdict, above), the
+# order never reached Alpaca: it is a skip in our own code, not a failure at
+# the broker.
+NOT_SENT_PREFIX = "NOT PLACED:"
+
+
 def _execution_partition(cycles: list) -> dict:
     """Split APPROVED decisions into the four states they can actually be in.
 
@@ -283,6 +290,12 @@ def _execution_partition(cycles: list) -> dict:
       governed    a firm control refused it (risk gate, pod budget, single
                   writer) — designed behaviour, reported as such
       ungoverned  the broker or the code failed — Engineering's
+      skipped     our own code declined to send it ("not placed: could not
+                  size ...", max positions). It never reached the broker, so
+                  it is not a broker failure either. Added 2026-12-27: the VM
+                  reported "88 of 280 approved order(s) failed at the broker
+                  ... check Alpaca API connectivity" for Dec 23-25, and all 88
+                  were sizing skips that never left the process.
       silent      APPROVED, actionable, and NO execution record exists at all.
                   Nothing tried. This is the only one that means what the old
                   message claimed, and it is the one worth waking someone for.
@@ -294,7 +307,7 @@ def _execution_partition(cycles: list) -> dict:
     """
     executed = 0
     actionable = 0
-    governed, ungoverned, silent = [], [], []
+    governed, ungoverned, skipped, silent = [], [], [], []
 
     for decisions, executions in cycles:
         pools: dict = {}
@@ -321,14 +334,19 @@ def _execution_partition(cycles: list) -> dict:
                 err  = str(record.get("error") or record.get("note") or "").strip()
                 item = {"ticker": ticker, "action": action, "error": err}
                 upper = err.upper()
-                (governed if any(t in upper for t in GOVERNED_REFUSALS)
-                 else ungoverned).append(item)
+                if any(t in upper for t in GOVERNED_REFUSALS):
+                    governed.append(item)
+                elif upper.startswith(NOT_SENT_PREFIX):
+                    skipped.append(item)
+                else:
+                    ungoverned.append(item)
 
     return {
         "actionable": actionable,
         "executed":   executed,
         "governed":   governed,
         "ungoverned": ungoverned,
+        "skipped":    skipped,
         "silent":     silent,
         # None, never 0.0 — see memory `fallback-that-means-act`. There is no
         # honest execution rate over zero executable orders, and substituting
@@ -446,7 +464,10 @@ def evaluate_manager_agent(manager_log: list[dict],
             n_trades = tr.get("analytics", {}).get("total_trades", 0)
             if n_trades >= 5:
                 impact = ri.get("grade_impact", "NEUTRAL")
-                bench_delta = tr.get("analytics", {}).get("benchmark_delta", 0) or 0
+                # None = the reconciled scoreboard had no number (G8): not "matched SPY".
+                _bd = tr.get("analytics", {}).get("benchmark_delta")
+                bench_delta = _bd or 0
+                _bd_txt = "N/A" if _bd is None else f"{_bd:+.1f}pp"
                 win_rate = ri.get("win_rate", 0)
                 if impact == "POSITIVE":
                     score = min(100, score + 8)
@@ -472,7 +493,7 @@ def evaluate_manager_agent(manager_log: list[dict],
                         score = max(0, score - 10)
                         trade_review_note = (
                             f"Historical win rate {win_rate:.0f}% "
-                            f"({bench_delta:+.1f}pp vs SPY) -10 pts."
+                            f"({_bd_txt} vs SPY) -10 pts."
                         )
     except Exception:
         pass
@@ -529,6 +550,15 @@ def evaluate_manager_agent(manager_log: list[dict],
             f"{len(_u)} of {ex_part['actionable']} approved order(s) failed at the "
             f"broker: {_u[0].get('error', '')[:90]}")
         recommendations.append("Investigate execution failures — check Alpaca API connectivity")
+    elif ex_part["skipped"]:
+        _k = ex_part["skipped"]
+        weaknesses.append(
+            f"{len(_k)} of {ex_part['actionable']} approved order(s) were never "
+            f"sent: our code declined them before the broker "
+            f"({_k[0].get('error', '')[:90]})")
+        recommendations.append(
+            "Read the 'not placed' reason (sizing, price, max positions); the "
+            "broker never saw these orders, so its connection is not the cause.")
     elif ex_part["governed"]:
         _g = ex_part["governed"]
         strengths.append(

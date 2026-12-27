@@ -98,6 +98,16 @@ def setUpModule():
     _REAL_LIVE_STATE.append((fi_credit_monitor, "_fred_latest",
                              fi_credit_monitor._fred_latest))
     fi_credit_monitor._fred_latest = lambda series_id: (None, None)
+    # G8 (2026-12-27): flush_digest builds digest_front_page, which by default
+    # asks the broker for positions and writes data/digest_archive/. No test may
+    # reach the broker or append fixture reports to the real archive.
+    import digest_front_page
+    _REAL_LIVE_STATE.append((digest_front_page, "DEFAULTS", digest_front_page.DEFAULTS))
+    digest_front_page.DEFAULTS = dict(
+        archive_dir=Path(_DISPATCH_SANDBOX.name) / "live_state" / "digest_archive",
+        broker_rows=lambda: [],
+        fe_status=lambda: {"buying": "test", "holdings": []},
+        issues=lambda: "")
 
 
 def tearDownModule():
@@ -6553,7 +6563,7 @@ class TestAStalePriceCacheIsNotACachedPrice(unittest.TestCase):
 
     def _series(self, last):
         import pandas as pd
-        idx = pd.bdate_range(end=last, periods=300)
+        idx = pd.bdate_range(end=last, periods=310)[-300:]   # pandas 3: weekend end
         return pd.Series(range(300), index=idx, dtype=float)
 
     def test_an_old_series_needs_a_refresh(self):
@@ -6735,7 +6745,9 @@ class TestLiveSnapshotsCarryPriceFeatures(unittest.TestCase):
     def _history(self):
         import pandas as pd
         from datetime import date, timedelta
-        idx = pd.bdate_range(end=pd.Timestamp(date.today()), periods=300)
+        # [-300:]: pandas 3 returns 299 dates when `end` is a weekend
+        # (red on the VM every Saturday/Sunday slow_gate run, 2026-12-27).
+        idx = pd.bdate_range(end=pd.Timestamp(date.today()), periods=310)[-300:]
         # steady climb to a 52w high 30 sessions ago, then a 10% slide
         px = [100 + i * 0.5 for i in range(270)]
         top = px[-1]
@@ -15397,11 +15409,27 @@ class TestCoherenceLaws(unittest.TestCase):
         try:
             cl._scheduled_pipeline_runs_today = lambda now: 0
             with patch.object(cl, "_this_host", lambda: "apexcapitalc"), \
+                 patch.object(cl, "_crontab_pipeline_lines", lambda: []), \
                  patch.object(cl, "_designated_pipeline_host", lambda: "apexcapitalc"):
                 r = cl.law_runs_match_schedule()
             self.assertEqual(r.verdict, cl.VIOLATED, r.detail)
         finally:
             cl._scheduled_pipeline_runs_today = real
+
+    def test_a_weekend_is_not_an_unscheduled_pipeline(self):
+        """Digest 2026-12-26 (a Saturday): "its crontab schedules main.py ZERO
+        times. The pipeline is not scheduled anywhere." main.py's lines are
+        weekday-only, so today's count is 0 on every weekend."""
+        cl = self._law_sources()
+        line = "45 13,15,17,19 * * 1-5 cd ~/institutional-tracker && python3 main.py"
+        sat = datetime(2026, 12, 26, 14, 30)
+        with patch.object(cl, "_crontab_pipeline_lines", lambda: [line]), \
+             patch.object(cl, "_this_host", lambda: "apexcapitalc"), \
+             patch.object(cl, "_designated_pipeline_host", lambda: "apexcapitalc"):
+            self.assertEqual(cl._scheduled_pipeline_runs_today(sat), 0)
+            r = cl.law_runs_match_schedule(now=sat)
+        self.assertNotEqual(r.verdict, cl.VIOLATED, r.detail)
+        self.assertNotIn("ZERO", r.detail)
 
     def test_an_unreadable_schedule_is_not_reported_as_zero(self):
         """None and 0 mean opposite things and must not collapse."""
@@ -20004,11 +20032,17 @@ class TestBoardIssueLedger(unittest.TestCase):
     def test_the_digest_renders_the_issues_section(self):
         """email_buffer must actually call digest_section, and the template must
         actually interpolate it. Either half missing = a silent no-op."""
-        src = (Path(__file__).resolve().parent / "email_buffer.py").read_text()
+        # G8 (2026-12-27): the digest body is built by digest_front_page, which
+        # owns the Issues & fixes section; email_buffer places that body.
+        here = Path(__file__).resolve().parent
+        src = (here / "digest_front_page.py").read_text()
         self.assertIn("board_issue_ledger", src, "the digest never asks for the section")
         self.assertIn("digest_section", src)
-        self.assertIn("{issues_html}", src,
+        self.assertIn("issues_html", src.split("def build(")[1].split("return {")[0],
                       "the section is built and then not placed in the email body")
+        eb = (here / "email_buffer.py").read_text()
+        self.assertIn("digest_front_page.build", eb)
+        self.assertIn("{sections_html}", eb)
 
     def test_the_briefing_routes_its_alerts_through_the_ledger(self):
         src = (Path(__file__).resolve().parent / "morning_briefing.py").read_text()
@@ -22656,7 +22690,7 @@ class TestEveryOrderRecordsTheTeamThatChoseIt(unittest.TestCase):
 
     def test_an_unknown_source_is_unattributed_not_rd(self):
         """H4: every unknown source_agent fell through to pod1_rd."""
-        self.assertIsNone(self._run(self._decision(source_agent="SignalEngine_13F_x")))
+        self.assertIsNone(self._run(self._decision(source_agent="SomeNewAgent_x")))
         self.assertEqual(self._run(self._decision(source_agent="ML_LongTerm")), "pod2_ml")
         self.assertEqual(self._run(self._decision(source_agent="pod3_macro_director")),
                          "pod3_macro")
@@ -29202,7 +29236,16 @@ class TestASubjectIsNotAnIdentity(unittest.TestCase):
             self._row("[CRO REPORT] Risk:MODERATE", "grade A"),
         ])
         self.assertEqual(1, stamp["reports"])
-        self.assertIn("grade A", html)
+        self.assertIn("[CRO REPORT] Risk:MODERATE", html)
+        # G8 (2026-12-27): a frozen-team report is named in the email and its
+        # body is saved to the digest archive instead of pasted. The kept copy
+        # must still be the freshest.
+        import digest_front_page
+        arch = sorted(Path(digest_front_page.DEFAULTS["archive_dir"]).glob("*.json"))[-1]
+        bodies = [r.get("html_body") for r in json.loads(arch.read_text())
+                  if r.get("subject") == "[CRO REPORT] Risk:MODERATE"]
+        self.assertIn("grade A", bodies[-1])
+        self.assertNotIn("grade B", bodies)
 
     def test_two_subjects_are_still_two_reports(self):
         html, stamp = self._flush([self._row("A", "one"), self._row("B", "two")])
@@ -35568,11 +35611,14 @@ class TestHedgeExemptionOutcomeTracking(unittest.TestCase):
 
         out = self.heo.grade_outcomes(snap=snap)
         self.assertEqual(1, out["graded"])
-        self.assertEqual(1, out["worked"])
+        # H9 (2026-12-27): this used to assert WORKED because the BOOK's beta
+        # fell (0.50 -> 0.30) after the hedge was gone. A hedge that is off the
+        # book reduces nothing; the fall was the SPY sale. Lost money -> FAILED.
+        self.assertEqual(1, out["failed"])
         rows = json.loads(self.heo.OUTCOMES_PATH.read_text())
-        self.assertEqual("WORKED", rows[0]["status"])
+        self.assertEqual("FAILED", rows[0]["status"])
         self.assertIsNotNone(rows[0]["ts_close"])
-        # SH BUY at 45, closed at 40 → −$500 P&L; still WORKED because beta shrank.
+        # SH BUY at 45, closed at 40 → −$500 P&L.
         self.assertAlmostEqual(-500.0, rows[0]["pnl_usd"], places=1)
 
     def test_failed_verdict_needs_both_flat_beta_and_loss(self):
@@ -35605,10 +35651,10 @@ class TestHedgeExemptionOutcomeTracking(unittest.TestCase):
         rows = []
         # 6 FAILED and 4 WORKED → 60% failure rate, > 40% threshold.
         for i in range(6):
-            rows.append({"id": f"f{i}", "status": "FAILED",
+            rows.append({"id": f"f{i}", "status": "FAILED", "grade_rule": "v2",
                          "ts_close": (now - timedelta(days=10 - i)).isoformat()})
         for i in range(4):
-            rows.append({"id": f"w{i}", "status": "WORKED",
+            rows.append({"id": f"w{i}", "status": "WORKED", "grade_rule": "v2",
                          "ts_close": (now - timedelta(days=1)).isoformat()})
         self.heo.OUTCOMES_PATH.write_text(json.dumps(rows))
         self.assertTrue(self.heo.is_enabled(), "state should default enabled")
@@ -35623,7 +35669,7 @@ class TestHedgeExemptionOutcomeTracking(unittest.TestCase):
     def test_auto_disable_does_not_fire_on_small_sample(self):
         """Three failures in three uses is bad luck, not a pattern."""
         now = datetime.now(timezone.utc)
-        rows = [{"id": f"f{i}", "status": "FAILED",
+        rows = [{"id": f"f{i}", "status": "FAILED", "grade_rule": "v2",
                  "ts_close": (now - timedelta(days=1)).isoformat()}
                 for i in range(3)]
         self.heo.OUTCOMES_PATH.write_text(json.dumps(rows))
@@ -35958,6 +36004,31 @@ class TestFastGateSplitIsTheOneWeShip(unittest.TestCase):
             "the path the Chairman queue and the report readers consult.")
 
 
+class TestATestThatRedirectsTheOrderLedgerRedirectsItsHistoryToo(unittest.TestCase):
+    """order_ledger.record() writes TWO files: LEDGER and the append-only
+    HISTORY (data/order_history.jsonl), the append-only trail kept so every
+    order can be traced to a team. test_fe_executor and test_fe_holdings
+    redirected LEDGER only, so every run of them appended fake orders to the
+    live history: on the VM, 2026-12-27 03:55-03:56 UTC, the nightly gate left
+    two KO 165 "feexecutor" BUYs and two ADBE 44 "testfeholdings" rows
+    (order_id "x"). The broker never saw either. A test that points LEDGER at
+    a temp file and leaves HISTORY live is the shape; this pins it shut.
+    """
+
+    def test_every_ledger_redirect_also_redirects_history(self):
+        import glob
+        offenders = []
+        here = os.path.dirname(os.path.abspath(__file__))
+        for f in sorted(glob.glob(os.path.join(here, "test_*.py"))):
+            src = open(f, encoding="utf-8").read()
+            if re.search(r'order_ledger,\s*"LEDGER"', src) and \
+                    not re.search(r'order_ledger,\s*"HISTORY"', src):
+                offenders.append(os.path.basename(f))
+        self.assertEqual(offenders, [],
+                         "these tests send order_ledger.LEDGER to a temp file but "
+                         "leave HISTORY pointed at the live order_history.jsonl")
+
+
 class TestEveryTestFileRunsInAGate(unittest.TestCase):
     """A8 (2026-12-27): CI, the pre-push hook and slow_gate.py ran only
     test_pipeline_smoke. test_fe_board, test_fe_executor, test_fe_funnel,
@@ -36001,6 +36072,128 @@ class TestEveryTestFileRunsInAGate(unittest.TestCase):
         self.assertEqual(hook.count(self.GLOB), 1, "computed once, run twice")
         self.assertRegex(hook, r'TZ=UTC PYTHONUNBUFFERED=1 "\$PY" -m unittest -v \$SIDE_SUITES')
         self.assertRegex(hook, r'\nPYTHONUNBUFFERED=1 "\$PY" -m unittest -v \$SIDE_SUITES')
+
+
+class TestTheNightlyGatesNeverRunTheSuiteInTheLiveTree(unittest.TestCase):
+    """F12 (2026-12-27): slow_gate.py (VM 03:30 UTC) and
+    signoff_promotion_gate.py (VM 08:30 UTC) ran test_pipeline_smoke.py with
+    cwd = the live tree. Modules that write "data/..." directly overwrote ~10
+    live reports (firm_channel, ops_director_report, agent_status, the CIT
+    reports, ...) with fixtures every night; earlier rounds wrote .fi_armed
+    and fake hedge outcomes. Both gates now run the suite in a throwaway copy
+    that holds no arm file and no big data file."""
+
+    def _fake_base(self, root):
+        base = Path(root) / "live"
+        (base / "data").mkdir(parents=True)
+        (base / "logs").mkdir()
+        (base / "main.py").write_text("print('x')\n")
+        (base / "data" / "small.json").write_text("{}")
+        (base / "data" / ".kalshi_copytrade_armed").write_text("")
+        (base / "data" / ".fe_executor_armed").write_text("")
+        (base / "logs" / "x.log").write_text("log")
+        big = base / "data" / "big.db"
+        with open(big, "wb") as f:
+            f.seek(21 * 1024 * 1024)
+            f.write(b"\0")
+        return base
+
+    def test_the_copy_has_code_and_small_data_but_no_arm_file_or_big_file(self):
+        import isolated_tree as it
+        with tempfile.TemporaryDirectory() as d:
+            base = self._fake_base(d)
+            dest = it.build(base, Path(d) / "copy")
+            self.assertTrue((dest / "main.py").exists())
+            self.assertTrue((dest / "data" / "small.json").exists())
+            self.assertFalse((dest / "data" / ".kalshi_copytrade_armed").exists())
+            self.assertFalse((dest / "data" / ".fe_executor_armed").exists())
+            self.assertFalse((dest / "data" / "big.db").exists())
+            self.assertFalse((dest / "logs").exists())
+            (dest / "data" / "small.json").write_text('{"test": 1}')
+            self.assertEqual((base / "data" / "small.json").read_text(), "{}")
+
+    def test_the_default_copy_is_outside_any_git_checkout_and_is_cleaned_up(self):
+        import isolated_tree as it
+        with tempfile.TemporaryDirectory() as d:
+            base = self._fake_base(d)
+            dest = it.build(base)
+            try:
+                self.assertTrue(dest.parent.name.startswith(it.TMP_PREFIX))
+                r = subprocess.run(["git", "-C", str(dest), "rev-parse", "--git-dir"],
+                                   capture_output=True)
+                self.assertNotEqual(r.returncode, 0, "the copy must not sit in a git checkout")
+            finally:
+                it.remove(dest)
+            self.assertFalse(dest.parent.exists())
+
+    def test_the_copy_brings_the_repo_files_modules_read_from_beside_the_tree(self):
+        import isolated_tree as it
+        with tempfile.TemporaryDirectory() as d:
+            base = self._fake_base(d)
+            (Path(d) / "docs").mkdir()
+            (Path(d) / "docs" / "INFRASTRUCTURE.md").write_text("hosts")
+            dest = it.build(base, Path(d) / "out" / "live")
+            self.assertEqual((Path(d) / "out" / "docs" / "INFRASTRUCTURE.md").read_text(), "hosts")
+
+    def test_it_refuses_to_use_the_live_tree_and_keeps_to_its_budget(self):
+        import isolated_tree as it
+        with tempfile.TemporaryDirectory() as d:
+            base = self._fake_base(d)
+            with self.assertRaises(RuntimeError):
+                it.build(base, base)
+            with patch.object(it, "MAX_TREE_BYTES", 1):
+                with self.assertRaises(RuntimeError):
+                    it.build(base, Path(d) / "copy")
+            self.assertFalse((Path(d) / "copy").exists())
+
+    def test_slow_gate_runs_every_zone_in_the_copy_and_removes_it(self):
+        import slow_gate, isolated_tree
+        seen, removed = [], []
+        with tempfile.TemporaryDirectory() as d:
+            tree = Path(d) / "copy"
+            tree.mkdir()
+            def run_zone(zone, cmd=None, label="smoke", cwd=None):
+                seen.append(cwd)
+                return {"zone": zone or "local", "suite": label, "ok": True,
+                        "started": "s", "finished": "f"}
+            with patch.object(isolated_tree, "build", return_value=tree), \
+                 patch.object(isolated_tree, "remove", side_effect=removed.append), \
+                 patch.object(slow_gate, "_run_zone", side_effect=run_zone), \
+                 patch.object(slow_gate, "REPORT", Path(d) / "r.json"), \
+                 patch.object(slow_gate, "DATA_DIR", Path(d)):
+                self.assertEqual(slow_gate.main(), 0)
+        self.assertGreaterEqual(len(seen), 2)
+        self.assertTrue(all(c == tree for c in seen), seen)
+        self.assertEqual(removed, [tree])
+
+    def test_slow_gate_reports_red_when_the_copy_cannot_be_made(self):
+        import slow_gate, isolated_tree
+        with tempfile.TemporaryDirectory() as d:
+            with patch.object(isolated_tree, "build", side_effect=RuntimeError("disk")), \
+                 patch.object(slow_gate, "_run_zone") as rz, \
+                 patch.object(slow_gate, "REPORT", Path(d) / "r.json"), \
+                 patch.object(slow_gate, "DATA_DIR", Path(d)):
+                self.assertEqual(slow_gate.main(), 1)
+                rep = json.loads((Path(d) / "r.json").read_text())
+        rz.assert_not_called()
+        self.assertFalse(rep["ok"])
+
+    def test_the_promotion_gate_runs_the_suite_in_the_copy(self):
+        import signoff_promotion_gate as g, isolated_tree
+        calls = []
+        def run(cmd, cwd=None):
+            calls.append((cmd[-1], cwd))
+            return True, "ok"
+        with tempfile.TemporaryDirectory() as d:
+            tree = Path(d) / "copy"
+            with patch.object(isolated_tree, "build", return_value=tree), \
+                 patch.object(isolated_tree, "remove"), \
+                 patch.object(g, "_run", side_effect=run), \
+                 patch.object(g.sl, "_load", return_value={}), \
+                 patch.object(g.sl, "get_mode", return_value="SHADOW"), \
+                 patch.object(g.sl, "shadow_summary", return_value={}):
+                g.evaluate()
+        self.assertIn(("test_pipeline_smoke.py", str(tree)), calls)
 
 
 class TestCategorizerNeverMisrouteCarveOuts(unittest.TestCase):
@@ -38690,9 +38883,12 @@ class TestEveryPodPnlIsRecordedDaily(unittest.TestCase):
                     patch.object(kp, "fetch_report", lambda **k: calls.append(k) or "r"), \
                     patch.object(kp, "fetch_history", lambda **k: None), \
                     patch.object(kp, "fetch_pod_history", lambda **k: pods), \
+                    patch.object(kp, "fetch_scoreboard", lambda **k: {}), \
                     patch.object(kp, "push",
                                  lambda r, t, e=None, k=None: calls.append((set(e), k)) or True), \
                     patch("sys.stdout", new_callable=io.StringIO):
+                # fetch_scoreboard patched: on the VM a real scoreboard exists,
+                # so the push set gained 2 files and this failed nightly.
                 self.assertEqual(kp.main([]), 0)
             self.assertEqual(calls[0], {"local": True})
             self.assertEqual(calls[1], ({kp.POD_HISTORY_NAME, kp.POD_HISTORY_CSV,
@@ -42946,30 +43142,6 @@ class TestScoreboardFollowsCorporateActions(unittest.TestCase):
         self.assertAlmostEqual(inc, 13.85)
 
 
-if __name__ == "__main__":
-    os.chdir(Path(__file__).parent)  # ensure relative paths resolve correctly
-    # Load EVERY TestCase in this module.
-    #
-    # This used to be a hand-maintained list of 34 addTests() calls, and on
-    # 2026-08-01 it did exactly what the firm's oldest bug class always does: a
-    # new test class was written, imported cleanly, passed when run directly —
-    # and never ran in the suite, because nobody added the line. The count stayed
-    # at 273 through two full green runs. A test that is not registered does not
-    # fail; it is silently absent, which is worse than a failing test because it
-    # reads as coverage. Same shape as a producer whose consumer does not exist.
-    #
-    # loadTestsFromModule cannot drop a class, so the registration step that
-    # could be forgotten no longer exists.
-    loader = unittest.TestLoader()
-    suite = loader.loadTestsFromModule(sys.modules[__name__])
-    n_classes = len({type(t).__name__ for t in suite._tests for t in t})
-    print("Discovered %d test class(es) in %s\n" % (n_classes, Path(__file__).name),
-          file=sys.stderr)
-    runner = unittest.TextTestRunner(verbosity=2)
-    result = runner.run(suite)
-    sys.exit(0 if result.wasSuccessful() else 1)
-
-
 class TestRDBreadthReadsTheScoresItWasGiven(unittest.TestCase):
     """F18 (2026-12-26): the R&D ML snapshot read each assignment's
     ``score_data``, but ``scan_and_assign`` stores the score under
@@ -43355,3 +43527,573 @@ class TestRDBreadthCountsEverySector(unittest.TestCase):
         _, breadth, regime = rtl.sector_breadth(rows)
         self.assertEqual(breadth, 0.4)
         self.assertEqual(regime, 0)
+
+
+class TestRDHistoryHasOneWriterAndBadRowsAreSkipped(unittest.TestCase):
+    """D16 + open half of F21 (2026-12-27). Measured: every rd_team_leader row
+    in rd_ml_history before 2026-12-26 had all-zero sector scores (Mac 264/419,
+    VM 238/239), and the VM file also held 261 ml_rd_bridge_agent rows with a
+    different breadth definition under the same names; the trainer kept the
+    last row per date, so its label flipped between writers."""
+
+    def _leader(self, scores, n=16, **kw):
+        row = {"date": "2026-12-20", "rd_macro_regime": kw.get("regime", 1),
+               "sector_scores": [{"sector": "S%d" % i, "score": scores, "rsi": 50 if scores == 0 else 60,
+                                  "ret_1m": 0 if scores == 0 else 1.5} for i in range(n)]}
+        row.update({k: v for k, v in kw.items() if k != "regime"})
+        return row
+
+    def test_zeroed_assigned_only_and_bridge_rows_are_not_usable(self):
+        from rd_history import rd_history_row_usable as ok, BREADTH_DEF
+        self.assertFalse(ok(self._leader(0)), "F18 zero signature")
+        self.assertFalse(ok(self._leader(9, n=8)), "F21: only the 8 assigned sectors")
+        self.assertFalse(ok(self._leader(9, source="rd_ml_bridge_agent")), "second writer")
+        self.assertFalse(ok({"date": "2026-07-03", "rd_macro_regime": -1}), "no sector scores")
+        self.assertTrue(ok(self._leader(9)))
+        self.assertTrue(ok(self._leader(9, n=8, breadth_def=BREADTH_DEF)))
+
+    def test_the_regime_trainer_reads_only_usable_rows(self):
+        import ml_regime_trainer as T
+        rows = [self._leader(9, regime=1),
+                dict(self._leader(9, regime=-1, source="rd_ml_bridge_agent")),
+                dict(self._leader(0, regime=-1), date="2026-12-21")]
+        tmp = Path(tempfile.mkdtemp()) / "rd_ml_history.json"
+        tmp.write_text(json.dumps(rows))
+        with patch.object(T, "RD_ML_HISTORY_PATH", tmp):
+            self.assertEqual(T._load_regime_by_date(), {"2026-12-20": 1})
+
+    def test_the_signal_extractor_ignores_bad_rows(self):
+        from predictive_model import rd_signal_extractor as X
+        rows = [dict(self._leader(9, regime=1), rd_sector_breadth=0.7),
+                dict(self._leader(0, regime=-1), rd_sector_breadth=0.0, date="2026-12-21")]
+        d = Path(tempfile.mkdtemp())
+        (d / "rd_ml_history.json").write_text(json.dumps(rows))
+        with patch.object(X, "DATA_DIR", d):
+            self.assertEqual(X.get_rd_signals_at_date("2026-12-21")["rd_macro_regime"], 1)
+
+    def test_the_bridge_no_longer_writes_rd_ml_history(self):
+        src = (Path(__file__).parent / "ml_rd_bridge_agent.py").read_text()
+        self.assertNotIn("_update_history(", src)
+        self.assertNotIn('"rd_ml_history.json"', src)
+
+    def test_rd_team_leader_stamps_its_breadth_definition(self):
+        src = (Path(__file__).parent / "rd_team_leader.py").read_text()
+        self.assertIn('"breadth_def":', src)
+
+
+class TestHedgeGradingMeasuresTheHedge(unittest.TestCase):
+    """H9 (2026-12-27). On the VM, 4 SH buys were graded WORKED with P&L
+    -$184..-$247. Two bugs: the stored side "OrderSide.BUY" failed the
+    BUY test, so every P&L had the wrong sign (they made money); and
+    "beta shrank" compared the whole book at grading with the book at open,
+    crediting a hedge sold weeks earlier with everything that changed since."""
+
+    def setUp(self):
+        import hedge_exemption_outcomes as heo
+        self.heo = heo
+        self.tmp = Path(tempfile.mkdtemp())
+        for attr, name in (("OUTCOMES_PATH", "o.json"), ("STATE_PATH", "s.json")):
+            p = patch.object(heo, attr, self.tmp / name); p.start(); self.addCleanup(p.stop)
+
+    def _row(self, side="OrderSide.BUY", days=3):
+        return {"id": "hedge-outcome-SH-x", "status": "OPEN", "symbol": "SH",
+                "side": side, "qty": 100.0, "price": 30.0, "pre_net_beta": 0.8,
+                "ts_open": (datetime.now(timezone.utc) - timedelta(days=days)).isoformat()}
+
+    def _grade(self, row, snap, quote=33.0, beta=None):
+        self.heo.OUTCOMES_PATH.write_text(json.dumps([row]))
+        import risk_gate as rg
+        with patch.object(rg, "_quote", lambda s: quote), \
+             patch.object(self.heo, "_pre_net_beta", beta or (lambda s: 0.1)):
+            self.heo.grade_outcomes(snap=snap)
+        return json.loads(self.heo.OUTCOMES_PATH.read_text())[0]
+
+    def test_an_enum_buy_side_is_a_buy(self):
+        r = self._grade(self._row(), {"portfolio_value": 1e5, "cash": 1e4, "positions": {}})
+        self.assertAlmostEqual(r["pnl_usd"], 300.0)   # bought 30, now 33, long
+
+    def test_a_hedge_sold_before_grading_gets_no_beta_credit(self):
+        r = self._grade(self._row(), {"portfolio_value": 1e5, "cash": 1e4, "positions": {}},
+                        quote=27.0)
+        self.assertEqual(r["status"], "FAILED", r.get("verdict_reason"))
+        self.assertEqual(r["grade_rule"], self.heo.GRADE_RULE)
+
+    def test_a_held_hedge_is_judged_with_and_without_it(self):
+        snap = {"portfolio_value": 1e5, "cash": 1e4,
+                "positions": {"SPY": {"qty": 100, "price": 500}, "SH": {"qty": 100, "price": 27.0}}}
+        beta = lambda s: 0.2 if "SH" in s["positions"] else 0.5
+        r = self._grade(self._row(days=20), snap, beta=beta)
+        self.assertEqual(r["status"], "WORKED")
+        self.assertEqual(r["close_net_beta_without_hedge"], 0.5)
+
+    def test_old_rule_rows_do_not_feed_the_kill_switch(self):
+        now = datetime.now(timezone.utc).isoformat()
+        rows = [{"id": "w%d" % i, "status": "WORKED", "ts_close": now, "side": "OrderSide.BUY",
+                 "price": 32.0, "close_price": 33.0, "qty": 100, "pnl_usd": -100.0}
+                for i in range(6)]
+        self.heo.OUTCOMES_PATH.write_text(json.dumps(rows))
+        s = self.heo.summary()
+        self.assertEqual((s["worked"], s["legacy_graded_ignored"]), (0, 6))
+        self.assertEqual(self.heo.legacy_report()[0]["pnl_usd_sign_fixed"], 100.0)
+        self.assertFalse(self.heo.maybe_auto_tighten()["acted"])
+
+    def test_record_use_stores_a_plain_side(self):
+        self.heo.record_use("SH", "OrderSide.BUY", 10, 30.0,
+                            {"portfolio_value": 1e5, "cash": 1e4, "positions": {}}, "r")
+        self.assertEqual(json.loads(self.heo.OUTCOMES_PATH.read_text())[0]["side"], "BUY")
+
+
+class TestEdgarToneReadsTheCompanysOwn8K(unittest.TestCase):
+    """G10 (2026-12-27): "No 8-K data" for all 30 tickers every night. EDGAR
+    full-text search matched other companies' filings, ignored the date window
+    and rebuilt the accession from "acc:file.htm" (always 404). And "miss"
+    matched inside "Commission", so a filing with no signal scored -1.00."""
+
+    RECENT = {"form": ["10-Q", "8-K", "8-K", "8-K"],
+              "filingDate": ["2026-12-20", "2026-12-18", "2026-12-10", "2026-09-01"],
+              "accessionNumber": ["a", "0000320193-26-000024", "0001-26-1", "old"],
+              "primaryDocument": ["q.htm", "aapl-8k.htm", "x.htm", "o.htm"],
+              "items": ["", "8.01", "2.02,9.01", "2.02"]}
+
+    def test_the_earnings_8k_in_the_window_is_chosen(self):
+        import edgar_transcript_agent as E
+        f = E.pick_8k(self.RECENT, "2026-11-27")
+        self.assertEqual(f["acc"], "0001-26-1")
+        self.assertIsNone(E.pick_8k(self.RECENT, "2026-12-25"))
+
+    def test_the_press_release_exhibit_is_read(self):
+        import edgar_transcript_agent as E
+        names = ["0000320193-26-000024-index.html", "0000320193-26-000024.txt",
+                 "aapl-8k.htm", "a8-kex991q4.htm", "R1.htm"]
+        self.assertEqual(E.pick_document(names, "aapl-8k.htm"), "a8-kex991q4.htm")
+        self.assertEqual(E.pick_document(["aapl-8k.htm"], "aapl-8k.htm"), "aapl-8k.htm")
+
+    def test_fetch_follows_submissions_then_the_filing_directory(self):
+        import edgar_transcript_agent as E
+        urls = []
+
+        class R:
+            def __init__(self, code, js=None, text=""):
+                self.status_code, self._js, self.text = code, js, text
+            def json(self):
+                return self._js
+
+        def fake_get(url, timeout=15):
+            urls.append(url)
+            if "submissions" in url:
+                recent = dict(self.RECENT, filingDate=[datetime.now(timezone.utc).strftime("%Y-%m-%d")] * 4)
+                return R(200, {"filings": {"recent": recent}})
+            if url.endswith("index.json"):
+                return R(200, {"directory": {"item": [{"name": "ex99-1.htm"}]}})
+            return R(200, text="<p>Revenue exceeded guidance; record quarter.</p>")
+        tmp = Path(tempfile.mkdtemp())
+        with patch.object(E, "_get", fake_get), patch.object(E, "get_cik", lambda t: "0000000001"), \
+             patch.object(E, "TONE_CACHE", str(tmp / "c.json")):
+            r = E.analyze_ticker("ZZZ")
+        self.assertEqual(r["status"], "ok")
+        self.assertGreater(r["mgmt_tone_score"], 0)
+        self.assertTrue(urls[0].startswith("https://data.sec.gov/submissions/CIK0000000001"))
+        self.assertTrue(urls[-1].endswith("/ex99-1.htm"), urls)
+
+    def test_commission_is_not_a_miss(self):
+        import edgar_transcript_agent as E
+        self.assertEqual(E.score_text("Securities and Exchange Commission Form 8-K"), 0.0)
+
+    def test_a_run_where_every_fetch_failed_is_degraded(self):
+        import edgar_transcript_agent as E
+        tmp = Path(tempfile.mkdtemp())
+        with patch.object(E, "fetch_recent_8k_text",
+                          lambda t, d=30: E._last_status.__setitem__(t, E.FETCH_FAILED)), \
+             patch.object(E, "DATA_DIR", str(tmp)), patch.object(E, "TONE_SIGNALS", str(tmp / "t.json")), \
+             patch.object(E.time, "sleep", lambda s: None):
+            out = E.run_edgar_transcript_analysis(["AAA", "BBB"])
+        self.assertTrue(out["degraded"])
+
+
+class TestThe13FRuleHasItsOwnBook(unittest.TestCase):
+    """H7 (2026-12-27): main.py's 13F buys carry source_agent
+    "SignalEngine_13F", which maps to no team, so they would land in Unknown."""
+
+    def test_13f_orders_declare_their_own_book_and_the_scoreboard_has_a_row(self):
+        import manager_agent as M, scoreboard as sb
+        d = {"source_agent": "SignalEngine_13F", "manager_action": "BUY_NEW", "ticker": "X"}
+        with patch.object(M, "_POD_LEDGER_AVAILABLE", False):
+            self.assertEqual(M._declared_team_for(d), "signal_13f")
+        self.assertEqual(sb.LEDGER_TEAM_ROWS["signal_13f"], "13F rule")
+        self.assertIn("13F rule", sb.TEAM_ROWS)
+        self.assertEqual(M._resolve_pod_id(d), "pod1_rd", "budget pod unchanged")
+
+    def test_every_team_name_declared_for_an_order_has_a_scoreboard_row(self):
+        """Contract: each string _declared_team_for can return is a key of
+        scoreboard.LEDGER_TEAM_ROWS (the attributing() scan only sees literals
+        passed straight to attributing(), not these returns)."""
+        import ast, manager_agent as M, scoreboard as sb
+        tree = ast.parse(Path(M.__file__).read_text())
+        fn = next(n for n in ast.walk(tree)
+                  if isinstance(n, ast.FunctionDef) and n.name == "_declared_team_for")
+        names = {r.value.value for r in ast.walk(fn) if isinstance(r, ast.Return)
+                 and isinstance(r.value, ast.Constant) and isinstance(r.value.value, str)}
+        self.assertTrue({"manager_review", "signal_13f"} <= names, names)  # poison pill
+        self.assertEqual(names - set(sb.LEDGER_TEAM_ROWS), set())
+
+
+class TestTCAReadsAnEnumBuyAsABuy(unittest.TestCase):
+    """Sweep after H9 (2026-12-27): tca_agent stores str(o.side), which is
+    "OrderSide.BUY", then tested .lower() against ("buy", ...), so every
+    broker buy was graded as a sell and its slippage sign was flipped."""
+
+    def test_paying_above_the_midpoint_on_a_buy_is_positive_slippage(self):
+        import tca_agent
+        r = tca_agent.compute_slippage([{"ticker": "X", "side": "OrderSide.BUY",
+                                          "fill_price": 101.0, "decision_price": 100.0}])
+        self.assertAlmostEqual(r[0]["slippage_bps"], 100.0)
+
+
+class TestTheETFBoardSaysWhenAFreezeHoldsItsBuys(unittest.TestCase):
+    """Digest 2026-12-26: "ETF Pod 3 Board — APPROVED | Target: XLU, XLY, XLP
+    ... Execution proceeds per board governance" during the Chairman freeze,
+    when the order gate refuses every buy. The email must say they are held."""
+
+    def _send(self, pause):
+        import etf_pod_board as B, risk_gate, email_sender
+        seen = {}
+        orders = [{"action": "BUY", "ticker": "XLP", "qty": 27, "price": 89.01, "dollar_value": 2403}]
+        with patch.object(risk_gate, "pause_state", lambda *a, **k: pause), \
+             patch.object(email_sender, "send_daily_report",
+                          lambda **k: seen.update(k) or True):
+            B._send_board_summary("APPROVED", ["XLP"], orders, [], {"vix": 14.8, "spy_rsi": 56.6})
+        return seen
+
+    def test_a_freeze_is_named_in_the_subject_and_body(self):
+        seen = self._send({"active": True, "freeze": True, "expires_at": "2036-01-01"})
+        self.assertIn("HELD", seen["subject"])
+        self.assertIn("will NOT be sent", seen["html_body"])
+        self.assertNotIn("Execution proceeds", seen["html_body"])
+
+    def test_without_a_pause_the_email_is_unchanged(self):
+        seen = self._send(None)
+        self.assertNotIn("HELD", seen["subject"])
+        self.assertIn("Execution proceeds", seen["html_body"])
+
+
+class TestEveryTestClassIsDefinedBeforeTheSuiteRuns(unittest.TestCase):
+    """The __main__ block runs loadTestsFromModule at the point Python reaches
+    it, so a class written BELOW it does not exist yet and never runs when the
+    file is run as a script (slow_gate, the Mac/VM full-suite runs). Found
+    2026-12-27: 7 classes (F18, F19, G2, G3, G9, PR 151 scorecard, F21) had
+    been appended after it and had never run in a full-suite run."""
+
+    def test_the_main_block_is_the_last_statement(self):
+        import ast
+        tree = ast.parse(Path(__file__).read_text())
+        last = tree.body[-1]
+        self.assertIsInstance(last, ast.If, "the __main__ block must be last")
+        self.assertIn("__main__", ast.unparse(last.test))
+
+
+
+class TestASizingSkipIsNotABrokerFailure(unittest.TestCase):
+    """2026-12-27, the Dec 26 daily email: the risk officer said "88 of 280
+    approved order(s) failed at the broker" and told us to "check Alpaca API
+    connectivity". The VM's manager log for Dec 23-25 shows all 280 were
+    "not placed": 192 refused by the freeze (BLOCK_BOARD_PAUSE) and 88
+    "not placed: could not size: insufficient buying power or no price".
+    None of the 88 reached the broker, and buying power was $298k, so the one
+    sizing message hid which of its causes fired.
+    """
+
+    SKIP = "not placed: could not size: insufficient buying power or no price"
+    PAUSE = ("not placed: BLOCK_BOARD_PAUSE: new exposure is paused until "
+             "2036-12-20")
+
+    @classmethod
+    def setUpClass(cls):
+        import risk_manager_agent
+        cls.R = risk_manager_agent
+
+    def _d(self, t):
+        return {"ticker": t, "manager_action": "BUY_NEW",
+                "manager_decision": "APPROVED", "manager_rationale": ["x"]}
+
+    def _e(self, t, err):
+        return {"ticker": t, "action": "BUY_NEW", "executed": False, "error": err}
+
+    def test_a_sizing_skip_is_its_own_bucket(self):
+        part = self.R._execution_partition(
+            [([self._d("XLP")], [self._e("XLP", self.SKIP)])])
+        self.assertEqual([], part["ungoverned"])
+        self.assertEqual(1, len(part["skipped"]))
+
+    def test_a_not_placed_freeze_refusal_stays_governed(self):
+        part = self.R._execution_partition(
+            [([self._d("XLU")], [self._e("XLU", self.PAUSE)])])
+        self.assertEqual(1, len(part["governed"]))
+        self.assertEqual([], part["skipped"])
+
+    def test_the_dec_23_25_window_reads_as_never_sent(self):
+        """The live mix: 192 freeze refusals and 88 sizing skips."""
+        import pandas as _pd
+        dec = [self._d(f"P{i}") for i in range(192)] + \
+              [self._d(f"S{i}") for i in range(88)]
+        exe = [self._e(f"P{i}", self.PAUSE) for i in range(192)] + \
+              [self._e(f"S{i}", self.SKIP) for i in range(88)]
+        out = self.R.evaluate_manager_agent(
+            [{"decisions": dec, "executions": exe}],
+            {"pnl_today_pct": 0.0, "portfolio_value": 100000}, _pd.DataFrame())
+        text = " ".join(out["weaknesses"] + out["recommendations"]).lower()
+        self.assertNotIn("failed at the broker", text)
+        self.assertNotIn("connectivity", text)
+        self.assertIn("88 of 280 approved order(s) were never sent", text)
+
+    def test_a_real_broker_error_still_says_broker(self):
+        """The fix must not mute the alarm it narrows."""
+        part = self.R._execution_partition(
+            [([self._d("XLY")], [self._e("XLY", "APIError 502 Bad Gateway")])])
+        self.assertEqual(1, len(part["ungoverned"]))
+
+    # ── the sizing message names its cause ──────────────────────────────
+
+    def _trader(self, price, current_weight_pct=0.0, buying_power=50000.0):
+        import alpaca_trader as AT
+        t = object.__new__(AT.AlpacaTrader)
+        t.get_account = lambda: {"portfolio_value": 100000.0,
+                                 "buying_power": buying_power, "cash": 50000.0}
+        t.get_latest_price = lambda tk: price
+        t.get_volatility = lambda tk: 0.20
+        return t
+
+    def test_no_price_says_no_price(self):
+        t = self._trader(price=0.0)
+        self.assertEqual((0, 0.0), t.calculate_position_size("XLP"))
+        self.assertIn("no price", t.last_size_reason)
+
+    def test_already_at_target_says_so(self):
+        t = self._trader(price=80.0, current_weight_pct=50.0)
+        shares, _ = t.calculate_position_size("XLP", current_weight_pct=50.0)
+        self.assertEqual(0, shares)
+        self.assertIn("already at target", t.last_size_reason)
+
+    def test_a_share_too_dear_for_the_budget_says_so(self):
+        t = self._trader(price=10_000_000.0)
+        shares, _ = t.calculate_position_size("BRK.A")
+        self.assertEqual(0, shares)
+        self.assertIn("costs more than", t.last_size_reason)
+
+    def test_submit_buy_carries_the_reason(self):
+        import pandas as pd
+        t = self._trader(price=0.0)
+        t.get_positions = lambda: pd.DataFrame()
+        self.assertIsNone(t.submit_buy("XLP"))
+        self.assertIn("could not size: no price", t.last_buy_skip)
+
+
+
+class TestAnExitCarriesTheTeamThatOwnsTheShares(unittest.TestCase):
+    """Open-bugs H17, 2026-12-27: every order record on the VM since Dec 23
+    (the 15 resting broker stops and the ANET sale) said team "unattributed".
+    Exits are placed by whichever program saw the price (broker_stops, canary,
+    the Manager's stop check) outside any `attributing` block, so the record
+    could not say whose shares were sold. The owner is already on record: the
+    pod_ledger claim made when the shares were bought. First Eagle is checked
+    end to end, since it is the first team that will trade.
+    """
+
+    def setUp(self):
+        import tempfile, order_ledger as OL, pod_ledger
+        self.OL, self.PL = OL, pod_ledger
+        d = Path(tempfile.mkdtemp())
+        self.led = d / "order_ledger.json"
+        self.alloc = d / "pod_allocations.json"
+        self.alloc.write_text(json.dumps({
+            "pods": {"pod3_macro": {"positions": {"XLP": {"qty": 10}}}},
+            "attribution": {"ABBV": {"pod": "pod1_rd", "source": "manageragent"},
+                            "ADBE": {"pod": "pod_fe", "source": "feexecutor"},
+                            "INTC": {"pod": "unattributed", "source": "main"},
+                            # The VM's real shape (probe3): 13 of 15 held
+                            # names are pod1_rd only by the default adoption.
+                            "CLX": {"pod": "pod1_rd", "source": "adopted (was manageragent)"},
+                            "TMO": {"pod": "pod1_rd", "source": "adopted (was manageragent)"}}}))
+        self.trace = d / "trace.json"
+        self.trace.write_text(json.dumps({"orders": {
+            "c1": ["Manager's own picks", "proven", "CLX", "2026-11-03"],
+            "i1": ["Momentum shorts", "likely", "INTC", "2026-12-01"],
+            "t1": ["R&D", "proven", "TMO", "2026-09-01"],
+            "t2": ["Manager's own picks", "proven", "TMO", "2026-10-01"],
+            "u1": ["Unknown", "unknown", "ZZZZ", "2026-10-01"]}}))
+        for obj, name, val in ((OL, "LEDGER", self.led), (OL, "HISTORY", d / "h.jsonl"),
+                               (pod_ledger, "_ALLOCATIONS_PATH", self.alloc),
+                               (pod_ledger, "TRADE_TRACE_PATH", self.trace)):
+            p = patch.object(obj, name, val); p.start(); self.addCleanup(p.stop)
+
+    def _row(self):
+        return json.loads(self.led.read_text())[-1]
+
+    # ── the owner lookup ────────────────────────────────────────────────
+
+    def test_owner_of_reads_the_claim_then_the_pod_books(self):
+        self.assertEqual("pod1_rd", self.PL.owner_of("abbv"))
+        self.assertEqual("pod3_macro", self.PL.owner_of("XLP"))
+
+    def test_unattributed_is_not_an_owner(self):
+        self.assertIsNone(self.PL.owner_of("INTC"))
+        self.assertIsNone(self.PL.owner_of("ZZZZ"))
+
+    # ── the record ──────────────────────────────────────────────────────
+
+    def test_an_undeclared_exit_carries_the_owner(self):
+        self.OL.record("o1", "apex-h-brokerstops-abc", "ABBV", "OrderSide.SELL", 21,
+                       source="brokerstops", is_exit=True)
+        self.assertEqual(("pod1_rd", "owner"),
+                         (self._row()["team"], self._row()["team_basis"]))
+
+    def test_an_exit_of_unowned_shares_says_owner_unknown(self):
+        self.OL.record("o2", "c", "ZZZZ", "OrderSide.SELL", 5, is_exit=True)
+        self.assertEqual(("unattributed", "owner_unknown"),
+                         (self._row()["team"], self._row()["team_basis"]))
+
+    def test_an_adoption_is_not_an_owner(self):
+        """probe3: a default adoption made CLX look like R&D's. The trace says
+        the Manager's own pick opened it."""
+        self.assertIsNone(self.PL.owner_of("CLX"))
+        self.OL.record("o5", "c", "CLX", "OrderSide.SELL", 3, is_exit=True)
+        self.assertEqual(("manager_review", "traced"),
+                         (self._row()["team"], self._row()["team_basis"]))
+
+    def test_an_adopted_pod_position_is_not_an_owner_either(self):
+        import json as _j
+        d = _j.loads(self.alloc.read_text())
+        d["pods"]["pod1_rd"] = {"positions": {"DLTR": {"qty": 4, "signal_source": "adopted:manageragent"}}}
+        self.alloc.write_text(_j.dumps(d))
+        self.assertIsNone(self.PL.owner_of("DLTR"))
+
+    def test_the_short_cover_is_the_momentum_short_rules(self):
+        self.OL.record("o6", "c", "INTC", "OrderSide.BUY", 5, is_exit=True)
+        self.assertEqual(("momentum_shorts", "traced"),
+                         (self._row()["team"], self._row()["team_basis"]))
+
+    def test_teams_that_disagree_in_the_trace_are_flagged_mixed(self):
+        self.assertEqual(("manager_review", "traced_mixed"), self.PL.traced_owner("TMO"))
+
+    def test_every_trace_row_round_trips_through_the_scoreboard(self):
+        import scoreboard
+        for row, team in self.PL.TRACE_ROW_TEAM.items():
+            self.assertEqual(row, scoreboard.LEDGER_TEAM_ROWS.get(team), team)
+        self.assertEqual(set(self.PL.TRACE_ROW_TEAM),
+                         set(scoreboard.TEAM_ROWS) - {"Unknown"})
+
+    def test_an_undeclared_entry_is_not_handed_to_the_owner(self):
+        """An undeclared ADD to an R&D name is not R&D's decision."""
+        self.OL.record("o3", "c", "ABBV", "buy", 1, is_exit=False)
+        self.assertEqual(("unattributed", "undeclared"),
+                         (self._row()["team"], self._row()["team_basis"]))
+
+    def test_a_declared_team_still_wins(self):
+        with self.PL.attributing("board"):
+            self.OL.record("o4", "c", "ABBV", "sell", 21, is_exit=True)
+        self.assertEqual(("board", "declared"),
+                         (self._row()["team"], self._row()["team_basis"]))
+
+    # ── through the choke point, First Eagle first ──────────────────────
+
+    def _submit(self, symbol, side, verdict, src, team=None):
+        import contextlib, order_ledger as OL, risk_gate, single_writer, broker_stops
+        from alpaca.trading.client import TradingClient
+
+        def fake_original(self_, order_data=None, *a, **k):
+            return type("O", (), {"id": "oid-" + symbol, "symbol": symbol,
+                                  "side": side, "qty": 3, "client_order_id": None})()
+
+        req = type("R", (), {"symbol": symbol, "side": side, "qty": 3,
+                             "client_order_id": None})()
+        with patch.object(TradingClient, "submit_order", fake_original), \
+             patch.object(OL, "_INSTALLED", False), \
+             patch.object(single_writer, "check", return_value=(True, "ALLOW_SHADOW", "")), \
+             patch.object(risk_gate, "snapshot", return_value={}), \
+             patch.object(risk_gate, "check", return_value=(True, verdict, "")), \
+             patch.object(risk_gate, "log"), patch.object(risk_gate, "reserve"), \
+             patch.object(risk_gate, "_order_cost", return_value=0.0), \
+             patch.object(OL, "_position_cap_gate"), \
+             patch.object(OL, "_caller_module", return_value=src), \
+             patch.object(broker_stops, "release", return_value=0), \
+             patch.object(self.PL, "claim"), \
+             (self.PL.attributing(team) if team else contextlib.nullcontext()):
+            OL.install()
+            TradingClient.submit_order(object(), req)
+        return self._row()
+
+    def test_first_eagles_broker_stop_is_first_eagles(self):
+        row = self._submit("ADBE", "OrderSide.SELL", "ALLOW_EXIT", "brokerstops")
+        self.assertEqual(("pod_fe", "owner"), (row["team"], row["team_basis"]))
+
+    def test_first_eagles_own_buy_and_exit_are_declared(self):
+        self.assertEqual("pod_fe", self._submit(
+            "ADBE", "OrderSide.BUY", "ALLOW_WITHIN_LIMITS", "feexecutor", team="pod_fe")["team"])
+        self.assertEqual("pod_fe", self._submit(
+            "ADBE", "OrderSide.SELL", "ALLOW_EXIT", "feexecutor", team="pod_fe")["team"])
+
+    def test_a_canary_sale_of_an_rd_name_is_rd(self):
+        row = self._submit("ABBV", "OrderSide.SELL", "ALLOW_EXIT", "canaryagent")
+        self.assertEqual("pod1_rd", row["team"])
+
+    def test_an_undeclared_buy_through_the_choke_point_stays_unattributed(self):
+        row = self._submit("ABBV", "OrderSide.BUY", "ALLOW_WITHIN_LIMITS", "main")
+        self.assertEqual(("unattributed", "undeclared"), (row["team"], row["team_basis"]))
+
+    def test_the_backfill_reads_the_real_ledger_and_only_proposes(self):
+        """probe3 on the VM read order_history.jsonl (4 test rows) and missed
+        order_ledger.json (529 rows: 513 with no team, 16 unattributed)."""
+        import order_team_backfill as B
+        self.led.write_text(json.dumps([
+            {"order_id": "c1", "symbol": "CLX", "side": "buy", "ts": "2026-11-03"},
+            {"order_id": "s1", "symbol": "ADBE", "side": "OrderSide.SELL",
+             "team": "unattributed", "ts": "2026-12-24"},
+            {"order_id": "s2", "symbol": "CLX", "side": "OrderSide.SELL",
+             "team": "unattributed", "ts": "2026-12-24"},
+            {"order_id": "s3", "symbol": "ZZZZ", "side": "OrderSide.SELL",
+             "team": "unattributed", "ts": "2026-12-24"},
+            {"order_id": "x", "symbol": "XLP", "side": "buy", "team": "pod3_macro",
+             "ts": "2026-12-24"}]))
+        rows = B._rows(ledger=self.led, history=self.led.parent / "none.jsonl")
+        self.assertEqual(5, len(rows))
+        out = B.propose(rows, trace_path=self.trace)
+        got = {p["order_id"]: (p["proposed_team"], p["basis"]) for p in out}
+        self.assertEqual({"c1": ("manager_review", "trace_order_id"),
+                          "s1": ("pod_fe", "owner_now"),
+                          "s2": ("manager_review", "traced"),
+                          "s3": ("unattributed", "none")}, got)
+        before = self.led.read_text()
+        B.propose(rows, trace_path=self.trace)
+        self.assertEqual(before, self.led.read_text())
+        src = (Path(__file__).parent / "order_team_backfill.py").read_text()
+        self.assertNotIn("write_text(", src)
+        self.assertNotIn('"a")', src)
+
+    def test_every_owner_value_has_a_scoreboard_row(self):
+        """The owner is a pod id; a pod id with no row lands in Unknown."""
+        import scoreboard
+        for pod in ("pod1_rd", "pod2_ml", "pod3_macro", "pod_fe", "fi", "hedge"):
+            self.assertIn(pod, scoreboard.LEDGER_TEAM_ROWS)
+
+
+if __name__ == "__main__":
+    os.chdir(Path(__file__).parent)  # ensure relative paths resolve correctly
+    # Load EVERY TestCase in this module.
+    #
+    # This used to be a hand-maintained list of 34 addTests() calls, and on
+    # 2026-08-01 it did exactly what the firm's oldest bug class always does: a
+    # new test class was written, imported cleanly, passed when run directly —
+    # and never ran in the suite, because nobody added the line. The count stayed
+    # at 273 through two full green runs. A test that is not registered does not
+    # fail; it is silently absent, which is worse than a failing test because it
+    # reads as coverage. Same shape as a producer whose consumer does not exist.
+    #
+    # loadTestsFromModule cannot drop a class, so the registration step that
+    # could be forgotten no longer exists.
+    loader = unittest.TestLoader()
+    suite = loader.loadTestsFromModule(sys.modules[__name__])
+    n_classes = len({type(t).__name__ for t in suite._tests for t in t})
+    print("Discovered %d test class(es) in %s\n" % (n_classes, Path(__file__).name),
+          file=sys.stderr)
+    runner = unittest.TextTestRunner(verbosity=2)
+    result = runner.run(suite)
+    sys.exit(0 if result.wasSuccessful() else 1)

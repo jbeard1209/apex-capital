@@ -278,6 +278,10 @@ class TestUnverifiedBuyStillGetsAnOwner(unittest.TestCase):
         patches = [
             mock.patch.object(pod_ledger, "_ALLOCATIONS_PATH", alloc),
             mock.patch.object(order_ledger, "LEDGER", d / "ol.json"),
+            # HISTORY too: without it each run appended an ADBE 44 "testfeholdings"
+            # row (order_id "x") to the LIVE data/order_history.jsonl — two such
+            # rows on the VM at 2026-12-27 03:55-03:56 UTC, from the nightly gate.
+            mock.patch.object(order_ledger, "HISTORY", d / "oh.jsonl"),
             mock.patch.object(order_ledger, "PAUSE_FILE", d / "pause.json"),
             mock.patch.object(order_ledger, "HOST_ID_FILE", d / ".host"),
             mock.patch.object(risk_gate, "snapshot", lambda *a, **k: None),

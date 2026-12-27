@@ -405,6 +405,75 @@ def attribution_map() -> Dict[str, str]:
     return out
 
 
+def _adopted(rec: dict, key: str) -> bool:
+    return str((rec or {}).get(key) or "").lower().startswith("adopted")
+
+
+def owner_of(symbol: str) -> Optional[str]:
+    """The pod that CHOSE the shares of `symbol` held now, or None.
+
+    For EXITS (open-bugs H17, 2026-12-27): a sale or a resting broker stop is
+    placed by whichever program noticed the price (broker_stops, canary, the
+    Manager's stop check), almost never inside an `attributing` block, so
+    every VM order record since Dec 23 (15 broker stops and the ANET sale)
+    said "unattributed". The shares already have an owner if a team claimed
+    them when it bought: that claim is preferred over the pod `positions`
+    books, which drifted from the broker for months (ATTRIBUTION header).
+
+    An ADOPTION is not an owner. The 11-20 / 12-02 / 12-14 passes of
+    sync_from_broker gave every unowned position to a pod by rule ("adopted
+    (was manageragent)"): on the VM 13 of the 15 held names were pod1_rd only
+    that way (probe3, 2026-12-27). Recording R&D on their exits would be a
+    guess written down as a fact, so adopted claims are skipped here and the
+    caller falls back to the trade trace (traced_owner)."""
+    sym = str(symbol).upper().strip()
+    if not sym:
+        return None
+    try:
+        data = _load()
+    except Exception:
+        return None
+    rec = (data.get("attribution") or {}).get(sym) or {}
+    pod = rec.get("pod")
+    if pod and pod != UNATTRIBUTED and not _adopted(rec, "source"):
+        return str(pod)
+    for pod_id, pod_rec in (data.get("pods") or {}).items():
+        for k, v in (pod_rec.get("positions") or {}).items():
+            if str(k).upper() == sym and not _adopted(v, "signal_source"):
+                return str(pod_id)
+    return None
+
+
+# The 12-26 trade trace (trade_team_history.json, tracked and deployed) names
+# the team of every opening order before 2026-12-25 by scoreboard row; these
+# are the order-record team ids for those rows (scoreboard.LEDGER_TEAM_ROWS
+# maps them back; a test pins the round trip).
+TRACE_ROW_TEAM = {"R&D": "pod1_rd", "ML": "pod2_ml", "Macro/ETF": "pod3_macro",
+                  "FI": "fi", "First Eagle": "pod_fe", "SH hedge": "hedge",
+                  "Manager's own picks": "manager_review", "Board": "board",
+                  "Momentum shorts": "momentum_shorts", "13F rule": "signal_13f"}
+TRADE_TRACE_PATH = Path(__file__).parent / "trade_team_history.json"
+
+
+def traced_owner(symbol: str, path: Optional[Path] = None) -> tuple:
+    """(team id or None, basis) for `symbol` from the trade trace.
+
+    basis "traced": every known opening order of the symbol was one team.
+    "traced_mixed": teams differ; the latest opening order's team is used.
+    "none": nothing known. Unknown rows never count."""
+    sym = str(symbol).upper().strip()
+    try:
+        orders = json.loads(Path(path or TRADE_TRACE_PATH).read_text()).get("orders", {})
+    except Exception:
+        return None, "none"
+    known = sorted((str(v[3]), v[0]) for v in orders.values()
+                   if len(v) >= 4 and str(v[2]).upper() == sym and v[0] in TRACE_ROW_TEAM)
+    if not known:
+        return None, "none"
+    teams = {r for _, r in known}
+    return TRACE_ROW_TEAM[known[-1][1]], ("traced" if len(teams) == 1 else "traced_mixed")
+
+
 def cap_buy_qty(qty: int, price: float, held_value: float, equity: float,
                 cap_pct: Optional[float] = None) -> tuple:
     """(qty, reason): a pod BUY shrunk so the position stays within the firm's

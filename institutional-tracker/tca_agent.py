@@ -99,7 +99,11 @@ def compute_slippage(fills):
         if not fill_px or not mid_px or mid_px <= 0:
             results.append({**f, "midpoint": None, "slippage_bps": None})
             continue
-        side = f.get("side","buy").lower()
+        # alpaca's str(OrderSide.BUY) is "OrderSide.BUY", so the old
+        # .lower() gave "orderside.buy", which is not in the buy tuple: every
+        # broker buy was scored as a sell, with the slippage sign flipped
+        # (same bug class as H9, found 2026-12-27). Keep the last dotted part.
+        side = str(f.get("side") or "buy").lower().split(".")[-1]
         # For buys: positive slippage = paid above midpoint (bad)
         # For sells: positive slippage = received below midpoint (bad)
         if side in ("buy","buy_new","add"):
