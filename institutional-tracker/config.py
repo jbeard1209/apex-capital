@@ -49,7 +49,7 @@ FE_HARD_STOP           = 0.25         # First Eagle's own stop (fe_executor.HARD
 # FE holdings follow only First Eagle's own exits (fe_holdings.py). Jack said
 # yes 2026-12-26; even then only while fe_executor --exits checks in this often.
 FE_OWN_EXITS_ENABLED   = True    # Jack, 2026-12-26 19:12Z: yes
-FE_EXITS_HEARTBEAT_HOURS = 26
+FE_EXITS_HEARTBEAT_HOURS = 26     # plus 24 h per weekend day / NYSE holiday in between (fe_holdings)
 
 # Single-name cap BY TYPE, enforced at risk_gate (Jack, 2026-12-23: "Type caps:
 # 7 / 10 / 8%"). Stocks use MAX_POSITION_SIZE_PCT above (via the reconciler

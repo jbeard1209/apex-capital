@@ -28,7 +28,7 @@ from __future__ import annotations
 
 import json
 import logging
-from datetime import datetime, timedelta, timezone
+from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 
 logger = logging.getLogger("fe_holdings")
@@ -64,7 +64,36 @@ def _f(v) -> float:
         return 0.0
 
 
+# NYSE full-day closures (nyse.com holiday calendar). A year missing here only
+# makes the check stricter: an unlisted holiday counts as a trading day, so FE's
+# names fall back to the firm-wide stops and Jack is emailed, never the reverse.
+NYSE_HOLIDAYS = frozenset(date.fromisoformat(d) for d in (
+    "2026-01-01", "2026-01-19", "2026-02-16", "2026-04-03", "2026-05-25", "2026-06-19",
+    "2026-07-03", "2026-09-07", "2026-11-26", "2026-12-25",
+    "2027-01-01", "2027-01-18", "2027-02-15", "2027-03-26", "2027-05-31", "2027-06-18",
+    "2027-07-05", "2027-09-06", "2027-11-25", "2027-12-24",
+    "2028-01-17", "2028-02-21", "2028-04-14", "2028-05-29", "2028-06-19", "2028-07-04",
+    "2028-09-04", "2028-11-23", "2028-12-25",
+))
+
+
+def _market_closed_days(after: date, upto: date) -> int:
+    """Days in (after, upto] on which the US market is shut."""
+    n, d = 0, after + timedelta(days=1)
+    while d <= upto:
+        if d.weekday() >= 5 or d in NYSE_HOLIDAYS:
+            n += 1
+        d += timedelta(days=1)
+    return n
+
+
 def heartbeat_fresh(now: datetime | None = None) -> bool:
+    """Did FE's exits check in within FE_EXITS_HEARTBEAT_HOURS, not counting
+    days the market is shut? Before 2026-12-27 the window was wall-clock, so a
+    Friday run was "stale" by Monday's open (64 h): FE's names went back to the
+    7% stop and 60-day rule every Monday and after every holiday, ahead of
+    Monday's own exits run. Each closed day in between now adds 24 h; missing
+    a trading day still trips it."""
     _, hours = _cfg()
     hb = _load(HEARTBEAT, {})
     try:
@@ -74,7 +103,8 @@ def heartbeat_fresh(now: datetime | None = None) -> bool:
     except (TypeError, ValueError):
         return False
     now = now or datetime.now(timezone.utc)
-    return timedelta(0) <= now - at <= timedelta(hours=hours)
+    closed = _market_closed_days(at.date(), now.date())
+    return timedelta(0) <= now - at <= timedelta(hours=hours + 24 * closed)
 
 
 def write_heartbeat(n_checked: int, now: datetime | None = None) -> None:

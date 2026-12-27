@@ -60,7 +60,7 @@ class TestExemptOnlyWhenEverythingAgrees(Base):
     def test_stale_heartbeat_means_normal_stops(self):
         # If FE's own exits job stops running, nothing must replace the
         # generic stops for its names.
-        H.write_heartbeat(1, now=NOW - timedelta(hours=30))
+        H.write_heartbeat(1, now=NOW - timedelta(hours=80))  # NOW is Sat after Christmas: 30 h is not stale
         self.assertEqual(self.own(), set())
         H.HEARTBEAT.unlink()
         self.assertEqual(self.own(), set())
@@ -68,7 +68,7 @@ class TestExemptOnlyWhenEverythingAgrees(Base):
     def test_stale_exits_while_holding_emails_jack_once_per_6h(self):
         # Fallback + alarm (2026-12-27): FE's shares go back to the firm-wide
         # stops AND Jack hears at once that FE's own exits are not running.
-        H.write_heartbeat(1, now=NOW - timedelta(hours=30))
+        H.write_heartbeat(1, now=NOW - timedelta(hours=80))  # NOW is Sat after Christmas: 30 h is not stale
         self.assertEqual(self.own(), set())
         self.assertEqual(len(self.urgent), 1)
         self.assertIn("stop-loss breach", self.urgent[0].lower())
@@ -78,7 +78,7 @@ class TestExemptOnlyWhenEverythingAgrees(Base):
         self.assertEqual(len(self.urgent), 2)
 
     def test_no_alert_when_fe_holds_nothing_or_switch_off(self):
-        H.write_heartbeat(1, now=NOW - timedelta(hours=30))
+        H.write_heartbeat(1, now=NOW - timedelta(hours=80))  # NOW is Sat after Christmas: 30 h is not stale
         self.assertEqual(self.own({"PG": 10}), set())    # FE's KO not held
         self.cfg(False)
         self.own()
@@ -87,6 +87,40 @@ class TestExemptOnlyWhenEverythingAgrees(Base):
     def test_fresh_heartbeat_no_alert(self):
         self.own()
         self.assertEqual(self.urgent, [])
+
+    # ── weekends and market holidays (2026-12-27) ──────────────────────────
+    # The 26 h window was wall-clock. With exits running on trading days only,
+    # Friday's check is 64 h old by Monday's open, so every Monday (and after
+    # every holiday) FE's names fell back to the 7% stop / 60-day rule and Jack
+    # got an urgent email, before Monday's exits run. Days the market is shut
+    # now extend the window by 24 h each; a missed TRADING day still trips it.
+    def _fresh(self, hb, now):
+        H.write_heartbeat(1, now=hb)
+        return H.heartbeat_fresh(now)
+
+    def test_friday_close_to_monday_open_is_fresh(self):
+        self.assertTrue(self._fresh(datetime(2027, 1, 8, 21, 5, tzinfo=timezone.utc),
+                                    datetime(2027, 1, 11, 13, 40, tzinfo=timezone.utc)))
+
+    def test_holiday_weekend_is_fresh(self):
+        # Mon 2027-01-18 is Martin Luther King Jr. Day (NYSE closed).
+        self.assertTrue(self._fresh(datetime(2027, 1, 15, 21, 5, tzinfo=timezone.utc),
+                                    datetime(2027, 1, 19, 13, 40, tzinfo=timezone.utc)))
+        # Fri 2026-12-25 Christmas, then the weekend.
+        self.assertTrue(self._fresh(datetime(2026, 12, 24, 21, 5, tzinfo=timezone.utc),
+                                    datetime(2026, 12, 28, 13, 40, tzinfo=timezone.utc)))
+
+    def test_a_missed_trading_day_is_still_stale(self):
+        # Friday's run, then no run on Monday (a trading day): stale on Tuesday.
+        self.assertFalse(self._fresh(datetime(2027, 1, 8, 21, 5, tzinfo=timezone.utc),
+                                     datetime(2027, 1, 12, 13, 40, tzinfo=timezone.utc)))
+        # Midweek, 27 h: stale as before.
+        self.assertFalse(self._fresh(datetime(2027, 1, 12, 13, 0, tzinfo=timezone.utc),
+                                     datetime(2027, 1, 13, 16, 0, tzinfo=timezone.utc)))
+
+    def test_holiday_list_covers_the_next_years(self):
+        for y in (2026, 2027, 2028):
+            self.assertTrue(any(d.year == y for d in H.NYSE_HOLIDAYS), y)
 
     def test_heartbeat_from_the_future_is_not_trusted(self):
         H.write_heartbeat(1, now=NOW + timedelta(hours=3))
