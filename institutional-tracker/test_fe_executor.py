@@ -21,6 +21,7 @@ class FakeBroker:
     def __init__(self, equity=100_000.0, positions=None):
         self.equity = equity
         self.positions = dict(positions or {})
+        self.entry = {}            # sym -> broker avg_entry_price
         self.orders = {}           # cid -> order
         self.submits = []          # (cid, attribution, freeze passes)
 
@@ -36,7 +37,10 @@ class FakeClient:
         return NS(equity=str(self.b.equity), portfolio_value=str(self.b.equity))
 
     def get_all_positions(self):
-        return [NS(symbol=s, qty=str(q), market_value=str(q * px), current_price=str(px))
+        # avg_entry_price: the broker's own cost basis, split-adjusted by
+        # Alpaca. Tests set it with self.b.entry[sym]; default = the mark.
+        return [NS(symbol=s, qty=str(q), market_value=str(q * px), current_price=str(px),
+                   avg_entry_price=str(self.b.entry.get(s, px)))
                 for s, (q, px) in self.b.positions.items()]
 
     def get_orders(self, req=None):
@@ -101,6 +105,11 @@ class Base(unittest.TestCase):
             p = mock.patch.object(mod, k, v)
             p.start()
             self.addCleanup(p.stop)
+        # A fixed "today": proposals older than 30 days are refused (I9), so
+        # the fixtures' 2026-12-20 dates must not age out with the wall clock.
+        p = mock.patch.object(X, "_today", lambda: __import__("datetime").date(2026, 12, 27))
+        p.start()
+        self.addCleanup(p.stop)
         self.broker = FakeBroker()
         self.host("vm")
 
@@ -351,10 +360,7 @@ class TestKillCriteria(Base):
         self.assertEqual(X.exit_reasons({"filled_avg_price": 60.0}, 59.0, call, p), [])
 
 
-class TestLateFills(Base):
-    """A DAY limit order can fill after the 60 s poll, or part-fill and expire.
-    Before the refresh, such shares never reached the exits: no hard stop."""
-
+class _Pending:
     def _pending(self, status, filled):
         o = NS(id="oid-1", client_order_id="apex-vm-feexecutor-x", symbol="KO",
                status=status, filled_qty=str(filled), filled_avg_price="60.0")
@@ -364,6 +370,11 @@ class TestLateFills(Base):
                             "filled_qty": 0, "entry_ref_price": 60.0}])
         self.props(proposal(status="ordered"))
         self.broker.positions["KO"] = (filled, 40.0)
+
+
+class TestLateFills(_Pending, Base):
+    """A DAY limit order can fill after the 60 s poll, or part-fill and expire.
+    Before the refresh, such shares never reached the exits: no hard stop."""
 
     def test_fill_after_the_poll_still_gets_the_hard_stop(self):
         self._pending("filled", 80)
@@ -378,7 +389,7 @@ class TestLateFills(Base):
         self.assertEqual(out[0]["qty"], 30)
 
 
-class TestExits(Base):
+class _Held:
     def _held(self, entry=60.0, now=60.0, **prop):
         self.props(proposal(status="filled", **prop))
         X._save(X.ORDERS, [{"ticker": "KO", "proposal_date": "2026-12-20",
@@ -386,6 +397,8 @@ class TestExits(Base):
                             "filled_qty": 80, "filled_avg_price": entry}])
         self.broker.positions["KO"] = (80, now)
 
+
+class TestExits(_Held, Base):
     def test_no_reason_no_sell(self):
         self._held(now=55.0)
         self.assertEqual(X.exits(self.broker.handle("vm"), live=True), [])
@@ -441,6 +454,196 @@ class TestTheOrphanExemptionExpires(unittest.TestCase):
         now = W._awaiting_chairman_now(date(2027, 1, 1))
         self.assertIn("fe_executor.py", now)
         self.assertEqual(W._awaiting_chairman_now(date(2027, 2, 1)), {})
+
+
+# ── Found 2026-12-27 by "Find bugs in First Eagle's buying" (open-bugs I1-I6).
+# Each test below failed on main (42ac18e) before the fix in this commit.
+class TestPartialFillStillWorking(_Pending, Base):
+    def test_I1_partial_fill_still_open_reaches_the_exits(self):
+        # 30 of 80 filled, order still working at the broker. refresh_orders
+        # saw the change but saved only orders that had finished, so the exits
+        # read filled_qty 0 and 30 shares had no FE stop.
+        self._pending("partially_filled", 30)
+        out = X.exits(self.broker.handle("vm"), live=False)
+        self.assertEqual(len(out), 1, "30 filled shares at -33% got no hard stop")
+        self.assertEqual(out[0]["qty"], 30)
+        self.assertEqual(X._load(X.ORDERS, [])[0]["filled_qty"], 30)
+
+
+class TestFillPollFailure(Base):
+    def test_I2_a_failed_fill_poll_does_not_hide_the_order(self):
+        # The order is placed, then the broker read for its fill fails.
+        # Before: the exception escaped run() (other proposals skipped) and
+        # the record stayed "submitted", a status refresh_orders never re-read,
+        # so the bought shares never reached the exits or the 30% book.
+        self.props(proposal())
+        c = self.broker.handle("vm")
+        real = c.get_order_by_id
+        calls = {"n": 0}
+
+        def flaky(oid):
+            calls["n"] += 1
+            if calls["n"] == 1:
+                raise Exception("ConnectionError: broker unreachable")
+            return real(oid)
+        c.get_order_by_id = flaky
+        out = X.run(c, live=True, prices={"KO": 60.0})        # must not raise
+        self.assertEqual(len(self.broker.submits), 1)
+        self.assertNotEqual(out[0]["status"], "refused")
+        # Next exits run: the price fell 30%; the shares must be judged.
+        self.broker.positions["KO"] = (self.broker.positions["KO"][0], 40.0)
+        ex = X.exits(self.broker.handle("vm"), live=False)
+        self.assertEqual(len(ex), 1, "the bought shares never reached the exits")
+        self.assertIn("hard stop", ex[0]["reasons"][0])
+
+
+class TestBookCountsWorkingOrders(Base):
+    def _fe_order(self, t, status, filled, qty=100, px=100.0):
+        return {"ticker": t, "proposal_date": "2026-12-01", "client_order_id": f"cid-{t}",
+                "order_id": f"oid-{t}", "status": status, "qty": qty,
+                "filled_qty": filled, "filled_avg_price": px if filled else None,
+                "limit_price": px, "entry_ref_price": px}
+
+    def test_I3_open_and_part_filled_orders_count_toward_the_30pct_book(self):
+        # Equity $100k. FE holds AAA ($10k), has BBB's order still working
+        # ($10k, unfilled: placed after the close) and CCC part-filled then
+        # expired (50 sh = $5k). A fourth 10% buy would commit 35%.
+        self.broker.positions.update({"AAA": (100, 100.0), "CCC": (50, 100.0)})
+        for t, st, f in (("BBB", "new", 0), ("CCC", "expired", 50)):
+            self.broker.orders[f"cid-{t}"] = NS(id=f"oid-{t}", client_order_id=f"cid-{t}",
+                                                 symbol=t, status=st, filled_qty=str(f),
+                                                 filled_avg_price="100.0" if f else None)
+        X._save(X.ORDERS, [self._fe_order("AAA", "filled", 100),
+                           self._fe_order("BBB", "new", 0),
+                           self._fe_order("CCC", "expired", 50)])
+        self.props(proposal())
+        out = self.run_live(prices={"KO": 60.0})
+        self.assertEqual(len(self.broker.submits), 1)
+        bought = float(self.broker.positions["KO"][0]) * 60.0 * 1.005
+        self.assertLessEqual(10_000 + 10_000 + 5_000 + bought, 30_000 + 1,
+                             f"FE book would be over 30%: {out}")
+
+
+class TestSplits(_Held, Base):
+    def test_I4_a_2_for_1_split_is_not_a_hard_stop(self):
+        # FE bought 80 @ 60. KO splits 2:1: the broker shows 160 @ 30 with
+        # avg entry 30. Before: -50% vs the pre-split fill = "hard stop", and
+        # it sold only 80 of the 160 shares.
+        self._held(entry=60.0, now=30.0)
+        self.broker.positions["KO"] = (160, 30.0)
+        self.broker.entry["KO"] = 30.0
+        out = X.exits(self.broker.handle("vm"), live=True)
+        self.assertEqual(out, [], "a stock split triggered the 25% hard stop")
+        self.assertEqual(self.broker.positions["KO"][0], 160)
+        o = X._load(X.ORDERS, [])[0]
+        self.assertEqual(o["filled_qty"], 160)    # FE's record follows the split,
+        self.assertAlmostEqual(o["filled_avg_price"], 30.0)  # so fe_holdings keeps the exemption
+
+    def test_I4_a_real_fall_after_a_split_still_stops(self):
+        self._held(entry=60.0, now=20.0)
+        self.broker.positions["KO"] = (160, 20.0)
+        self.broker.entry["KO"] = 30.0
+        out = X.exits(self.broker.handle("vm"), live=True)
+        self.assertIn("hard stop", out[0]["reasons"][0])
+        self.assertEqual(out[0]["qty"], 160)
+        self.assertNotIn("KO", self.broker.positions)
+
+
+class TestOneBadSellDoesNotStopTheRest(_Held, Base):
+    def test_I5_a_refused_sell_is_reported_and_the_others_still_run(self):
+        self._held(now=40.0)
+        X._save(X.ORDERS, X._load(X.ORDERS, []) + [{
+            "ticker": "PG", "proposal_date": "2026-12-20", "client_order_id": "cid-pg",
+            "status": "filled", "filled_qty": 10, "filled_avg_price": 150.0}])
+        self.broker.positions["PG"] = (10, 100.0)
+        c = self.broker.handle("vm")
+        real = c.submit_order
+
+        def refuse_ko(req):
+            if req.symbol == "KO":
+                raise Exception("insufficient qty available for order")
+            return real(req)
+        c.submit_order = refuse_ko
+        out = X.exits(c, live=True)                    # must not raise
+        by = {r["ticker"]: r for r in out}
+        self.assertEqual(by["KO"]["status"], "refused")
+        self.assertEqual(by["PG"]["status"], "submitted")
+        ko = next(o for o in X._load(X.ORDERS, []) if o["ticker"] == "KO")
+        self.assertFalse(ko.get("exited"), "a refused sell was recorded as an exit")
+        import fe_holdings
+        self.assertFalse(fe_holdings.heartbeat_fresh(),
+                         "a run that could not act on a stop must not stand the generic stops down")
+
+
+class TestDisarmedExitsKeepTheGenericStops(_Held, Base):
+    def test_I6_dry_run_exits_do_not_switch_off_the_generic_stops(self):
+        # Jack removes the arm file to stop FE buying. --exits then only
+        # prints; before, it still wrote the heartbeat, so fe_holdings kept KO
+        # off the 7% stop while nothing would ever sell it.
+        self._held(now=40.0)
+        out = X.exits(self.broker.handle("vm"))       # not armed
+        self.assertEqual(out[0]["status"], "dry_run")
+        import fe_holdings
+        self.assertFalse(fe_holdings.heartbeat_fresh(),
+                         "dry-run exits kept KO exempt from every live stop")
+
+    def test_I6_armed_exits_do_keep_the_exemption(self):
+        self._held(now=55.0)
+        self.arm()
+        X.exits(self.broker.handle("vm"))
+        import fe_holdings
+        self.assertTrue(fe_holdings.heartbeat_fresh())
+
+
+class TestTickerChange(_Held, Base):
+    def test_I7_a_holding_the_broker_no_longer_shows_is_reported(self):
+        # KO renamed/merged: the broker holds a new symbol. Before, the FE
+        # exits skipped it silently and still counted it as checked.
+        self._held(now=40.0)
+        del self.broker.positions["KO"]
+        self.broker.positions["KOX"] = (80, 40.0)
+        out = X.exits(self.broker.handle("vm"), live=True)
+        self.assertEqual(out[0]["ticker"], "KO")
+        self.assertEqual(out[0]["status"], "not_held")
+
+
+class TestNoBuyOnABrokenOrStaleCase(Base):
+    def test_I8_no_buy_when_a_later_rerun_already_breaks_the_thesis(self):
+        # Approved on the 12-20 call; the 2027-01-05 rerun says AVOID and a
+        # kill criterion fires. Before, the executor bought anyway and the
+        # next --exits run sold it: a round trip on a dead thesis.
+        self.props(proposal(date="2026-12-20"))
+        X._save(X.CALLS, [{"ticker": "KO", "date": "2027-01-05", "verdict": "AVOID",
+                           "metrics": {"Free cash flow (TTM)": 5e7}}])
+        with mock.patch.object(X, "_today", lambda: __import__("datetime").date(2027, 1, 6)):
+            out = self.run_live()
+        self.assertEqual(out[0]["status"], "refused")
+        self.assertIn("AVOID", out[0]["reason"])
+        self.assertEqual(self.broker.submits, [])
+
+    def test_I8_a_same_day_rerun_that_turns_avoid_is_seen(self):
+        # fundamental_trial.record keeps one call per name per day, so a
+        # same-day rerun REPLACES the proposal's own call. Reading only calls
+        # dated after the proposal missed it.
+        self.props(proposal(date="2026-12-20"))
+        X._save(X.CALLS, [{"ticker": "KO", "date": "2026-12-20", "verdict": "AVOID"}])
+        out = self.run_live()
+        self.assertEqual(out[0]["status"], "refused")
+        self.assertEqual(self.broker.submits, [])
+
+    def test_I9_no_buy_on_a_proposal_older_than_the_thesis_limit(self):
+        self.props(proposal(date="2026-10-01"))
+        with mock.patch.object(X, "_today", lambda: __import__("datetime").date(2026, 12, 30)):
+            out = self.run_live()
+        self.assertEqual(out[0]["status"], "refused")
+        self.assertIn("days old", out[0]["reason"])
+        self.assertEqual(self.broker.submits, [])
+
+    def test_a_fresh_unbroken_case_still_buys(self):
+        self.props(proposal(date="2026-12-20"))
+        with mock.patch.object(X, "_today", lambda: __import__("datetime").date(2026, 12, 30)):
+            out = self.run_live()
+        self.assertEqual(out[0]["status"], "filled")
 
 
 if __name__ == "__main__":

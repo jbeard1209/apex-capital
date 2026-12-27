@@ -76,7 +76,8 @@ def heartbeat_fresh(now: datetime | None = None) -> bool:
 
 
 def write_heartbeat(n_checked: int, now: datetime | None = None) -> None:
-    """fe_executor.exits() calls this on every run, armed or not."""
+    """fe_executor.exits() calls this only after an ARMED run whose sells all
+    went through, or when FE holds nothing (open-bugs I5/I6, 2026-12-27)."""
     try:
         HEARTBEAT.parent.mkdir(parents=True, exist_ok=True)
         HEARTBEAT.write_text(json.dumps({"at": (now or datetime.now(timezone.utc)).isoformat(),

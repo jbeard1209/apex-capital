@@ -35,11 +35,18 @@ Safety, in the order an order meets it:
   * Fill confirmed by polling the order; recorded in data/fe_orders.json and
     the proposal is marked ordered / filled.
 
+Before buying it also refuses a proposal more than 30 days old, or one a
+later model rerun already broke (AVOID, FactSet cut, kill criterion).
+
 Exits (thesis breaks), checked by --exits for every FE holding:
   * price 25% or more below entry (hard stop);
   * the monthly full-model rerun turned the call to AVOID, or cut the FactSet
     value per share by more than 10%, or marked a kill criterion as hit
     (proposal["thesis_broken"] set by a reviewer).
+  Entry and share count follow a stock split (the broker's split-adjusted
+  avg entry), so a split is never read as a fall. Only an ARMED run where every
+  sell went through writes the heartbeat that lets fe_holdings stand the
+  generic stops down; a dry run leaves them on.
 """
 from __future__ import annotations
 
@@ -50,7 +57,7 @@ import logging
 import math
 import os
 import time
-from datetime import datetime, timezone
+from datetime import date, datetime, timezone
 from pathlib import Path
 
 logger = logging.getLogger("fe_executor")
@@ -75,11 +82,22 @@ try:
 except Exception:  # pragma: no cover
     HARD_STOP = 0.25
 FACTSET_CUT = 0.10
+# A proposal is bought only while its case is fresh: the same 30 days
+# fundamental_trial gives a written thesis (THESIS_MAX_AGE_DAYS). Older means
+# re-run the model and ask again (open-bugs I9).
+MAX_PROPOSAL_AGE_DAYS = 30
 FILL_POLL_S, FILL_POLL_TRIES = 5, 12
 
 APPROVED = "approved_by_jack"
 LIVE_STATUSES = {"new", "accepted", "pending_new", "partially_filled",
                  "accepted_for_bidding", "held", "pending_replace"}
+# "submitted" = placed, but the fill poll never got an answer (open-bugs I2).
+# It must be re-read like a working order, or its shares never reach the
+# exits or the 30% book.
+REFRESH_STATUSES = LIVE_STATUSES | {"submitted"}
+SPLIT_TOL = 0.05                 # a >5% gap between our fill and the broker's
+                                 # avg entry, with the share count scaled by the
+                                 # same factor, is a split (open-bugs I4)
 
 
 class Refused(Exception):
@@ -108,6 +126,20 @@ def armed() -> bool:
 
 def _now() -> str:
     return datetime.now(timezone.utc).isoformat()
+
+
+def _today() -> date:
+    return datetime.now(timezone.utc).date()
+
+
+def _latest_call(calls: list, ticker: str, after: str) -> dict | None:
+    """The newest model call on `ticker` from the proposal's date on. The
+    proposal's own date counts: record() keeps one call per name per day, so
+    a same-day rerun replaces the proposal's call and is the only place a
+    same-day AVOID shows (open-bugs I8)."""
+    mine = [c for c in calls if str(c.get("ticker", "")).upper() == ticker
+            and str(c.get("date", "")) >= str(after)]
+    return max(mine, key=lambda c: c["date"]) if mine else None
 
 
 # ── identity ─────────────────────────────────────────────────────────────────
@@ -203,10 +235,33 @@ def size(price: float, equity: float, fe_book_value: float, fe_names: int) -> in
 
 
 def _fe_book(orders: list, positions: dict) -> tuple:
-    held = {o["ticker"] for o in orders if o.get("status") in ("filled", "partially_filled")
-            and not o.get("exited")}
-    value = sum(_f(getattr(positions.get(t), "market_value", 0)) or 0 for t in held)
-    return value, len(held)
+    """(dollars FE has committed, names FE holds or is buying).
+
+    Counts every unexited FE order with shares (whatever its status: a DAY
+    order that part-filled and expired still holds shares) at the broker's
+    market value, plus the unfilled rest of every order still working at its
+    limit price. Before 2026-12-27 (open-bugs I3) only "filled" and
+    "partially_filled" counted, so an order placed after the close or still
+    resting, and a part-fill that expired, were outside the 30% book and the
+    10-name cap.
+    """
+    held, value = set(), 0.0
+    names = set()
+    for o in orders:
+        if o.get("exited"):
+            continue
+        t = str(o.get("ticker", "")).upper()
+        got = held_qty(o)
+        working = o.get("status") in REFRESH_STATUSES
+        if got > 0:
+            held.add(t)
+        if got > 0 or working:
+            names.add(t)
+        if working:
+            rest = max(0.0, (_f(o.get("qty")) or 0.0) - got)
+            value += rest * (_f(o.get("limit_price")) or _f(o.get("entry_ref_price")) or 0.0)
+    value += sum(_f(getattr(positions.get(t), "market_value", 0)) or 0 for t in held)
+    return value, len(names)
 
 
 # ── buy ──────────────────────────────────────────────────────────────────────
@@ -227,6 +282,20 @@ def buy_one(p: dict, client, host: str, *, live: bool, price=None) -> dict:
         raise Refused(f"{t}: the board's hard checks never ran on this proposal")
     if checks:
         raise Refused(f"{t}: board checks failed: {'; '.join(map(str, checks))[:300]}")
+    # A stale case, or one a later rerun already broke, is not bought. Before
+    # 2026-12-27 (open-bugs I8/I9) an approval had no expiry and the buy never
+    # looked at reruns, so a name whose rerun said AVOID (or fired a kill
+    # criterion) was bought and then sold by the next --exits run.
+    try:
+        age = (_today() - date.fromisoformat(str(p.get("date"))[:10])).days
+    except ValueError:
+        raise Refused(f"{t}: proposal has no valid date")
+    if age > MAX_PROPOSAL_AGE_DAYS:
+        raise Refused(f"{t}: proposal is {age} days old (max {MAX_PROPOSAL_AGE_DAYS}); "
+                      f"re-run the model and ask Jack again")
+    broken = exit_reasons({}, None, _latest_call(_load(CALLS, []), t, str(p["date"])), p)
+    if broken:
+        raise Refused(f"{t}: the case is already broken: {'; '.join(broken)[:300]}")
     cid = client_order_id(t, str(p["date"]), host)
     if _order_by_cid(client, cid) is not None:
         raise Refused(f"{t}: an order with {cid} already exists at the broker")
@@ -280,7 +349,17 @@ def buy_one(p: dict, client, host: str, *, live: bool, price=None) -> dict:
 
 def confirm_fill(rec: dict, client, tries=FILL_POLL_TRIES, wait=FILL_POLL_S) -> dict:
     for _ in range(tries):
-        o = client.get_order_by_id(rec["order_id"])
+        try:
+            o = client.get_order_by_id(rec["order_id"])
+        except Exception as e:
+            # The order IS placed. Keep it re-readable ("submitted" is in
+            # REFRESH_STATUSES) rather than letting the error escape run():
+            # before (open-bugs I2) the record stayed "submitted" forever and
+            # the shares never reached the exits.
+            logger.warning("[FEExec] fill poll for %s failed, will re-read later: %s",
+                           rec.get("ticker"), e)
+            rec.setdefault("status", "submitted")
+            break
         st = str(getattr(o, "status", "")).split(".")[-1].lower()
         rec.update(status=st, filled_qty=_f(getattr(o, "filled_qty", 0)),
                    filled_avg_price=_f(getattr(o, "filled_avg_price", None)))
@@ -319,7 +398,7 @@ def refresh_orders(client) -> int:
     orders = _load(ORDERS, [])
     changed = 0
     for o in orders:
-        if o.get("status") in LIVE_STATUSES and o.get("order_id"):
+        if o.get("status") in REFRESH_STATUSES and o.get("order_id"):
             try:
                 b = client.get_order_by_id(o["order_id"])
             except Exception as e:
@@ -330,11 +409,11 @@ def refresh_orders(client) -> int:
                        filled_avg_price=_f(getattr(b, "filled_avg_price", None)))
             if any(o.get(k) != v for k, v in new.items()):
                 o.update(new)
-                changed += 1
-    if changed:
-        for o in orders:
-            if o.get("status") not in LIVE_STATUSES:
+                # Save every change, working orders included: a part-fill on
+                # an order still open was refreshed here but never written
+                # (open-bugs I1), so its shares had no FE stop.
                 _record(o)
+                changed += 1
     return changed
 
 
@@ -386,6 +465,37 @@ def exit_reasons(order: dict, price, latest_call: dict | None, proposal: dict | 
     return why
 
 
+def split_adjust(order: dict, pos) -> float | None:
+    """If the stock split since FE's fill, rescale FE's record to the broker's
+    split-adjusted shares and cost and return the factor, else None.
+
+    Alpaca adjusts a position's qty and avg_entry_price on a split; our
+    fe_orders record keeps the pre-split fill. Before 2026-12-27 (open-bugs
+    I4) a 2:1 split read as -50% against the old fill, so the 25% hard stop
+    sold, and only the pre-split share count (half the position); and
+    fe_holdings saw more shares than FE bought and dropped the exemption.
+    A split is recognised only when both move by the same factor, so another
+    team's shares in the same name (a different avg cost) never look like one.
+    """
+    fill = _f(order.get("filled_avg_price"))
+    avg = _f(getattr(pos, "avg_entry_price", None))
+    mine = held_qty(order)
+    have = _f(getattr(pos, "qty", None))
+    if not (fill and avg and mine > 0 and have):
+        return None
+    r = fill / avg
+    if abs(r - 1) <= SPLIT_TOL or abs(have - mine * r) > max(1.0, 0.01 * mine * r):
+        return None
+    order.setdefault("split_history", []).append(
+        {"at": _now(), "factor": round(r, 6), "qty_before": mine, "fill_before": fill})
+    order.update(filled_qty=round(mine * r, 6), filled_avg_price=avg)
+    if _f(order.get("entry_ref_price")):
+        order["entry_ref_price"] = round(_f(order["entry_ref_price"]) / r, 6)
+    logger.warning("[FEExec] %s split x%.4g since FE's fill: record rescaled to %s @ %.2f",
+                   order.get("ticker"), r, order["filled_qty"], avg)
+    return r
+
+
 def _heartbeat(n: int) -> None:
     try:
         import fe_holdings
@@ -399,27 +509,41 @@ def exits(client=None, *, live: bool | None = None, prices: dict | None = None) 
     (single_writer lets risk-reducing orders through), but still only when armed."""
     live = armed() if live is None else live
     if not _load(ORDERS, []):
-        _heartbeat(0)
+        _heartbeat(0)            # nothing held: nothing is exempt either way
         return []
     client = client or _client()
     refresh_orders(client)
     orders = [o for o in _load(ORDERS, []) if held_qty(o) > 0 and not o.get("exited")]
     if not orders:
-        _heartbeat(0)
+        _heartbeat(0)            # nothing held: nothing is exempt either way
         return []
     calls = _load(CALLS, [])
     props = _load(PROPOSALS, [])
     positions = _positions(client)
     out = []
+    touched = []          # orders whose record changed (split, exit, gone)
+    failed = 0            # live sells the broker refused
     for o in orders:
         t = o["ticker"]
         pos = positions.get(t)
         if pos is None:
+            # Sold by the broker backstop, or the ticker changed (merger,
+            # rename). Before (open-bugs I7) this was skipped in silence and
+            # still counted as checked. Say so; once live, close the record
+            # so it does not repeat (a renamed holding then keeps the normal
+            # stops under its new symbol, as it is in no FE record).
+            why = ["the broker no longer holds it (sold by a broker stop, "
+                   "or the ticker changed)"]
+            logger.warning("[FEExec] %s: %s", t, why[0])
+            if live:
+                o.update(exited=_now(), exit_reasons=why)
+                touched.append(o)
+            out.append({"ticker": t, "qty": 0, "reasons": why, "status": "not_held"})
             continue
+        if split_adjust(o, pos):
+            touched.append(o)
         price = (prices or {}).get(t) or _f(getattr(pos, "current_price", None))
-        mine = [c for c in calls if str(c.get("ticker", "")).upper() == t
-                and str(c.get("date", "")) > str(o["proposal_date"])]
-        latest = max(mine, key=lambda c: c["date"]) if mine else None
+        latest = _latest_call(calls, t, o["proposal_date"])
         prop = next((p for p in props if str(p.get("ticker", "")).upper() == t
                      and str(p.get("date")) == str(o["proposal_date"])), None)
         why = exit_reasons(o, price, latest, prop)
@@ -432,18 +556,34 @@ def exits(client=None, *, live: bool | None = None, prices: dict | None = None) 
             from alpaca.trading.requests import MarketOrderRequest
             from alpaca.trading.enums import OrderSide, TimeInForce
             import pod_ledger
-            with pod_ledger.attributing(POD_ID):
-                sold = client.submit_order(MarketOrderRequest(
-                    symbol=t, qty=qty, side=OrderSide.SELL, time_in_force=TimeInForce.DAY))
+            try:
+                with pod_ledger.attributing(POD_ID):
+                    sold = client.submit_order(MarketOrderRequest(
+                        symbol=t, qty=qty, side=OrderSide.SELL,
+                        time_in_force=TimeInForce.DAY))
+            except Exception as e:
+                # Before (open-bugs I5) one refused sell raised out of the
+                # loop: the other holdings went unjudged. Not marked exited,
+                # so the next run tries again.
+                failed += 1
+                logger.error("[FEExec] %s sell refused: %s", t, e)
+                rec.update(status="refused", error=str(e)[:300])
+                out.append(rec)
+                continue
             rec.update(status="submitted", order_id=str(getattr(sold, "id", "")))
             o.update(exited=_now(), exit_reasons=why, exit_order_id=rec["order_id"])
+            touched.append(o)
         out.append(rec)
-    # Only a run that read the broker and judged every holding counts: the
-    # generic stops stand down for FE names only while this is fresh.
-    _heartbeat(len(orders))
-    if live:
+    # The heartbeat tells fe_holdings that FE's own stop is being APPLIED, so
+    # the generic stops may stand down for FE names. Only a live run where every
+    # sell went through says that. Before (open-bugs I6) a dry run (arm file
+    # removed to stop buying) also wrote it: FE names then had no live stop
+    # but the 30% broker backstop.
+    if live and not failed:
+        _heartbeat(len(orders))
+    if touched:
         allo = _load(ORDERS, [])
-        done = {o["client_order_id"]: o for o in orders if o.get("exited")}
+        done = {o["client_order_id"]: o for o in touched}
         _save(ORDERS, [done.get(x.get("client_order_id"), x) for x in allo])
     return out
 
