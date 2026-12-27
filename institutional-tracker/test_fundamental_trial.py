@@ -488,5 +488,14 @@ class TestScoring(unittest.TestCase):
         self.assertGreater(sb["rank_ic"], 0)
 
 
+class TestUnknownTickerDoesNotSinkTheBatch(unittest.TestCase):
+    def test_name_outside_universe_is_an_error_row(self):
+        with mock.patch.object(ft, "funnel_rows", lambda: {}), \
+             mock.patch.object(ft, "fe_candidates", lambda: set()):
+            out = ft.run_batch(["ZZZNOTREAL"], save=False, factset_entries={})
+        self.assertEqual(out[0]["status"], "ERROR")
+        self.assertIn("not in the trial universe", out[0]["notes"][0])
+
+
 if __name__ == "__main__":
     unittest.main()
