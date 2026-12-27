@@ -35948,6 +35948,31 @@ class TestFastGateSplitIsTheOneWeShip(unittest.TestCase):
             "the path the Chairman queue and the report readers consult.")
 
 
+class TestATestThatRedirectsTheOrderLedgerRedirectsItsHistoryToo(unittest.TestCase):
+    """order_ledger.record() writes TWO files: LEDGER and the append-only
+    HISTORY (data/order_history.jsonl), the append-only trail kept so every
+    order can be traced to a team. test_fe_executor and test_fe_holdings
+    redirected LEDGER only, so every run of them appended fake orders to the
+    live history: on the VM, 2026-12-27 03:55-03:56 UTC, the nightly gate left
+    two KO 165 "feexecutor" BUYs and two ADBE 44 "testfeholdings" rows
+    (order_id "x"). The broker never saw either. A test that points LEDGER at
+    a temp file and leaves HISTORY live is the shape; this pins it shut.
+    """
+
+    def test_every_ledger_redirect_also_redirects_history(self):
+        import glob
+        offenders = []
+        here = os.path.dirname(os.path.abspath(__file__))
+        for f in sorted(glob.glob(os.path.join(here, "test_*.py"))):
+            src = open(f, encoding="utf-8").read()
+            if re.search(r'order_ledger,\s*"LEDGER"', src) and \
+                    not re.search(r'order_ledger,\s*"HISTORY"', src):
+                offenders.append(os.path.basename(f))
+        self.assertEqual(offenders, [],
+                         "these tests send order_ledger.LEDGER to a temp file but "
+                         "leave HISTORY pointed at the live order_history.jsonl")
+
+
 class TestEveryTestFileRunsInAGate(unittest.TestCase):
     """A8 (2026-12-27): CI, the pre-push hook and slow_gate.py ran only
     test_pipeline_smoke. test_fe_board, test_fe_executor, test_fe_funnel,
