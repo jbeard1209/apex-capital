@@ -1078,8 +1078,13 @@ def run_batch(tickers: list[str], *, save: bool = True, today: Optional[date] = 
             batch.append(evaluate(t, today=today, **kw))
         except Exception as e:      # one bad filing must not stop the batch
             logger.warning("%s: %s", t, e)
-            c = {"ticker": t, "sector": sector_of(t), "benchmark": benchmark_of(t, sector_of(t)),
-                 "peer_group": peer_group_of(t, sector_of(t)),
+            # A name outside the universe has no template; benchmark_of and
+            # peer_group_of need one, and raising here took the whole batch
+            # down with a KeyError (FE practice run on live code, 2026-12-27).
+            sec = sector_of(t)
+            c = {"ticker": t, "sector": sec,
+                 "benchmark": benchmark_of(t, sec) if sec else None,
+                 "peer_group": peer_group_of(t, sec) if sec else None,
                  "date": today.isoformat(), "upside": None, "verdict": "NONE", "status": "ERROR",
                  "notes": [repr(e)], "scores": {}}
             batch.append((c, Model(status="ERROR"), None))
