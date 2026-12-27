@@ -42798,6 +42798,115 @@ class TestHeldStockExitsSurviveBrokerOddities(unittest.TestCase):
 
 
 
+
+class TestTheRDRunDoesNotRunOutOfFiles(unittest.TestCase):
+    """Open-bugs D11, 2026-12-27: rd_team_leader on the Mac crashed with
+    "Too many open files" (launchd's soft limit is 256). PR 143 stopped the
+    crash from exiting 0; this finds the leak. Measured in the cloud sandbox,
+    full R&D run, yfinance 1.9: peak 159 open fds before, under 33 after, same
+    23 picks. Two sources:
+      1 yf.download's default threads=True runs each one-ticker download on a
+        new thread with its own tz-cache SQLite connection (db+WAL+SHM) and
+        curl event fd: 25 downloads left 63 fds (37 after gc), 11 without.
+      2 yfinance's lru_cache of tz-lookup RESPONSES (YfData.cache_get, 64
+        entries) keeps each response's socket + event fd open: 20 tickers
+        left 35 fds, 11 after cache_clear().
+    """
+
+    R_AND_D = ("rd_team_leader.py", "research_team.py", "rd_historical_analyst.py")
+
+    def test_every_rd_download_runs_on_the_calling_thread(self):
+        missing = []
+        for f in self.R_AND_D:
+            tree = ast.parse((Path(__file__).parent / f).read_text())
+            for n in ast.walk(tree):
+                if (isinstance(n, ast.Call) and isinstance(n.func, ast.Attribute)
+                        and n.func.attr == "download"
+                        and getattr(n.func.value, "id", "") == "yf"):
+                    kw = {k.arg: k.value for k in n.keywords}
+                    v = kw.get("threads")
+                    if not (isinstance(v, ast.Constant) and v.value is False):
+                        missing.append(f"{f}:{n.lineno}")
+        self.assertEqual([], missing, "yf.download without threads=False")
+
+    def test_both_research_loops_release_the_cached_responses(self):
+        src = (Path(__file__).parent / "research_team.py").read_text()
+        tree = ast.parse(src)
+        loops = [n for n in ast.walk(tree) if isinstance(n, ast.For)
+                 and getattr(n.target, "id", "") in ("asgn", "entry")
+                 and getattr(n.iter, "id", "") in ("assignments", "active_agents")]
+        self.assertEqual(2, len(loops), "expected the sector loop and the registry loop")
+        for loop in loops:
+            first = loop.body[0]
+            self.assertTrue(isinstance(first, ast.Expr) and isinstance(first.value, ast.Call)
+                            and getattr(first.value.func, "id", "") == "_release_yf_cached_responses",
+                            f"loop at line {loop.lineno} does not release the cache first")
+
+    def test_the_release_clears_yfinances_response_cache(self):
+        import research_team, yfinance.data as yd
+        if not hasattr(yd.YfData, "cache_get"):
+            self.skipTest("this yfinance has no response cache")
+        with patch.object(yd.YfData.cache_get, "cache_clear") as clear:
+            self.assertTrue(research_team._release_yf_cached_responses())
+        clear.assert_called_once()
+
+    def test_the_release_never_raises(self):
+        import research_team, yfinance.data as yd
+        if not hasattr(yd.YfData, "cache_get"):
+            self.skipTest("this yfinance has no response cache")
+        with patch.object(yd.YfData, "cache_get", object()):
+            self.assertFalse(research_team._release_yf_cached_responses())
+        with patch.object(yd.YfData.cache_get, "cache_clear", side_effect=RuntimeError("x")):
+            self.assertFalse(research_team._release_yf_cached_responses())
+
+
+
+class TestAPodThatSoldBeforeTrackingIsNotShownAsBreakEven(unittest.TestCase):
+    """Open-bugs H20, 2026-12-27: pod_pnl_history wrote an unset
+    pnl_realised_lifetime as 0.0, so Macro's daily rows said "broke even"
+    although it sold ETFs before pod_ledger kept that figure (2026-11-09)."""
+
+    HIST = {"a": ["Macro/ETF", "proven", "XLP", "2026-11-03"],
+            "b": ["ML", "proven", "NVDA", "2026-12-01"]}
+
+    def test_macro_reads_not_measured(self):
+        import pod_pnl_history as P
+        snap = P.pod_snapshot({"positions": {}}, "pod3_macro", self.HIST)
+        self.assertIsNone(snap["realised_lifetime_usd"])
+
+    def test_a_pod_that_only_traded_after_tracking_still_reads_zero(self):
+        import pod_pnl_history as P
+        self.assertEqual(0.0, P.pod_snapshot({"positions": {}}, "pod2_ml", self.HIST)
+                         ["realised_lifetime_usd"])
+        self.assertEqual(0.0, P.pod_snapshot({"positions": {}}, "pod1_rd", self.HIST)
+                         ["realised_lifetime_usd"])
+
+    def test_a_recorded_figure_is_kept(self):
+        import pod_pnl_history as P
+        snap = P.pod_snapshot({"positions": {}, "pnl_realised_lifetime": -12.345},
+                              "pod3_macro", self.HIST)
+        self.assertEqual(-12.35, snap["realised_lifetime_usd"])
+
+    def test_an_unreadable_trace_says_not_measured(self):
+        import pod_pnl_history as P, scoreboard
+        with patch.object(scoreboard, "load_team_history", side_effect=OSError("x")):
+            snap = P.pod_snapshot({"positions": {}}, "pod3_macro")
+        self.assertIsNone(snap["realised_lifetime_usd"])
+
+    def test_the_recorder_passes_the_pod_id(self):
+        src = (Path(__file__).parent / "pod_pnl_history.py").read_text()
+        self.assertIn("pod_snapshot(p, pid)", src)
+
+    def test_the_csv_shows_an_empty_cell_not_zero(self):
+        import pod_pnl_history as P
+        doc = {"snapshots": [{"date": "2026-12-27", "marked": True,
+                              "pods": {"pod3_macro": P.pod_snapshot(
+                                  {"positions": {}}, "pod3_macro", self.HIST)}}]}
+        line = [l for l in P.history_csv(doc).splitlines() if "pod3_macro" in l][0]
+        cols = dict(zip(P.CSV_COLS, line.split(",")))
+        self.assertEqual("", cols["realised_lifetime_usd"])
+
+
 if __name__ == "__main__":
     os.chdir(Path(__file__).parent)  # ensure relative paths resolve correctly
     # Load EVERY TestCase in this module.

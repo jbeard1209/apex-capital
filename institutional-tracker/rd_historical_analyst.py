@@ -279,7 +279,7 @@ class HistoricalContextAnalyst:
         }
         try:
             # SPY regime
-            spy_df = yf.download(SPY_TICKER, period="300d", progress=False, auto_adjust=True)
+            spy_df = yf.download(SPY_TICKER, period="300d", progress=False, auto_adjust=True, threads=False)
             if isinstance(spy_df.columns, pd.MultiIndex):
                 spy_df.columns = spy_df.columns.get_level_values(0)
             if len(spy_df) >= 200:
@@ -334,7 +334,7 @@ class HistoricalContextAnalyst:
                 )
 
             # TLT (bond price proxy for rate direction)
-            tlt_df = yf.download(TLT_TICKER, period="200d", progress=False, auto_adjust=True)
+            tlt_df = yf.download(TLT_TICKER, period="200d", progress=False, auto_adjust=True, threads=False)
             if isinstance(tlt_df.columns, pd.MultiIndex):
                 tlt_df.columns = tlt_df.columns.get_level_values(0)
             if len(tlt_df) >= 50:
@@ -469,7 +469,7 @@ class HistoricalContextAnalyst:
             if not etf:
                 continue
             try:
-                df = yf.download(etf, period="5y", progress=False, auto_adjust=True)
+                df = yf.download(etf, period="5y", progress=False, auto_adjust=True, threads=False)
                 if isinstance(df.columns, pd.MultiIndex):
                     df.columns = df.columns.get_level_values(0)
                 if len(df) < 252:
