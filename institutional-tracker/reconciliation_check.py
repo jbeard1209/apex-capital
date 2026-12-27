@@ -824,4 +824,8 @@ def run_reconciliation() -> dict:
 
 if __name__ == "__main__":
     report = run_reconciliation()
-    sys.exit(1 if report.get("n_critical", 0) > 0 else 0)
+    # An aborted run (broker unreadable) used to exit 0 with no flags, so a
+    # dead broker connection looked exactly like a clean reconciliation and no
+    # stop-loss breach could be seen (2026-12-27, open-bugs J7). Non-zero lets
+    # the job-failure monitor see it.
+    sys.exit(1 if report.get("n_critical", 0) > 0 or report.get("error") else 0)

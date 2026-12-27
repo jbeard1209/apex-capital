@@ -355,6 +355,16 @@ def _position_cap_gate(req, snap) -> None:
     raise RiskLimitBlocked(f"BLOCK_POSITION_PCT: {pct['reason']}")
 
 
+def _reprotect(client, symbol) -> None:
+    """Put back a broker stop on what is left of `symbol` after an exit freed
+    ours (broker_stops.refresh for that one symbol). Never raises."""
+    try:
+        import broker_stops
+        broker_stops.refresh(client, apply=True, symbols=[symbol])
+    except Exception as e:
+        logger.warning(f"  [order_ledger] broker stop re-protect for {symbol} failed: {e}")
+
+
 def install():
     """Patch TradingClient.submit_order so EVERY caller is stamped + recorded."""
     global _INSTALLED
@@ -409,6 +419,7 @@ def install():
         # consulting them — which is what "a buy bypassed the cash floor
         # guardrail" actually meant. See risk_gate.py.
         _rg_entry, _rg_cost, _rg_claim = False, 0.0, False
+        _released = 0
         try:
             import risk_gate
             _snap = risk_gate.snapshot()
@@ -442,7 +453,8 @@ def install():
                 # whatever is still held afterwards. Never blocks the exit.
                 try:
                     import broker_stops
-                    broker_stops.release(self, getattr(req, "symbol", ""))
+                    _released = broker_stops.release(self, getattr(req, "symbol", "")) or 0
+                    _released = broker_stops.take_released(getattr(req, "symbol", "")) or _released
                 except Exception as _bse:
                     logger.warning(f"  [order_ledger] broker stop release failed: {_bse}")
             if allowed and verdict not in ("ALLOW_EXIT", "ALLOW_UNVERIFIED"):
@@ -485,8 +497,21 @@ def install():
             # go through. It stays attributable via the local ledger below.
             stamp = None
 
-        order = original(self, order_data, *args, **kwargs) if order_data is not None \
-            else original(self, *args, **kwargs)
+        try:
+            order = original(self, order_data, *args, **kwargs) if order_data is not None \
+                else original(self, *args, **kwargs)
+        except Exception:
+            # The exit was refused (or timed out) AFTER our broker stop was
+            # cancelled for it: without this the holding sat with no stop at
+            # all until the next scheduled refresh, hours away for a canary,
+            # Manager or board exit (2026-12-27, open-bugs J6).
+            if _released:
+                _reprotect(self, getattr(req, "symbol", ""))
+            raise
+        if _released:
+            # A partial exit (a trim) leaves shares behind that no longer have
+            # a stop; a full exit leaves nothing and this places nothing.
+            _reprotect(self, getattr(req, "symbol", ""))
 
         # Reserve the slot and the cash NOW, not when the fill appears. A market
         # order is not a position until it fills, so without this the next order
