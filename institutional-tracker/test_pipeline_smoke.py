@@ -43134,6 +43134,18 @@ class TestThe13FRuleHasItsOwnBook(unittest.TestCase):
         self.assertEqual(names - set(sb.LEDGER_TEAM_ROWS), set())
 
 
+class TestTCAReadsAnEnumBuyAsABuy(unittest.TestCase):
+    """Sweep after H9 (2026-12-27): tca_agent stores str(o.side), which is
+    "OrderSide.BUY", then tested .lower() against ("buy", ...), so every
+    broker buy was graded as a sell and its slippage sign was flipped."""
+
+    def test_paying_above_the_midpoint_on_a_buy_is_positive_slippage(self):
+        import tca_agent
+        r = tca_agent.compute_slippage([{"ticker": "X", "side": "OrderSide.BUY",
+                                          "fill_price": 101.0, "decision_price": 100.0}])
+        self.assertAlmostEqual(r[0]["slippage_bps"], 100.0)
+
+
 class TestEveryTestClassIsDefinedBeforeTheSuiteRuns(unittest.TestCase):
     """The __main__ block runs loadTestsFromModule at the point Python reaches
     it, so a class written BELOW it does not exist yet and never runs when the
