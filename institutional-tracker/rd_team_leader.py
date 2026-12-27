@@ -1487,7 +1487,9 @@ class RDTeamLeader:
             _avg_conv    = round(sum(_convictions) / max(len(_convictions), 1) / 5.0, 4) \
                            if _convictions else 0.5
 
-            _sector_scores, _breadth, _regime = sector_breadth(assignments)
+            # F21: over EVERY scored sector. The 8 assigned sectors are the
+            # top 8 by score, so their breadth is ~100% by construction.
+            _sector_scores, _breadth, _regime = sector_breadth(assignment_payload.get("all_scored") or assignments)
 
             _cro_risk_str = assignment_payload.get("cro_risk_level", "MEDIUM")
             _risk_map     = {"LOW": 0, "MEDIUM": 1, "HIGH": 2, "CRITICAL": 3, "CRISIS": 3}
