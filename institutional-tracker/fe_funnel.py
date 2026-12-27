@@ -216,7 +216,14 @@ INST = ("Assets", "LiabilitiesCurrent", *CASH_TAGS, *DEBT_TAGS,
         "LongTermDebtNoncurrent", "LongTermDebtCurrent")
 
 
-def fetch_frames(years: Iterable[int], instant: str, shares_periods: Iterable[str]) -> dict:
+def balance_periods(today: date) -> list[str]:
+    """Balance-sheet frames to try, newest first (B16, 2026-12-27). Until
+    then the screen read only last year's Dec 31 frame, up to a year stale
+    by December, while shares came from the newest quarter."""
+    return [f"CY{today.year}Q{q}I" for q in (4, 3, 2, 1)] + [f"CY{today.year - 1}Q4I"]
+
+
+def fetch_frames(years: Iterable[int], instant, shares_periods: Iterable[str]) -> dict:
     """{concept: {period: {cik: value}}}. Cached for 7 days."""
     out: dict = {}
 
@@ -229,8 +236,9 @@ def fetch_frames(years: Iterable[int], instant: str, shares_periods: Iterable[st
     for y in years:
         for c in DUR:
             one("us-gaap", c, "USD", f"CY{y}")
-    for c in INST:
-        one("us-gaap", c, "USD", instant)
+    for p in ([instant] if isinstance(instant, str) else instant):
+        for c in INST:
+            one("us-gaap", c, "USD", p)
     for p in shares_periods:
         one("dei", "EntityCommonStockSharesOutstanding", "shares", p)
     return out
@@ -247,7 +255,7 @@ def _first(*vals):
     return None
 
 
-def fundamentals(fr: dict, cik: int, years: list[int], instant: str,
+def fundamentals(fr: dict, cik: int, years: list[int], instant,
                  shares_periods: list[str]) -> dict:
     """Per-company numbers the gate and the ranking need, from the frames."""
     yrs = {}
@@ -264,15 +272,31 @@ def fundamentals(fr: dict, cik: int, years: list[int], instant: str,
             "fcf": (cfo - (capex or 0.0)) if cfo is not None else None,
             "ni": _first(*[_v(fr, t, p, cik) for t in NI_TAGS]),
         }
-    debt = _first(*[_v(fr, t, instant, cik) for t in DEBT_TAGS])
-    if debt is None and _v(fr, "LongTermDebtNoncurrent", instant, cik) is not None:
-        debt = (_v(fr, "LongTermDebtNoncurrent", instant, cik)
-                + (_v(fr, "LongTermDebtCurrent", instant, cik) or 0.0))
+    periods = [instant] if isinstance(instant, str) else list(instant)
+    # Cash, assets and current liabilities all come from ONE period: the
+    # newest quarter in which the company reported assets or cash (B16).
+    bal = next((p for p in periods
+                if _v(fr, "Assets", p, cik) is not None
+                or any(_v(fr, t, p, cik) is not None for t in CASH_TAGS)),
+               periods[0] if periods else None)
+
+    def debt_at(p):
+        d = _first(*[_v(fr, t, p, cik) for t in DEBT_TAGS])
+        if d is None and _v(fr, "LongTermDebtNoncurrent", p, cik) is not None:
+            d = (_v(fr, "LongTermDebtNoncurrent", p, cik)
+                 + (_v(fr, "LongTermDebtCurrent", p, cik) or 0.0))
+        return d
+
+    # Debt missing in the newest quarter (10-Qs often tag it differently)
+    # falls back to the newest older period that has it, never to zero.
+    later = periods[periods.index(bal):] if bal in periods else periods
+    debt = _first(*[debt_at(p) for p in later])
     return {
         "years": yrs,
-        "assets": _v(fr, "Assets", instant, cik),
-        "cur_liab": _v(fr, "LiabilitiesCurrent", instant, cik),
-        "cash": _first(*[_v(fr, t, instant, cik) for t in CASH_TAGS]),
+        "balance_period": bal,
+        "assets": _v(fr, "Assets", bal, cik),
+        "cur_liab": _v(fr, "LiabilitiesCurrent", bal, cik),
+        "cash": _first(*[_v(fr, t, bal, cik) for t in CASH_TAGS]),
         "debt": debt,
         # A screen can't tell "no debt" from "debt under a tag we don't read";
         # it treats it as 0 but says so, and the full model fails closed
@@ -593,7 +617,7 @@ def build(today: Optional[date] = None, *, prices_fn: Callable = yahoo_year,
           scores_fn: Optional[Callable] = None, lists_fn: Optional[Callable] = None) -> dict:
     today = today or date.today()
     years = list(range(today.year - 5, today.year))            # e.g. 2021-2025
-    instant = f"CY{today.year - 1}Q4I"
+    instant = balance_periods(today)
     shares_periods = [f"CY{today.year}Q{q}I" for q in (4, 3, 2, 1)] + [f"CY{today.year - 1}Q4I"]
     fr = fetch_frames(years, instant, shares_periods)
 
@@ -635,6 +659,7 @@ def build(today: Optional[date] = None, *, prices_fn: Callable = yahoo_year,
         rows.append({"ticker": t, "cik": cik, "name": names[cik], "sic": sic,
                      "sector": sector_for_sic(sic), "template": template_for(sic),
                      "price": p["price"], "price_date": p["price_date"],
+                     "balance_period": f.get("balance_period"),
                      "high_52w": p["high_52w"],
                      "drawdown": 1 - p["price"] / p["high_52w"] if p["high_52w"] else None,
                      **{k: (round(v, 4) if isinstance(v, float) else v) for k, v in m.items()}})
