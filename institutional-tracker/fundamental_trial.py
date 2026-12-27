@@ -918,12 +918,70 @@ def _fetch_facts(ticker: str) -> Optional[dict]:
 
 
 # A note that starts with one of these means a number may be wrong: no call.
-DATA_WARNINGS = ("Debt found",)
+DATA_WARNINGS = ("Debt found", "Split history unreadable")
+
+SHARE_TAGS_UNITS = ("shares",)          # scaled up by a later split
+PER_SHARE_UNITS = ("USD/shares",)       # scaled down by a later split
+
+
+def _yahoo_splits(ticker: str) -> dict[str, float]:
+    import yfinance as yf
+    s = yf.Ticker(ticker).splits
+    return {d.strftime("%Y-%m-%d"): float(r) for d, r in s.items() if float(r) > 0}
+
+
+def adjust_for_splits(facts: dict, splits: dict[str, float], today: date) -> tuple[dict, list[str]]:
+    """Put every share count / per-share value in today's shares.
+
+    open-bugs I13 (2026-12-27): prices are Yahoo's split-adjusted closes but
+    the SEC share counts are as filed. A split after the latest cover date
+    left value per share = company / PRE-split count against a POST-split
+    price: a 2:1 split doubled the upside (a false BUY), a reverse split
+    halved it. Each value is scaled by the splits dated after the day it was
+    FILED: filings restate earlier periods for a split (NVDA's 2025 10-K gives
+    2020's share count in post-2021-split shares), so keying on the period end
+    would apply those splits twice."""
+    later = sorted((d, r) for d, r in (splits or {}).items()
+                   if d <= today.isoformat() and r and r != 1.0)
+    if not later:
+        return facts, []
+    import copy
+
+    def factor(end: str) -> float:
+        f = 1.0
+        for d, r in later:
+            if d > end:
+                f *= r
+        return f
+    out = copy.deepcopy(facts)
+    used = set()
+    for ns in out.get("facts", {}).values():
+        for node in ns.values():
+            for unit, rows in (node.get("units") or {}).items():
+                if unit not in SHARE_TAGS_UNITS + PER_SHARE_UNITS:
+                    continue
+                for e in rows:
+                    when = str(e.get("filed") or e.get("end", ""))
+                    f = factor(when)
+                    if f != 1.0:
+                        e["val"] = float(e["val"]) * f if unit in SHARE_TAGS_UNITS \
+                            else float(e["val"]) / f
+                        used.update(d for d, _ in later if d > when)
+    # Say so only for splits after the newest filing: those change the count
+    # the model uses. Older ones only restate history, every time.
+    newest = max((str(e.get("filed") or e.get("end", ""))
+                  for ns in out.get("facts", {}).values() for node in ns.values()
+                  for u, rows in (node.get("units") or {}).items()
+                  if u in SHARE_TAGS_UNITS for e in rows), default="")
+    notes = [f"Share counts restated for the split of {d} ({r:g}:1, Yahoo split history)"
+             for d, r in later if d in used and d > newest]
+    return out, notes
 
 
 def evaluate(ticker: str, *, facts_fn: Callable = _fetch_facts,
              closes_fn: Callable = _yahoo_closes, today: Optional[date] = None,
-             mining_inputs: Optional[dict] = None) -> tuple[dict, Model, Optional[Fact]]:
+             mining_inputs: Optional[dict] = None,
+             splits_fn: Optional[Callable] = None) -> tuple[dict, Model, Optional[Fact]]:
     """Build one stock's model. No verdict yet (that needs its peers)."""
     ticker = ticker.upper()
     today = today or date.today()
@@ -932,6 +990,17 @@ def evaluate(ticker: str, *, facts_fn: Callable = _fetch_facts,
         raise ValueError(f"{ticker} is not in the trial universe")
     price = price_fact(ticker, closes_fn, today)
     facts = facts_fn(ticker) if price is not None else None
+    # The split history must come from the source that adjusted the prices:
+    # Yahoo's for Yahoo closes; stubbed prices (tests) carry no splits.
+    if splits_fn is None:
+        splits_fn = _yahoo_splits if closes_fn is _yahoo_closes else (lambda t: {})
+    split_notes = []
+    if facts:
+        try:
+            facts, split_notes = adjust_for_splits(facts, splits_fn(ticker), today)
+        except Exception as e:  # noqa: BLE001 — unknown splits: say so, no call
+            split_notes = [f"Split history unreadable ({type(e).__name__}): share "
+                           f"counts may predate a split"]
     if price is None or not facts:
         m = Model(status="NO_DATA", notes=["No price" if price is None else "No SEC facts"])
     else:
@@ -945,6 +1014,7 @@ def evaluate(ticker: str, *, facts_fn: Callable = _fetch_facts,
             if gold:
                 gold = Fact("Gold price (front-month future)", gold.value, gold.source, "USD/oz")
             m = model_mining_nav(ticker, facts, price, gold, mining_inputs)
+    m.notes.extend(split_notes)
     if m.status == "OK" and untraced(m.facts):
         m.status = "UNTRACED"
         m.notes.append("Untraced: " + ", ".join(f.label for f in untraced(m.facts)))
