@@ -238,6 +238,27 @@ class TestContrarianWithThesisReachesJack(unittest.TestCase):
                               if "FactSet" in w])
 
 
+class TestFEAgentsDontFeedTheManager(unittest.TestCase):
+    """H6 (2026-12-26): FE's lane agents ran in research_team too, so their
+    picks reached the Manager outside fundamental_trial -> fe_executor."""
+
+    def test_research_team_knows_every_fe_pipeline_agent(self):
+        import fe_pipeline
+        import research_team
+        fe = {c for _, c in fe_pipeline.FE_AGENT_REGISTRY}
+        self.assertTrue(fe)
+        self.assertLessEqual(fe, set(research_team._FE_AGENTS))
+
+    def test_the_registry_loop_skips_them_by_class_or_file(self):
+        import inspect
+        import research_team
+        src = inspect.getsource(research_team)
+        i = src.index("spec_from_file_location(class_name, fpath)")
+        guard = src[i - 600:i]
+        self.assertIn("_FE_AGENTS", guard)
+        self.assertIn('startswith("cos_fe_")', guard)
+
+
 class TestServiceFirmsWithoutGrossMargin(unittest.TestCase):
     """STRA files no cost-of-revenue line, so its gross margin is None and the
     board blocked it as 'gross margin missing' (2026-12-23 dry run)."""

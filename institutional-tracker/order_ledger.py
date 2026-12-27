@@ -408,7 +408,7 @@ def install():
         # short opener and the FI executor all reached the broker without ever
         # consulting them — which is what "a buy bypassed the cash floor
         # guardrail" actually meant. See risk_gate.py.
-        _rg_entry, _rg_cost = False, 0.0
+        _rg_entry, _rg_cost, _rg_claim = False, 0.0, False
         try:
             import risk_gate
             _snap = risk_gate.snapshot()
@@ -449,6 +449,14 @@ def install():
                 # Single-name cap by type, ENFORCED (Jack, 2026-12-23). Was
                 # shadow-only from 2026-12-19; see _position_cap_gate.
                 _position_cap_gate(req, _snap)
+            # A BUY the gate let through UNVERIFIED (broker unreadable) is
+            # still a buy, and still needs an owner. Before 2026-12-26 only a
+            # verified entry was claimed, so a First Eagle buy placed while
+            # the account read failed would land with no pod: fe_holdings
+            # then can't see it as FE's and the account-wide 7% stop sells a
+            # position bought on a 25% stop. (FE practice run, 2026-12-26.)
+            _rg_claim = (verdict == "ALLOW_UNVERIFIED"
+                         and "buy" in str(getattr(req, "side", "")).lower())
             if verdict not in ("ALLOW_EXIT", "ALLOW_UNVERIFIED"):
                 # An entry: it takes a slot. Only a BUY also takes cash — a
                 # short open raises it, so reserving its notional would tighten
@@ -500,7 +508,7 @@ def install():
         # never had to know about. Undeclared callers land in `unattributed`
         # with their module recorded, which is a finding you can see rather than
         # an absence you cannot. (2026-08-19)
-        if _rg_entry:
+        if _rg_entry or _rg_claim:
             try:
                 import pod_ledger
                 pod_ledger.claim(getattr(order, "symbol", getattr(req, "symbol", "")),

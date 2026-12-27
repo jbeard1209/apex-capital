@@ -31,7 +31,7 @@ CACHE_TTL  = timedelta(hours=24)   # fundamentals change slowly
 # are refetched: before v2 (2026-11-19) shares_outstanding could be a stale,
 # other-class count (BRK-B: 943,242 Class A shares from 2011), and every FE
 # consumer would keep reading it for up to CACHE_TTL after a deploy.
-CACHE_SCHEMA = 4   # v3 (2026-12-23): gross_profit, current_assets, current_liabilities; v4: total_equity
+CACHE_SCHEMA = 5   # v5: more revenue/net income tags (G1); v3 (2026-12-23): gross_profit, current_assets, current_liabilities; v4: total_equity
 # A field whose latest fiscal year lags the filing's latest year by more than
 # this is a concept the issuer stopped using, not a current number.
 MAX_FIELD_LAG_YEARS = 1
@@ -78,6 +78,9 @@ def _save_cache(ticker: str, data: dict):
         pass
 
 
+CIK_MAP_MAX_AGE_DAYS = 30
+
+
 def _get_cik(ticker: str) -> Optional[str]:
     """Look up SEC CIK for a ticker symbol."""
     global _TICKER_CIK_CACHE
@@ -86,9 +89,16 @@ def _get_cik(ticker: str) -> Optional[str]:
     if tu in _TICKER_CIK_CACHE:
         return _TICKER_CIK_CACHE[tu]
 
-    # Try local cache first
+    # Try local cache first. It is rebuilt every CIK_MAP_MAX_AGE_DAYS: it used
+    # to be written once and never refreshed, so a host kept DOW on the old
+    # Dow Chemical CIK 29915 (data ends 2017-18) after Dow Inc. listed (G1).
     cik_cache_path = DATA_DIR / "fe_cik_map.json"
-    if cik_cache_path.exists():
+    _fresh = False
+    try:
+        _fresh = (time.time() - cik_cache_path.stat().st_mtime) < CIK_MAP_MAX_AGE_DAYS * 86400
+    except OSError:
+        pass
+    if _fresh:
         try:
             cik_map = json.load(open(cik_cache_path))
             if tu in cik_map:
@@ -110,7 +120,10 @@ def _get_cik(ticker: str) -> Optional[str]:
         for entry in data.values():
             t = str(entry.get("ticker", "")).upper()
             c = str(entry.get("cik_str", "")).zfill(10)
-            if t:
+            # First listing wins: SEC orders the file by issuer, and a ticker
+            # shared with an operating partnership (EQR -> ERP Operating LP,
+            # whose own facts end in 2009) must keep the parent (G1).
+            if t and t not in cik_map:
                 cik_map[t] = c
         DATA_DIR.mkdir(parents=True, exist_ok=True)
         with open(cik_cache_path, "w") as f:
@@ -324,7 +337,13 @@ def _fetch_edgar_fundamentals(ticker: str, cik: str) -> Optional[dict]:
         return None
 
     specs = {
-        "revenue":            (("Revenues", "RevenueFromContractWithCustomerExcludingAssessedTax", "SalesRevenueNet"), True),
+        # G1 (2026-12-26): HRL files IncludingAssessedTax, DUK the utility tag,
+        # GS net of interest expense; each had an empty revenue series.
+        "revenue":            (("Revenues", "RevenueFromContractWithCustomerExcludingAssessedTax",
+                                "RevenueFromContractWithCustomerIncludingAssessedTax",
+                                "RegulatedAndUnregulatedOperatingRevenue",
+                                "RevenuesNetOfInterestExpense", "OperatingLeaseLeaseIncome",
+                                "RealEstateRevenueNet", "SalesRevenueNet"), True),
         "operating_cf":       (("NetCashProvidedByUsedInOperatingActivities",), True),
         "capex":              (("PaymentsToAcquirePropertyPlantAndEquipment", "CapitalExpendituresIncurredButNotYetPaid"), True),
         # Pre-tax income tags are the fallback for issuers that report no
@@ -333,7 +352,11 @@ def _fetch_edgar_fundamentals(ticker: str, cik: str) -> Optional[dict]:
         "ebit":               (("OperatingIncomeLoss", "IncomeLossFromContinuingOperationsBeforeIncomeTaxes",
                                 "IncomeLossFromContinuingOperationsBeforeIncomeTaxesExtraordinaryItemsNoncontrollingInterest",
                                 "IncomeLossFromContinuingOperationsBeforeIncomeTaxesMinorityInterestAndIncomeLossFromEquityMethodInvestments"), True),
-        "net_income":         (("NetIncomeLoss",), True),
+        # G1: CAT's NetIncomeLoss stops in 2010, DOW/FCX never file it. The
+        # common-holders line is the same number for most filers; ProfitLoss
+        # (incl. minority interest) is the last resort.
+        "net_income":         (("NetIncomeLoss", "NetIncomeLossAvailableToCommonStockholdersBasic",
+                                "ProfitLoss"), True),
         "shares_outstanding": (("CommonStockSharesOutstanding", "EntityCommonStockSharesOutstanding", "WeightedAverageNumberOfSharesOutstandingBasic"), False),
         "long_term_debt":     (("LongTermDebt", "LongTermDebtNoncurrent"), False),
         "total_assets":       (("Assets",), False),

@@ -1129,9 +1129,15 @@ def due_tickers(calls: list[dict], today: date, sector: Optional[str] = None) ->
 # at a time (Estimate Summary, All Estimates) and records the few consensus
 # numbers below, with the page and date, in data/fundamental_trial_factset.json:
 #   {"GD": {"date": "2026-12-23", "fcf_per_share_fy2": 18.07, "fy2": "2027",
+#           "sbc_per_share_fy2": 1.10,
 #           "page": "my.apps.factset.com/.../estimate-summary/GD-US",
 #           "target_price": 410.59, "notes": "..."}}
 # A BUY reaches Jack only if the screen (SEC) AND this consensus model agree.
+#
+# sbc_per_share_fy2 is REQUIRED (2026-12-26). Consensus FCF is before stock
+# pay, which is a real cost the buybacks only offset: for Adobe it was $5.75
+# of $32.22 a share. Valuing pre-stock-pay FCF overstates every SaaS name, so
+# an entry without it (0 is allowed, but must be written) stays NEEDS_FACTSET.
 FACTSET_PATH = DATA_DIR / "fundamental_trial_factset.json"
 FACTSET_MAX_AGE_DAYS = 14
 
@@ -1237,6 +1243,10 @@ def factset_confirm(call: dict, entries: Optional[dict] = None,
     e = (entries if entries is not None else _load(FACTSET_PATH, {})).get(call["ticker"])
     if not e or (today - date.fromisoformat(e["date"])).days > FACTSET_MAX_AGE_DAYS:
         return {"status": "NEEDS_FACTSET"}
+    sbc = e.get("sbc_per_share_fy2")
+    if not isinstance(sbc, (int, float)) or not math.isfinite(sbc) or sbc < 0:
+        return {"status": "NEEDS_FACTSET",
+                "why": "entry has no sbc_per_share_fy2 (stock pay per share; 0 if none)"}
     r = SECTORS[call["sector"]].get("discount_rate", 0.085)
     src = f"factset:{e['page']}:{e['date']}"
     if call["sector"] == "reits" or call.get("growth_hist") is None:
@@ -1247,11 +1257,14 @@ def factset_confirm(call: dict, entries: Optional[dict] = None,
                  max(STAGE2_GROWTH_FLOOR, min(call["growth_hist"], STAGE2_GROWTH_CAP)),
                  f"judgment:3-yr revenue CAGR from the 10-Ks ({call['growth_hist']:.1%}), held "
                  "between -3% and +5%", "ratio")
+    owner = e["fcf_per_share_fy2"] - sbc
     facts = [Fact(f"Consensus FCF/share FY{e['fy2']}", e["fcf_per_share_fy2"], src, "USD/share"),
+             Fact(f"Stock pay/share FY{e['fy2']}", sbc, src, "USD/share"),
+             calc("Owner FCF/share", owner, "consensus FCF/share - stock pay/share", "USD/share"),
              g, Fact("Discount rate", r, "judgment:sector cost of capital", "ratio")]
-    v = _per_share_dcf(e["fcf_per_share_fy2"], g.value, r, FACTSET_TERMINAL)
+    v = _per_share_dcf(owner, g.value, r, FACTSET_TERMINAL)
     up = v / call["price"] - 1
-    implied = _solve(lambda g: _per_share_dcf(e["fcf_per_share_fy2"], g, r, FACTSET_TERMINAL),
+    implied = _solve(lambda g: _per_share_dcf(owner, g, r, FACTSET_TERMINAL),
                      call["price"], -0.30, 0.30)
     facts.append(calc("Value per share (FactSet consensus)", v, "per-share DCF of consensus FCF",
                       "USD/share"))

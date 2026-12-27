@@ -84,6 +84,49 @@ class TestMetricsAndGate(unittest.TestCase):
         self.assertTrue(F.scores_gate({"piotroski": {"score": 7}, "altman": {"zone": "DISTRESS"}}))
 
 
+class TestTagFallbacks(unittest.TestCase):
+    """G1 (2026-12-26): CAT/DOW/FCX file no NetIncomeLoss, DUK/HRL use other
+    revenue tags; one tag per concept left them blank."""
+
+    def test_fallback_tags_fill_the_year(self):
+        cik, p, inst = 18230, "CY2025", "CY2025Q4I"
+        fr = {"ProfitLoss": {p: {cik: 9.0}},
+              "RegulatedAndUnregulatedOperatingRevenue": {p: {cik: 100.0}},
+              "DebtLongtermAndShorttermCombinedAmount": {inst: {cik: 40.0}},
+              "CashCashEquivalentsRestrictedCashAndRestrictedCashEquivalents": {inst: {cik: 5.0}}}
+        f = F.fundamentals(fr, cik, [2025], inst, [])
+        self.assertEqual(f["years"][2025]["ni"], 9.0)
+        self.assertEqual(f["years"][2025]["revenue"], 100.0)
+        self.assertEqual((f["debt"], f["cash"], f["debt_reported"]), (40.0, 5.0, True))
+
+    def test_unreported_debt_is_flagged(self):
+        f = F.fundamentals({}, 1, [2025], "CY2025Q4I", [])
+        self.assertFalse(f["debt_reported"])
+
+
+class TestCikMap(unittest.TestCase):
+    def test_first_listing_wins_and_stale_map_is_rebuilt(self):
+        import os
+        import time
+        import fe_edgar_fundamentals as E
+        tmp = Path(tempfile.mkdtemp())
+        (tmp / "fe_cik_map.json").write_text(json.dumps({"DOW": "0000029915"}))
+        old = time.time() - 40 * 86400
+        os.utime(tmp / "fe_cik_map.json", (old, old))
+        payload = json.dumps({"0": {"ticker": "DOW", "cik_str": 1751788},
+                              "1": {"ticker": "EQX", "cik_str": 1},
+                              "2": {"ticker": "EQX", "cik_str": 2}}).encode()
+
+        class R:
+            def __enter__(self): return self
+            def __exit__(self, *a): return False
+            def read(self): return payload
+        with mock.patch.object(E, "DATA_DIR", tmp), mock.patch.object(E, "_TICKER_CIK_CACHE", {}), \
+                mock.patch("urllib.request.urlopen", lambda *a, **k: R()):
+            self.assertEqual(E._get_cik("DOW"), "0001751788")
+            self.assertEqual(E._get_cik("EQX"), "0000000001")
+
+
 class TestCheapThird(unittest.TestCase):
     def test_within_each_sector(self):
         rows = [row(f"I{i}", "Industrials", ey=0.02 * i, fcfy=0.02 * i) for i in range(1, 7)]
