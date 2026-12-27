@@ -424,6 +424,11 @@ class TestTheArmFileCanNeverTravel(unittest.TestCase):
     def test_arm_file_and_order_record_are_git_ignored(self):
         import subprocess
         root = Path(__file__).resolve().parent.parent
+        # The VM is rsynced, not cloned: there `git check-ignore` exits 128 and
+        # this read as "not ignored" (slow gate red, 2026-12-27). What git would
+        # ship can only be checked where git is.
+        if not (root / ".git").exists():
+            self.skipTest("not a git checkout (the VM is rsynced, not cloned)")
         for rel in ("institutional-tracker/data/.fe_executor_armed",
                     "institutional-tracker/data/fe_orders.json"):
             r = subprocess.run(["git", "-C", str(root), "check-ignore", "-q", rel])
