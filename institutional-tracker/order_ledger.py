@@ -309,18 +309,30 @@ def _frozen_fallback(client, req) -> None:
     side = str(getattr(req, "side", "")).lower()
     why = (f"BLOCK_BOARD_PAUSE: risk gate unavailable and a pause/freeze is in "
            f"force ({str(rec.get('reason', ''))[:80]})")
-    if "sell" in side:
+    # A BUY that covers a short we hold is an exit too (the INTC short's
+    # -7% stop and its resting broker buy-stop): before 2026-12-27 every buy
+    # was refused here, so with the gate down under a freeze the short could
+    # not be closed (open-bugs J9). Unlike a sell, an unreadable broker does
+    # not let a buy through: it could be a new long.
+    is_sell = "sell" in side
+    if is_sell or "buy" in side:
         try:
             held = {str(p.symbol).upper(): float(p.qty)
                     for p in client.get_all_positions()}
         except Exception:
-            return                       # cannot tell: let the exit through
-        try:
-            qty = float(getattr(req, "qty", 0) or 0)
-        except (TypeError, ValueError):
-            qty = 0.0
-        if held.get(sym, 0.0) >= qty > 0:
-            return
+            held = None
+        if held is None:
+            if is_sell:
+                return                   # cannot tell: let the exit through
+        else:
+            try:
+                qty = float(getattr(req, "qty", 0) or 0)
+            except (TypeError, ValueError):
+                qty = 0.0
+            if is_sell and held.get(sym, 0.0) >= qty > 0:
+                return
+            if not is_sell and -held.get(sym, 0.0) >= qty > 0:
+                return
     logger.warning(f"  [order_ledger] BLOCKED {side} {sym}: {why}")
     raise RiskLimitBlocked(why)
 

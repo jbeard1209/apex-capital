@@ -22563,6 +22563,16 @@ class TestAFreezeHoldsWhenTheGateCrashes(unittest.TestCase):
         self._freeze()
         self.OL._frozen_fallback(self._client(fail=True), self._req("sell"))
 
+    def test_j9_a_buy_that_covers_a_held_short_still_exits(self):
+        """open-bugs J9: the INTC short's stop and its broker buy-stop are
+        BUYs; with the gate down under a freeze every buy was refused."""
+        self._freeze()
+        self.OL._frozen_fallback(self._client({"INTC": -77}), self._req("buy", "INTC", qty=77))
+        with self.assertRaises(self.OL.RiskLimitBlocked):     # more than the short: a new long
+            self.OL._frozen_fallback(self._client({"INTC": -77}), self._req("buy", "INTC", qty=100))
+        with self.assertRaises(self.OL.RiskLimitBlocked):     # unreadable: a buy may be a new long
+            self.OL._frozen_fallback(self._client(fail=True), self._req("buy", "INTC", qty=77))
+
     def test_POISON_PILL_no_freeze_changes_nothing(self):
         self.OL._frozen_fallback(self._client(), self._req("buy"))      # no file
         self._freeze(active=False)
