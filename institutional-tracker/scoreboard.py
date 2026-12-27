@@ -242,7 +242,11 @@ def spy_same_money(info, spy, today):
     z = spy_close_on(spy, info["exit_date"] if info["closed"] else today)
     if not a or not z:
         return None
-    return info["qty"] * info["price"] * (z / a - 1.0)
+    # A short's passive twin is shorting SPY, not buying it (2026-12-27, H10):
+    # without the sign, the momentum-short rule was scored against a long SPY
+    # position. SH is a long position in an inverse ETF, so it keeps the long
+    # comparison: "what if that money had been in SPY instead of the hedge".
+    return info.get("side", 1) * info["qty"] * info["price"] * (z / a - 1.0)
 
 
 # ── the table ────────────────────────────────────────────────────────────────
@@ -257,9 +261,12 @@ def _row(mine, spy, today):
     events = []
     for i in mine:
         cost = i["qty"] * i["price"]
-        events.append((i["entry_date"], 1, cost))
+        # entry sorts BEFORE a same-day exit (2026-12-27, H5): with the
+        # exit first, a lot bought and sold the same day never counted, and
+        # First Eagle's two same-day round trips ($2,342) showed peak $0.
+        events.append((i["entry_date"], 0, cost))
         if i["closed"]:
-            events.append((i["exit_date"], 0, -cost))
+            events.append((i["exit_date"], 1, -cost))
     dep = peak = 0.0
     for _d, _o, c in sorted(events):
         dep += c
