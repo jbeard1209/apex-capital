@@ -236,10 +236,36 @@ def _declared_team() -> str:
         return "unattributed"
 
 
-def record(order_id, client_order_id, symbol, side, qty, source=""):
+def _team_for(symbol, is_exit: bool) -> tuple:
+    """(team, basis) for an order record.
+
+    declared      the code said which team chose the order (pod_ledger.attributing)
+    owner         an exit nobody declared: the team that owns the shares
+                  (pod_ledger.owner_of). Open-bugs H17, 2026-12-27: every VM
+                  order record since Dec 23 (15 broker stops, the ANET sale)
+                  was "unattributed", because exits are placed by whichever
+                  program saw the price, outside any `attributing` block.
+    owner_unknown an exit of shares no team is on record as owning
+    undeclared    an entry nobody declared: a finding, kept visible
+    """
+    declared = _declared_team()
+    if declared and declared != "unattributed":
+        return declared, "declared"
+    if not is_exit:
+        return "unattributed", "undeclared"
+    try:
+        import pod_ledger
+        owner = pod_ledger.owner_of(symbol)
+    except Exception:
+        owner = None
+    return (owner, "owner") if owner else ("unattributed", "owner_unknown")
+
+
+def record(order_id, client_order_id, symbol, side, qty, source="", is_exit=False):
     """Append one placed order. Never raises — a ledger failure must not stop a
     trade, and a missing entry still gets caught by the stamp check."""
     try:
+        team, team_basis = _team_for(symbol, is_exit)
         led = _load_ledger()
         led.append({
             "order_id": str(order_id),
@@ -250,7 +276,10 @@ def record(order_id, client_order_id, symbol, side, qty, source=""):
             "source": source or (parse_stamp(client_order_id) or {}).get("source", ""),
             # The team that CHOSE the order (pod_ledger.attributing), not the
             # program that placed it. 81% of trades had no team on 2026-12-23.
-            "team": _declared_team(),
+            # An exit nobody declared carries the team that owns the shares
+            # (H17); "team_basis" says which of the two it is.
+            "team": team,
+            "team_basis": team_basis,
             "agent": _PROPOSER.get(),
             "host": _host_tag(),
             "ts": datetime.now(timezone.utc).isoformat(),
@@ -372,6 +401,7 @@ def install():
         req = order_data if order_data is not None else kwargs.get("order_data")
         src = _caller_module()
         stamp = None
+        _rg_verdict = None        # the gate's verdict, for the record's team (H17)
 
         # Single-writer guard. This is the only point every order in the firm
         # passes through, so it is the only place the check cannot be forgotten
@@ -419,6 +449,7 @@ def install():
                 price=getattr(req, "limit_price", None),
                 snap=_snap,
             )
+            _rg_verdict = verdict
             if verdict != "ALLOW_WITHIN_LIMITS":
                 risk_gate.log(getattr(req, "symbol", ""), getattr(req, "side", ""),
                               getattr(req, "qty", 0), verdict, reason, allowed)
@@ -531,7 +562,13 @@ def install():
                    getattr(order, "symbol", getattr(req, "symbol", "")),
                    getattr(order, "side", getattr(req, "side", "")),
                    getattr(order, "qty", getattr(req, "qty", "")),
-                   source=src)
+                   source=src,
+                   # An exit: the gate said it reduces a position, or (gate
+                   # unreadable) it is a sale. A short opened with the gate
+                   # down finds no owner and stays "unattributed".
+                   is_exit=(_rg_verdict == "ALLOW_EXIT"
+                            or (_rg_verdict in (None, "ALLOW_UNVERIFIED")
+                                and "sell" in str(getattr(req, "side", "")).lower())))
         except Exception:
             pass
         return order

@@ -43300,6 +43300,123 @@ class TestASizingSkipIsNotABrokerFailure(unittest.TestCase):
         self.assertIn("could not size: no price", t.last_buy_skip)
 
 
+
+class TestAnExitCarriesTheTeamThatOwnsTheShares(unittest.TestCase):
+    """Open-bugs H17, 2026-12-27: every order record on the VM since Dec 23
+    (the 15 resting broker stops and the ANET sale) said team "unattributed".
+    Exits are placed by whichever program saw the price (broker_stops, canary,
+    the Manager's stop check) outside any `attributing` block, so the record
+    could not say whose shares were sold. The owner is already on record: the
+    pod_ledger claim made when the shares were bought. First Eagle is checked
+    end to end, since it is the first team that will trade.
+    """
+
+    def setUp(self):
+        import tempfile, order_ledger as OL, pod_ledger
+        self.OL, self.PL = OL, pod_ledger
+        d = Path(tempfile.mkdtemp())
+        self.led = d / "order_ledger.json"
+        self.alloc = d / "pod_allocations.json"
+        self.alloc.write_text(json.dumps({
+            "pods": {"pod3_macro": {"positions": {"XLP": {"qty": 10}}}},
+            "attribution": {"ABBV": {"pod": "pod1_rd", "source": "manageragent"},
+                            "ADBE": {"pod": "pod_fe", "source": "feexecutor"},
+                            "INTC": {"pod": "unattributed", "source": "main"}}}))
+        for obj, name, val in ((OL, "LEDGER", self.led), (OL, "HISTORY", d / "h.jsonl"),
+                               (pod_ledger, "_ALLOCATIONS_PATH", self.alloc)):
+            p = patch.object(obj, name, val); p.start(); self.addCleanup(p.stop)
+
+    def _row(self):
+        return json.loads(self.led.read_text())[-1]
+
+    # ── the owner lookup ────────────────────────────────────────────────
+
+    def test_owner_of_reads_the_claim_then_the_pod_books(self):
+        self.assertEqual("pod1_rd", self.PL.owner_of("abbv"))
+        self.assertEqual("pod3_macro", self.PL.owner_of("XLP"))
+
+    def test_unattributed_is_not_an_owner(self):
+        self.assertIsNone(self.PL.owner_of("INTC"))
+        self.assertIsNone(self.PL.owner_of("ZZZZ"))
+
+    # ── the record ──────────────────────────────────────────────────────
+
+    def test_an_undeclared_exit_carries_the_owner(self):
+        self.OL.record("o1", "apex-h-brokerstops-abc", "ABBV", "OrderSide.SELL", 21,
+                       source="brokerstops", is_exit=True)
+        self.assertEqual(("pod1_rd", "owner"),
+                         (self._row()["team"], self._row()["team_basis"]))
+
+    def test_an_exit_of_unowned_shares_says_owner_unknown(self):
+        self.OL.record("o2", "c", "INTC", "OrderSide.BUY", 5, is_exit=True)
+        self.assertEqual(("unattributed", "owner_unknown"),
+                         (self._row()["team"], self._row()["team_basis"]))
+
+    def test_an_undeclared_entry_is_not_handed_to_the_owner(self):
+        """An undeclared ADD to an R&D name is not R&D's decision."""
+        self.OL.record("o3", "c", "ABBV", "buy", 1, is_exit=False)
+        self.assertEqual(("unattributed", "undeclared"),
+                         (self._row()["team"], self._row()["team_basis"]))
+
+    def test_a_declared_team_still_wins(self):
+        with self.PL.attributing("board"):
+            self.OL.record("o4", "c", "ABBV", "sell", 21, is_exit=True)
+        self.assertEqual(("board", "declared"),
+                         (self._row()["team"], self._row()["team_basis"]))
+
+    # ── through the choke point, First Eagle first ──────────────────────
+
+    def _submit(self, symbol, side, verdict, src, team=None):
+        import contextlib, order_ledger as OL, risk_gate, single_writer, broker_stops
+        from alpaca.trading.client import TradingClient
+
+        def fake_original(self_, order_data=None, *a, **k):
+            return type("O", (), {"id": "oid-" + symbol, "symbol": symbol,
+                                  "side": side, "qty": 3, "client_order_id": None})()
+
+        req = type("R", (), {"symbol": symbol, "side": side, "qty": 3,
+                             "client_order_id": None})()
+        with patch.object(TradingClient, "submit_order", fake_original), \
+             patch.object(OL, "_INSTALLED", False), \
+             patch.object(single_writer, "check", return_value=(True, "ALLOW_SHADOW", "")), \
+             patch.object(risk_gate, "snapshot", return_value={}), \
+             patch.object(risk_gate, "check", return_value=(True, verdict, "")), \
+             patch.object(risk_gate, "log"), patch.object(risk_gate, "reserve"), \
+             patch.object(risk_gate, "_order_cost", return_value=0.0), \
+             patch.object(OL, "_position_cap_gate"), \
+             patch.object(OL, "_caller_module", return_value=src), \
+             patch.object(broker_stops, "release", return_value=0), \
+             patch.object(self.PL, "claim"), \
+             (self.PL.attributing(team) if team else contextlib.nullcontext()):
+            OL.install()
+            TradingClient.submit_order(object(), req)
+        return self._row()
+
+    def test_first_eagles_broker_stop_is_first_eagles(self):
+        row = self._submit("ADBE", "OrderSide.SELL", "ALLOW_EXIT", "brokerstops")
+        self.assertEqual(("pod_fe", "owner"), (row["team"], row["team_basis"]))
+
+    def test_first_eagles_own_buy_and_exit_are_declared(self):
+        self.assertEqual("pod_fe", self._submit(
+            "ADBE", "OrderSide.BUY", "ALLOW_WITHIN_LIMITS", "feexecutor", team="pod_fe")["team"])
+        self.assertEqual("pod_fe", self._submit(
+            "ADBE", "OrderSide.SELL", "ALLOW_EXIT", "feexecutor", team="pod_fe")["team"])
+
+    def test_a_canary_sale_of_an_rd_name_is_rd(self):
+        row = self._submit("ABBV", "OrderSide.SELL", "ALLOW_EXIT", "canaryagent")
+        self.assertEqual("pod1_rd", row["team"])
+
+    def test_an_undeclared_buy_through_the_choke_point_stays_unattributed(self):
+        row = self._submit("ABBV", "OrderSide.BUY", "ALLOW_WITHIN_LIMITS", "main")
+        self.assertEqual(("unattributed", "undeclared"), (row["team"], row["team_basis"]))
+
+    def test_every_owner_value_has_a_scoreboard_row(self):
+        """The owner is a pod id; a pod id with no row lands in Unknown."""
+        import scoreboard
+        for pod in ("pod1_rd", "pod2_ml", "pod3_macro", "pod_fe", "fi", "hedge"):
+            self.assertIn(pod, scoreboard.LEDGER_TEAM_ROWS)
+
+
 if __name__ == "__main__":
     os.chdir(Path(__file__).parent)  # ensure relative paths resolve correctly
     # Load EVERY TestCase in this module.

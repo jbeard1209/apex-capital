@@ -401,6 +401,35 @@ def attribution_map() -> Dict[str, str]:
     return out
 
 
+def owner_of(symbol: str) -> Optional[str]:
+    """The pod that owns `symbol` now, or None when nobody is on record.
+
+    For EXITS (open-bugs H17, 2026-12-27): a sale or a resting broker stop is
+    placed by whichever program noticed the price (broker_stops, canary, the
+    Manager's stop check), almost never inside an `attributing` block, so
+    every VM order record since Dec 23 (15 broker stops and the ANET sale)
+    said "unattributed". The shares being sold already have an owner: the
+    claim made when they were bought. That claim is preferred over the older
+    pod `positions` books, which drifted from the broker for months (see the
+    ATTRIBUTION header above). "unattributed" is not an owner.
+    """
+    sym = str(symbol).upper().strip()
+    if not sym:
+        return None
+    try:
+        data = _load()
+    except Exception:
+        return None
+    rec = (data.get("attribution") or {}).get(sym) or {}
+    pod = rec.get("pod")
+    if pod and pod != UNATTRIBUTED:
+        return str(pod)
+    for pod_id, pod_rec in (data.get("pods") or {}).items():
+        if sym in {str(k).upper() for k in (pod_rec.get("positions") or {})}:
+            return str(pod_id)
+    return None
+
+
 def cap_buy_qty(qty: int, price: float, held_value: float, equity: float,
                 cap_pct: Optional[float] = None) -> tuple:
     """(qty, reason): a pod BUY shrunk so the position stays within the firm's
