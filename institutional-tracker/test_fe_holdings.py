@@ -386,7 +386,15 @@ class TestOnlyFirstEaglesOwnExitsSellItsNames(unittest.TestCase):
                 mock.patch.object(broker_stops, "release", lambda c, s: released.append(s) or 0), \
                 mock.patch.object(self.L, "LEDGER", tmp / "ledger.json"), \
                 mock.patch.object(risk_gate, "GATE_LOG", tmp / "gate.json"), \
-                mock.patch.object(single_writer, "BLOCK_LOG", tmp / "sw.json"):
+                mock.patch.object(single_writer, "BLOCK_LOG", tmp / "sw.json"), \
+                mock.patch.object(single_writer, "_positions_map", lambda client=None: {"KO": 80.0}):
+            # single_writer reads positions from the broker on its own. Without
+            # this patch, on a host whose .env names another writer (the Mac:
+            # APEX_TRADING_HOST=apexcapitalc), it read the REAL account (no KO),
+            # called the sale "opens exposure" and refused it before the FE guard
+            # ran: red on the Mac's 12-27 deploy gate, green in CI and the cloud
+            # (no keys -> position unknown -> sell allowed). The test must see the
+            # same 80-share KO long the risk gate is shown.
             c = TradingClient("fake", "fake", paper=True)
             with self.assertRaises(Exception) as cm:
                 c.submit_order(MarketOrderRequest(symbol="KO", qty=24, side=OrderSide.SELL,
