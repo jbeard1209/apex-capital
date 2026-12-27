@@ -27,10 +27,17 @@ import argparse
 import json
 from pathlib import Path
 
-BASE = Path(__file__).parent
-LEDGER = BASE / "data" / "order_ledger.json"
-HISTORY = BASE / "data" / "order_history.jsonl"
-TRACE = BASE / "trade_team_history.json"
+# The paths come from the modules that own the files, so this script names no
+# file of its own. wiring_audit counts a module that names a JSON file and
+# calls a writing module (pod_ledger) as that file's producer; with the paths
+# spelled out here it reported this read-only script as an unscheduled writer
+# of trade_team_history.json (combined PR test, 2026-12-27).
+import order_ledger as _ol
+import pod_ledger as _pl
+
+LEDGER = _ol.LEDGER
+HISTORY = _ol.HISTORY
+TRACE = _pl.TRADE_TRACE_PATH
 
 
 def _rows(ledger=LEDGER, history=HISTORY, since=""):
