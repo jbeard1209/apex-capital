@@ -275,10 +275,13 @@ def _get_vix() -> tuple[Optional[float], Optional[float]]:
         return None, None
 
 
-def _get_open_positions_changes() -> list[dict]:
+def _get_open_positions_changes() -> Optional[list]:
     """
-    Returns intraday % change for each open Alpaca position.
-    Falls back to empty list if Alpaca unavailable.
+    Returns each open Alpaca position's % change from cost.
+    None if the broker could not be read. That used to be [] too, which reads
+    as "no holdings, nothing to alarm": a broker outage made the canary's
+    -8% position check go quiet exactly when nothing else could see the book
+    (2026-12-27, open-bugs J7).
     """
     positions = []
     try:
@@ -291,8 +294,9 @@ def _get_open_positions_changes() -> list[dict]:
             ticker  = row.get("ticker", "")
             pnl_pct = float(row.get("unrealized_pct", 0))
             positions.append({"ticker": ticker, "pnl_pct": pnl_pct})
-    except Exception:
-        pass
+    except Exception as e:
+        logger.warning(f"  [Canary] broker positions unreadable: {e}")
+        return None
     return positions
 
 
@@ -412,6 +416,11 @@ def assess_alert_level() -> dict:
     # ── Open positions ─────────────────────────────────────────────────────
     if market_open:
         positions = _get_open_positions_changes()
+        if positions is None:
+            level = max(level, "YELLOW", key=lambda l: _levels.index(l))
+            triggers.append("Broker positions unreadable: holdings' stop-loss levels "
+                            "not checked this run (resting broker stops still apply)")
+            positions = []
         readings["positions"] = positions
         for pos in positions:
             pnl = pos["pnl_pct"]

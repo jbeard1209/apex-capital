@@ -119,10 +119,9 @@ def plan(positions, open_orders, pct: float, exempt=None,
     open_orders: open broker orders (only ours are considered).
     Returns one dict per holding with action in place / replace / ok / skip.
     """
-    ours = {}
+    ours, others = {}, {}
     for o in open_orders or []:
-        if is_ours(o):
-            ours.setdefault(str(o.symbol).upper(), []).append(o)
+        (ours if is_ours(o) else others).setdefault(str(o.symbol).upper(), []).append(o)
     out = []
     for p in positions or []:
         sym = str(getattr(p, "symbol", "")).upper()
@@ -146,7 +145,26 @@ def plan(positions, open_orders, pct: float, exempt=None,
             p_ = backstop_pct
             row["reason"] = f"First Eagle backstop {backstop_pct:.0%} (FE's own exits act first)"
         stop = round(entry * (1 - p_) if long else entry * (1 + p_), 2)
-        row.update(side="sell" if long else "buy", stop_price=stop, abs_qty=abs(qty))
+        # Shares another open order already holds (a code exit or a trim queued
+        # for the open) cannot also back our stop: sizing the stop at the whole
+        # position made "replace" cancel our stop and then fail "insufficient
+        # qty", leaving the REST of the holding with no stop (2026-12-27,
+        # open-bugs J5). Protect what is left; the stop grows back after the
+        # other order fills or is cancelled.
+        reserved = 0.0
+        for o in others.get(sym, []):
+            if ("sell" if long else "buy") in _side(o):
+                oq = _f(getattr(o, "qty", None)) or 0.0
+                reserved += max(oq - (_f(getattr(o, "filled_qty", None)) or 0.0), 0.0)
+        target = abs(qty) - reserved
+        row.update(side="sell" if long else "buy", stop_price=stop, abs_qty=target)
+        if reserved:
+            row["reserved_by_other_orders"] = reserved
+        if target <= 0:
+            row.update(action="cancel" if row["existing"] else "skip",
+                       reason="another open order already holds every share (an exit is pending)")
+            out.append(row)
+            continue
         # A stop already through the market would fire at once: that is a sale
         # decision, not insurance. The code's own -7% exit owns that case.
         if price is not None and ((long and price <= stop) or (not long and price >= stop)):
@@ -154,7 +172,7 @@ def plan(positions, open_orders, pct: float, exempt=None,
             out.append(row)
             continue
         cur = ours.get(sym, [])
-        if (len(cur) == 1 and _f(getattr(cur[0], "qty", None)) == abs(qty)
+        if (len(cur) == 1 and _f(getattr(cur[0], "qty", None)) == target
                 and _f(getattr(cur[0], "stop_price", None)) == stop
                 and row["side"] in _side(cur[0])):
             row.update(action="ok")
@@ -167,6 +185,23 @@ def plan(positions, open_orders, pct: float, exempt=None,
             out.append({"symbol": sym, "action": "cancel", "existing": [str(o.id) for o in orders],
                         "reason": "no longer held"})
     return out
+
+
+# symbol -> time our stop was last released in THIS process. A caller that
+# frees the shares itself before building its order (alpaca_trader.submit_sell
+# must, to size from qty_available) leaves nothing for order_ledger's own
+# release to find, so order_ledger asks here whether the exit it is about to
+# send needs a stop put back afterwards (open-bugs J6).
+_RELEASED = {}
+RELEASE_MEMORY_S = 300
+
+
+def take_released(symbol: str, now: float = None) -> bool:
+    """True once if our stop on `symbol` was released in this process within
+    RELEASE_MEMORY_S; clears the mark."""
+    import time
+    at = _RELEASED.pop(str(symbol).upper(), None)
+    return at is not None and ((now or time.time()) - at) <= RELEASE_MEMORY_S
 
 
 def release(client, symbol: str) -> int:
@@ -184,18 +219,31 @@ def release(client, symbol: str) -> int:
                 n += 1
         if n:
             import time
+            _RELEASED[str(symbol).upper()] = time.time()
             time.sleep(1)   # let the broker free the held shares before the sell lands
     except Exception as e:
         logger.warning(f"  [broker_stops] release({symbol}) failed: {e}")
     return n
 
 
-def refresh(client, apply: bool = False) -> List[dict]:
+def refresh(client, apply: bool = False, symbols=None) -> List[dict]:
+    """symbols: only these holdings (and our stops on them); None = all.
+
+    Orders are read BEFORE positions (2026-12-27, open-bugs J6). The other way
+    round, an exit that filled between the two reads showed as a held position
+    with no pending exit, and a stop sized to shares already sold is a GTC
+    sell for shares we no longer own, i.e. a short if it ever triggers. In this
+    order the race can only make the stop smaller, never larger than what is
+    held; the next refresh corrects it."""
     enabled, pct = _cfg()
     from alpaca.trading.requests import GetOrdersRequest, StopOrderRequest
     from alpaca.trading.enums import QueryOrderStatus, OrderSide, TimeInForce
-    positions = client.get_all_positions()
     orders = client.get_orders(GetOrdersRequest(status=QueryOrderStatus.OPEN, limit=500))
+    positions = client.get_all_positions()
+    if symbols is not None:
+        want = {str(x).upper() for x in symbols}
+        positions = [p for p in positions or [] if str(getattr(p, "symbol", "")).upper() in want]
+        orders = [o for o in orders or [] if str(getattr(o, "symbol", "")).upper() in want]
     rows = plan(positions, orders, pct, exempt=exempt_symbols(),
                 backstop=fe_backstop_symbols(positions), backstop_pct=_fe_backstop_pct())
     if not (apply and enabled):
