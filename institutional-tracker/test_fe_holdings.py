@@ -324,5 +324,73 @@ class TestBoardMeetingUsesFEStop(unittest.TestCase):
                 {"ticker": "ADBE", "pnl_pct": -8.0, "qty": 44}))
 
 
+class TestOnlyFirstEaglesOwnExitsSellItsNames(unittest.TestCase):
+    """open-bugs I11 (2026-12-27). fe_holdings was consulted by main.py's
+    stops, canary, reconciliation and review_agent, but five other sell paths
+    never asked it: board_meeting CLOSE/TRIM (daily 13:30 UTC cron and main.py
+    Step 12), deputy_monitor's 7% stop and 7% drift trim, deputy_agents and
+    manager_agent. A 10% FE name would be trimmed to 7% the day it was bought.
+    The guard sits in order_ledger, where every order passes."""
+
+    def setUp(self):
+        import order_ledger as L
+        self.L = L
+        self.snap = {"positions": {"KO": {"qty": 80, "price": 55.0}}}
+
+    def guard(self, src, own=frozenset({"KO"}), side="OrderSide.SELL", sym="KO", snap=None):
+        req = NS(symbol=sym, side=side, qty=10)
+        with mock.patch.object(H, "own_exits_symbols", lambda held, now=None: set(own)):
+            return self.L._fe_own_exit_guard(req, src, "ALLOW_EXIT",
+                                             self.snap if snap is None else snap)
+
+    def test_board_trim_and_deputy_stop_are_refused(self):
+        for src in ("boardmeeting", "deputymonitor", "deputyagents", "manageragent", "main"):
+            with self.assertRaises(self.L.RiskLimitBlocked, msg=src):
+                self.guard(src)
+
+    def test_fe_own_exit_and_broker_backstop_go_through(self):
+        self.assertIsNone(self.guard("feexecutor"))
+        self.assertIsNone(self.guard("brokerstops"))
+
+    def test_not_an_fe_name_or_exemption_off_goes_through(self):
+        self.assertIsNone(self.guard("boardmeeting", sym="PG"))
+        self.assertIsNone(self.guard("boardmeeting", own=frozenset()))   # stale -> fallback
+
+    def test_buys_and_unreadable_broker_go_through(self):
+        self.assertIsNone(self.guard("boardmeeting", side="OrderSide.BUY"))
+        self.assertIsNone(self.guard("boardmeeting", snap={}))
+
+
+    def test_through_the_real_order_path(self):
+        # The patched TradingClient.submit_order, as every caller uses it:
+        # a sell of FE's KO from this (non-FE) module never reaches the broker.
+        import config  # noqa: F401  installs order_ledger
+        import broker_stops
+        import risk_gate
+        import single_writer
+        from alpaca.trading.client import TradingClient
+        from alpaca.trading.requests import MarketOrderRequest
+        from alpaca.trading.enums import OrderSide, TimeInForce
+        tmp = Path(tempfile.mkdtemp())
+        sent = []
+        snap = {"cash": 2e4, "portfolio_value": 1e5, "open_buys": {},
+                "positions": {"KO": {"qty": 80, "price": 55.0}}}
+        released = []
+        with mock.patch.object(TradingClient, "post", lambda self, path, data=None: sent.append(data)), \
+                mock.patch.object(risk_gate, "snapshot", lambda *a, **k: snap), \
+                mock.patch.object(H, "own_exits_symbols", lambda held, now=None: {"KO"}), \
+                mock.patch.object(broker_stops, "release", lambda c, s: released.append(s) or 0), \
+                mock.patch.object(self.L, "LEDGER", tmp / "ledger.json"), \
+                mock.patch.object(risk_gate, "GATE_LOG", tmp / "gate.json"), \
+                mock.patch.object(single_writer, "BLOCK_LOG", tmp / "sw.json"):
+            c = TradingClient("fake", "fake", paper=True)
+            with self.assertRaises(Exception) as cm:
+                c.submit_order(MarketOrderRequest(symbol="KO", qty=24, side=OrderSide.SELL,
+                                                  time_in_force=TimeInForce.DAY))
+        self.assertIn("BLOCK_FE_OWN_EXITS", str(cm.exception))
+        self.assertEqual(sent, [])
+        self.assertEqual(released, [], "a refused sell released KO's broker stop")
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=1)

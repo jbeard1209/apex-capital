@@ -355,6 +355,47 @@ def _position_cap_gate(req, snap) -> None:
     raise RiskLimitBlocked(f"BLOCK_POSITION_PCT: {pct['reason']}")
 
 
+# Who may sell a First Eagle holding while it follows only FE's own exits:
+# FE's own exit step and the resting broker backstop (FE's 30% stop).
+_FE_EXIT_SOURCES = frozenset({"feexecutor", "brokerstops"})
+
+
+def _fe_own_exit_guard(req, src, verdict, snap) -> None:
+    """Refuse a SELL of a First Eagle holding from anything but FE's own exits.
+
+    Jack, 2026-12-26 19:12Z: FE holdings use only FE's own 25% stop and thesis
+    breaks. fe_holdings carried that rule to main.py's stops, canary,
+    reconciliation and review_agent, but five sell paths never asked it
+    (open-bugs I11, 2026-12-27): board_meeting CLOSE/TRIM (daily cron and
+    main.py Step 12), deputy_monitor's 7% stop and 7% drift trim (a 10% FE name
+    trimmed to 7% the day it is bought), deputy_agents and manager_agent. Every
+    order passes here, so a sell path added later cannot forget it either.
+
+    Only while fe_holdings says the exemption holds (switch on, FE bought every
+    share, ledger says pod_fe, FE's exits checked in recently). When FE's exits
+    are not running that set is empty and every stop applies again, so this
+    can never leave FE's shares with no live stop. Buys, covers and an
+    unreadable broker pass untouched."""
+    if verdict != "ALLOW_EXIT" or "sell" not in str(getattr(req, "side", "")).lower():
+        return
+    if src in _FE_EXIT_SOURCES:
+        return
+    sym = str(getattr(req, "symbol", "")).upper()
+    held = {str(k).upper(): float((v or {}).get("qty") or 0)
+            for k, v in ((snap or {}).get("positions") or {}).items()}
+    if held.get(sym, 0) <= 0:
+        return
+    try:
+        import fe_holdings
+        own = fe_holdings.own_exits_symbols(held)
+    except Exception:
+        return
+    if sym in own:
+        raise RiskLimitBlocked(
+            f"BLOCK_FE_OWN_EXITS: {sym} is a First Eagle holding; only First Eagle's own "
+            f"exits (25% stop, thesis breaks) sell it, not {src or 'unknown'}")
+
+
 def install():
     """Patch TradingClient.submit_order so EVERY caller is stamped + recorded."""
     global _INSTALLED
@@ -435,6 +476,15 @@ def install():
                 # verdict names the rule that fired (BLOCK_CASH_FLOOR, …), so
                 # one prefix classifies the whole family.
                 raise RiskLimitBlocked(f"{verdict}: {reason}")
+            # Before the broker-stop release below: a refused sell must not
+            # first strip the holding of its resting stop.
+            try:
+                _fe_own_exit_guard(req, src, verdict, _snap)
+            except RiskLimitBlocked as _fe_blk:
+                risk_gate.log(getattr(req, "symbol", ""), getattr(req, "side", ""),
+                              getattr(req, "qty", 0), "BLOCK_FE_OWN_EXITS", str(_fe_blk), False)
+                logger.warning(f"  [order_ledger] {_fe_blk}")
+                raise
             if verdict == "ALLOW_EXIT" and src != _clean("broker_stops", 24):
                 # A resting broker stop (broker_stops.py) reserves the shares,
                 # so this exit would be rejected "insufficient qty available".
