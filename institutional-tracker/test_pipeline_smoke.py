@@ -35993,6 +35993,58 @@ class TestEveryTestFileRunsInAGate(unittest.TestCase):
         self.assertRegex(hook, r'\nPYTHONUNBUFFERED=1 "\$PY" -m unittest -v \$SIDE_SUITES')
 
 
+class TestSideSuitesRunWhereThereIsNoGit(unittest.TestCase):
+    """2026-12-27: the first slow gate to run the side suites went red on the VM
+    in both zones. test_fe_executor asks `git check-ignore`; the VM is rsynced
+    without .git, so git exits 128 ("not a git repository") and the test read
+    that as "not ignored". Tests in this file had hit the same trap before.
+
+    This runs every side-suite test that calls git from a copy with no .git
+    around it, which is what the VM looks like. It must skip, not fail."""
+
+    HERE = Path(__file__).resolve().parent
+
+    @staticmethod
+    def _tests_that_call_git(path):
+        """Class.method for each test whose body holds a ["git", ...] list."""
+        import ast
+        out = []
+        for cls in ast.parse(path.read_text()).body:
+            if not isinstance(cls, ast.ClassDef):
+                continue
+            for fn in cls.body:
+                if isinstance(fn, ast.FunctionDef) and fn.name.startswith("test") and any(
+                        isinstance(n, ast.List) and n.elts
+                        and isinstance(n.elts[0], ast.Constant)
+                        and n.elts[0].value == "git" for n in ast.walk(fn)):
+                    out.append(f"{cls.name}.{fn.name}")
+        return out
+
+    def test_git_tests_skip_on_a_host_without_git(self):
+        import slow_gate
+        found = {m: self._tests_that_call_git(self.HERE / f"{m}.py")
+                 for m in slow_gate.side_suites()}
+        found = {m: t for m, t in found.items() if t}
+        self.assertIn("test_fe_executor", found, "the scan no longer sees the known case")
+        with tempfile.TemporaryDirectory() as td:
+            here = Path(td).resolve() / "institutional-tracker"
+            here.mkdir()
+            env = dict(os.environ, PYTHONPATH=str(self.HERE), PYTHONDONTWRITEBYTECODE="1",
+                       GIT_CEILING_DIRECTORIES=str(here.parent.parent))
+            # A git hook exports these, and they would point git back at the repo.
+            for k in ("GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE"):
+                env.pop(k, None)
+            for mod, tests in found.items():
+                shutil.copy2(self.HERE / f"{mod}.py", here)
+                for t in tests:
+                    with self.subTest(test=f"{mod}.{t}"):
+                        r = subprocess.run(
+                            [sys.executable, "-m", "unittest", f"{mod}.{t}"],
+                            cwd=here, env=env, capture_output=True, text=True, timeout=120)
+                        self.assertEqual(r.returncode, 0, r.stderr[-1500:])
+                        self.assertIn("skipped=1", r.stderr)
+
+
 class TestCategorizerNeverMisrouteCarveOuts(unittest.TestCase):
     """Poison-pill test for the categorizer.
 

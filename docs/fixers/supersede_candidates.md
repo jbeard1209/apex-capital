@@ -91,3 +91,17 @@ Backup before claim: VM `data/cit_implementation_queue.before-fixer-claim.<UTC s
 The PT-collision row's second half ("PROCESS_IMPROVEMENT unrouted") is not fixed: PT proposals go to
 `rd_pod_pending.json` → `rd_pod_board` → `rd_pod_approved.json`, and no executor reads
 `rd_pod_approved.json`. Whether R&D pod approvals should reach `board_dispatch` is a design call.
+
+## specialist-fixer-run 2026-12-27 ~05:45Z (read-only checks on the VM; stamp 42ac18e = origin/main)
+
+Nothing claimed and no queue row changed. The queue still holds 712 rows, the newest queued 2026-12-25 20:19Z.
+Every open row in the six areas is in an open fixer PR or covered by a recorded check, by id or as a member of a group.
+
+| Row(s) | Premise | Check | Verdict |
+|---|---|---|---|
+| all open `PHM-*-PROD` rows, `loop-sig-560f1c2f7a96` (deploy drift) | VM runs stale code | md5 of all 263 tracked top-level `.py` files: VM = 42ac18e, after the 2026-12-27 01:49Z deploy | false, supersede |
+| `loop-sig-52f253043d5e`, `-f62730f2afd9`, `-645a591b2892` (disk) | disk elevated | TRUE and higher: `df` 82%, 1.7G free (71% on 11-24). `data/backups/cit_inline` 369M (PR #138, plus the retention merged in #162, which has not run yet), `data/fe_funnel_cache` 310M (new), the 155M `historical_13f.before-two-sigma-cik` copy | leave `pr_open`; recheck after the next backup run |
+
+**Fixed on `claude/fixer-wiring-20261227` (no queue row):** the VM slow gate's first run of the side suites (2026-12-27
+03:55Z, both zones) failed `test_fe_executor` `test_arm_file_and_order_record_are_git_ignored`. The VM has no `.git`, so
+`git check-ignore` exits 128 and the test read that as "not ignored". The other three failures in that run are fixed by PR #145.
