@@ -43120,6 +43120,19 @@ class TestThe13FRuleHasItsOwnBook(unittest.TestCase):
         self.assertIn("13F rule", sb.TEAM_ROWS)
         self.assertEqual(M._resolve_pod_id(d), "pod1_rd", "budget pod unchanged")
 
+    def test_every_team_name_declared_for_an_order_has_a_scoreboard_row(self):
+        """Contract: each string _declared_team_for can return is a key of
+        scoreboard.LEDGER_TEAM_ROWS (the attributing() scan only sees literals
+        passed straight to attributing(), not these returns)."""
+        import ast, manager_agent as M, scoreboard as sb
+        tree = ast.parse(Path(M.__file__).read_text())
+        fn = next(n for n in ast.walk(tree)
+                  if isinstance(n, ast.FunctionDef) and n.name == "_declared_team_for")
+        names = {r.value.value for r in ast.walk(fn) if isinstance(r, ast.Return)
+                 and isinstance(r.value, ast.Constant) and isinstance(r.value.value, str)}
+        self.assertTrue({"manager_review", "signal_13f"} <= names, names)  # poison pill
+        self.assertEqual(names - set(sb.LEDGER_TEAM_ROWS), set())
+
 
 class TestEveryTestClassIsDefinedBeforeTheSuiteRuns(unittest.TestCase):
     """The __main__ block runs loadTestsFromModule at the point Python reaches
