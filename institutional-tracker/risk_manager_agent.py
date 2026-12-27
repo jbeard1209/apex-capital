@@ -446,7 +446,10 @@ def evaluate_manager_agent(manager_log: list[dict],
             n_trades = tr.get("analytics", {}).get("total_trades", 0)
             if n_trades >= 5:
                 impact = ri.get("grade_impact", "NEUTRAL")
-                bench_delta = tr.get("analytics", {}).get("benchmark_delta", 0) or 0
+                # None = the reconciled scoreboard had no number (G8): not "matched SPY".
+                _bd = tr.get("analytics", {}).get("benchmark_delta")
+                bench_delta = _bd or 0
+                _bd_txt = "N/A" if _bd is None else f"{_bd:+.1f}pp"
                 win_rate = ri.get("win_rate", 0)
                 if impact == "POSITIVE":
                     score = min(100, score + 8)
@@ -472,7 +475,7 @@ def evaluate_manager_agent(manager_log: list[dict],
                         score = max(0, score - 10)
                         trade_review_note = (
                             f"Historical win rate {win_rate:.0f}% "
-                            f"({bench_delta:+.1f}pp vs SPY) -10 pts."
+                            f"({_bd_txt} vs SPY) -10 pts."
                         )
     except Exception:
         pass

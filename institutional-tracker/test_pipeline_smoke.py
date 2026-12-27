@@ -98,6 +98,16 @@ def setUpModule():
     _REAL_LIVE_STATE.append((fi_credit_monitor, "_fred_latest",
                              fi_credit_monitor._fred_latest))
     fi_credit_monitor._fred_latest = lambda series_id: (None, None)
+    # G8 (2026-12-27): flush_digest builds digest_front_page, which by default
+    # asks the broker for positions and writes data/digest_archive/. No test may
+    # reach the broker or append fixture reports to the real archive.
+    import digest_front_page
+    _REAL_LIVE_STATE.append((digest_front_page, "DEFAULTS", digest_front_page.DEFAULTS))
+    digest_front_page.DEFAULTS = dict(
+        archive_dir=Path(_DISPATCH_SANDBOX.name) / "live_state" / "digest_archive",
+        broker_rows=lambda: [],
+        fe_status=lambda: {"buying": "test", "holdings": []},
+        issues=lambda: "")
 
 
 def tearDownModule():
@@ -20004,11 +20014,17 @@ class TestBoardIssueLedger(unittest.TestCase):
     def test_the_digest_renders_the_issues_section(self):
         """email_buffer must actually call digest_section, and the template must
         actually interpolate it. Either half missing = a silent no-op."""
-        src = (Path(__file__).resolve().parent / "email_buffer.py").read_text()
+        # G8 (2026-12-27): the digest body is built by digest_front_page, which
+        # owns the Issues & fixes section; email_buffer places that body.
+        here = Path(__file__).resolve().parent
+        src = (here / "digest_front_page.py").read_text()
         self.assertIn("board_issue_ledger", src, "the digest never asks for the section")
         self.assertIn("digest_section", src)
-        self.assertIn("{issues_html}", src,
+        self.assertIn("issues_html", src.split("def build(")[1].split("return {")[0],
                       "the section is built and then not placed in the email body")
+        eb = (here / "email_buffer.py").read_text()
+        self.assertIn("digest_front_page.build", eb)
+        self.assertIn("{sections_html}", eb)
 
     def test_the_briefing_routes_its_alerts_through_the_ledger(self):
         src = (Path(__file__).resolve().parent / "morning_briefing.py").read_text()
@@ -29192,7 +29208,16 @@ class TestASubjectIsNotAnIdentity(unittest.TestCase):
             self._row("[CRO REPORT] Risk:MODERATE", "grade A"),
         ])
         self.assertEqual(1, stamp["reports"])
-        self.assertIn("grade A", html)
+        self.assertIn("[CRO REPORT] Risk:MODERATE", html)
+        # G8 (2026-12-27): a frozen-team report is named in the email and its
+        # body is saved to the digest archive instead of pasted. The kept copy
+        # must still be the freshest.
+        import digest_front_page
+        arch = sorted(Path(digest_front_page.DEFAULTS["archive_dir"]).glob("*.json"))[-1]
+        bodies = [r.get("html_body") for r in json.loads(arch.read_text())
+                  if r.get("subject") == "[CRO REPORT] Risk:MODERATE"]
+        self.assertIn("grade A", bodies[-1])
+        self.assertNotIn("grade B", bodies)
 
     def test_two_subjects_are_still_two_reports(self):
         html, stamp = self._flush([self._row("A", "one"), self._row("B", "two")])
