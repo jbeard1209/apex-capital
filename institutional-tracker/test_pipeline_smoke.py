@@ -10300,6 +10300,68 @@ class TestSweepTaxonomyIsClosed(unittest.TestCase):
                 agents, crontab_text="0 5 * * * python3 somewhere_else_agent.py"),
             {"somewhere_else_agent"})
 
+    QUARTERLY = ("0 10 1 1,4,7,10 * cd ~/institutional-tracker && "
+                 "~/venv/bin/python3 slow_agent.py\n")
+    WEEKLY = ("30 4 * * 1 cd ~/institutional-tracker && "
+              "~/venv/bin/python3 slow_agent.py\n")
+
+    def _stale_kinds(self, cron, age_days, runs_via=("cron",)):
+        """Kinds the real collect() files for one agent whose output is that old."""
+        import agent_roster, agent_sweep as S
+        roster = {"agents": [{"name": "slow_agent", "file": "slow_agent.py",
+                              "kind": "module", "file_exists": True,
+                              "employment": "employed",
+                              "runs_via": list(runs_via)}]}
+        src = ("import json\n"
+               "def run():\n"
+               "    open('data/slow_agent_report.json', 'w').write(json.dumps({}))\n")
+        graph = {"writes": {"slow_agent": {"slow_agent_report.json"}},
+                 "reads": {}, "refs_of": {}, "writers_of": {},
+                 "imports": {"slow_agent": {"peer"}}, "imported_by": {}}
+        with patch.object(agent_roster, "build", lambda *a, **k: roster), \
+             patch.object(agent_roster, "local_crontab", lambda: cron), \
+             patch.object(S, "_sources", lambda: {"slow_agent": src}), \
+             patch.object(S, "_graph", lambda _s: graph), \
+             patch.object(S, "_age_days", lambda _f, _n: age_days):
+            out = S.collect(probe=False, host="test-host")
+        self.assertEqual(1, out["stats"]["attendance_assessable"],
+                         "the fixture agent was never assessed, so any verdict "
+                         "below would be a pass on zero items")
+        return [f["kind"] for f in out["findings"] if f["subject"] == "slow_agent"]
+
+    def test_a_quarterly_agent_on_schedule_is_not_reported_as_silent(self):
+        """fi_position_monitor, live 2026-12-27: cron `0 10 1 1,4,7,10 *`, output
+        written 2026-10-01 10:00 on the dot, 86 days old and exactly on time.
+        The flat 14-day limit called it dead and nominated it for a PIP."""
+        self.assertNotIn("AGENT_OUTPUT_STALE", self._stale_kinds(self.QUARTERLY, 86))
+        self.assertNotIn("AGENT_OUTPUT_STALE", self._stale_kinds(self.QUARTERLY, 92))
+
+    def test_a_quarterly_agent_that_missed_a_run_is_still_caught(self):
+        """The other half: a longer limit, not an exemption."""
+        self.assertIn("AGENT_OUTPUT_STALE", self._stale_kinds(self.QUARTERLY, 110))
+
+    def test_faster_or_unknown_cadences_keep_the_14_day_limit(self):
+        self.assertIn("AGENT_OUTPUT_STALE", self._stale_kinds(self.WEEKLY, 15))
+        self.assertNotIn("AGENT_OUTPUT_STALE", self._stale_kinds(self.WEEKLY, 14))
+        # Also reached from the daily pipeline: its own quarterly line is not
+        # how often it runs, so it does not earn the longer limit.
+        self.assertIn("AGENT_OUTPUT_STALE",
+                      self._stale_kinds(self.QUARTERLY, 86, ("cron", "main")))
+
+    def test_the_gap_helper_can_price_jobs_that_run_weekly_or_rarer(self):
+        """It simulated one week and returned None for anything firing once in it."""
+        import schedule_expectations as se
+        self.assertEqual(168.0, se.max_legit_gap_h("slow_agent.py", self.WEEKLY))
+        self.assertEqual(92 * 24.0, se.max_legit_gap_h("slow_agent.py", self.QUARTERLY))
+        # A daily line beside a quarterly one: the daily line sets the gap.
+        both = self.QUARTERLY + "0 10 * * * python3 slow_agent.py\n"
+        self.assertEqual(24.0, se.max_legit_gap_h("slow_agent.py", both))
+        self.assertIn("168.0h", se.describe("slow_agent.py", self.WEEKLY))
+        # A date that never comes has no gap, and describe() must survive that.
+        never = "0 0 31 2 * python3 slow_agent.py\n"
+        self.assertIsNone(se.max_legit_gap_h("slow_agent.py", never))
+        self.assertIn("slow_agent.py", se.describe("slow_agent.py", never))
+
     def test_a_host_that_cannot_see_attendance_cannot_close_it(self):
         """Same rule as the crashed-collector guard, one level down.
 

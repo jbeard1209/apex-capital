@@ -39,6 +39,7 @@ import builtins
 import concurrent.futures
 import datetime
 import json
+import math
 import os
 import re
 import runpy
@@ -57,8 +58,9 @@ REPORT_TIMEOUT_S = 75
 PARALLELISM = 6
 
 # An output older than this, from an agent that IS scheduled, is an attendance
-# failure. Deliberately generous: the slowest legitimate cadence in the firm is
-# weekly, so 14 days is two missed runs, not one unlucky one.
+# failure. Deliberately generous: for a weekly agent 14 days is two missed runs,
+# not one unlucky one. Agents scheduled more rarely than that get a longer limit
+# from their own crontab line; see _stale_after_days.
 STALE_OUTPUT_DAYS = 14
 
 # Modules that are infrastructure rather than agents. The roster already excludes
@@ -319,6 +321,28 @@ def _graph(sources: dict) -> dict:
             "refs_of": refs_of, "imported_by": imported_by}
 
 
+def _stale_after_days(stem: str, runs_via: list, cron_text: str) -> int:
+    """How old this agent's freshest output may be before it counts as silent.
+
+    STALE_OUTPUT_DAYS, unless the agent's own crontab line asks for a longer gap
+    than a week; then that gap plus STALE_OUTPUT_DAYS, so a missed run is still
+    reported two weeks after it was due. `fi_position_monitor` is quarterly, and
+    the flat limit nominated it for a PIP for 78 of every 92 days while it was
+    exactly on time (2026-12-27).
+
+    Only an agent reached by nothing but its own cron line qualifies: if main.py
+    also runs it, its cron line is not how often it runs. An unreadable cadence
+    keeps the short limit, so not knowing can never silence the alarm.
+    """
+    if list(runs_via or []) != ["cron"]:
+        return STALE_OUTPUT_DAYS
+    import schedule_expectations
+    gap_h = schedule_expectations.max_legit_gap_h(stem + ".py", cron_text)
+    if gap_h is None or gap_h <= 7 * 24:
+        return STALE_OUTPUT_DAYS
+    return math.ceil(gap_h / 24) + STALE_OUTPUT_DAYS
+
+
 def _age_days(fname: str, now: datetime.datetime):
     """Age of a data file in days, or None if it has never existed.
 
@@ -374,7 +398,8 @@ def collect(probe: bool = True, host: str = None, now: datetime.datetime = None,
     # is host-independent — imports, the call graph and the roster read the same
     # on either machine. Output freshness does not: it is a claim about the agent
     # only where the agent runs. See agent_roster.runs_here.
-    local = agent_roster.runs_here(agents)
+    cron_text = agent_roster.local_crontab()
+    local = agent_roster.runs_here(agents, cron_text)
     stats["attendance_assessable"] = len(local)
 
     hr_rated = set()
@@ -495,13 +520,14 @@ def collect(probe: bool = True, host: str = None, now: datetime.datetime = None,
                     sorted(ages))
             else:
                 live = {k: v for k, v in ages.items() if v is not None}
-                if live and min(live.values()) > STALE_OUTPUT_DAYS:
+                limit = _stale_after_days(stem, a.get("runs_via"), cron_text)
+                if live and min(live.values()) > limit:
                     add("AGENT_OUTPUT_STALE", stem,
                         "%s is scheduled (%s) but its freshest output is %d days old "
                         "(threshold %d). It is on the roster and on the crontab and "
                         "has stopped producing."
                         % (stem, ",".join(a.get("runs_via") or []),
-                           min(live.values()), STALE_OUTPUT_DAYS),
+                           min(live.values()), limit),
                         ["%s: %sd" % (k, v) for k, v in sorted(live.items())])
 
         if employed:

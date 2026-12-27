@@ -340,12 +340,17 @@ def max_legit_gap_h(script: str, cron_text: Optional[str] = None
     ents = entries_for(script, cron_text)
     if not ents:
         return None
-    # One synthetic week is enough: cron schedules repeat weekly unless a
-    # day-of-month field is restricted, and none of ours are. Anchor on a
-    # Monday so the week is whole.
+    # A schedule that names no date repeats weekly, so one synthetic week is
+    # exact. One that names a day of the month or a month (fi_position_monitor
+    # runs `0 10 1 1,4,7,10 *`) has to be walked over years instead. Until
+    # 2026-12-27 only the week was walked, so every job firing at most once in
+    # it returned None, which callers read as "not scheduled here".
+    # Anchor on a Monday so the week is whole.
+    dated = any(str(dom).strip() != "*" or str(mon).strip() != "*"
+                for _, _, dom, mon, _ in ents)
     base = datetime(2026, 1, 5)             # a Monday
     fires: List[datetime] = []
-    for d in range(7):
+    for d in range(3 * 366 if dated else 7):
         day = base + timedelta(days=d)
         for mi, ho, dom, mon, dow in ents:
             if not _day_matches(dom, mon, dow, day):
@@ -354,11 +359,14 @@ def max_legit_gap_h(script: str, cron_text: Optional[str] = None
                 for m in _expand(mi, 0, 59):
                     fires.append(day.replace(hour=h, minute=m))
     fires = sorted(set(fires))
+    if not fires:
+        return None
+    if not dated:
+        fires.append(fires[0] + timedelta(days=7))      # wrap into next week
     if len(fires) < 2:
         return None
-    gaps = [(b - a).total_seconds() / 3600.0 for a, b in zip(fires, fires[1:])]
-    gaps.append(((fires[0] + timedelta(days=7)) - fires[-1]).total_seconds() / 3600.0)
-    return max(gaps)
+    return max((b - a).total_seconds() / 3600.0
+               for a, b in zip(fires, fires[1:]))
 
 
 def lateness(script: str, mtime_epoch: Optional[float],
@@ -483,8 +491,9 @@ def describe(script: str, cron_text: Optional[str] = None) -> str:
         return f"{script}: this host's crontab could not be read"
     if not ents:
         return f"{script}: not scheduled on this host"
+    asked = f"{gap:.1f}h" if gap is not None else "unknown"
     return (f"{script}: {len(ents)} crontab entr(y/ies), largest gap the schedule "
-            f"itself asks for = {gap:.1f}h")
+            f"itself asks for = {asked}")
 
 
 # =============================================================================
