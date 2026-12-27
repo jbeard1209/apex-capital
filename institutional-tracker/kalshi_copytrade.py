@@ -61,7 +61,7 @@ data/kalshi_copytrade_config.json. per_trade_usd is the most we will ever put
 into ONE MARKET, fees included, summed over every copy we make in it — not a
 cap per leader fill. Until 2026-11-06 it was checked per fill, and one leader
 order that filled in three pieces was copied three times at ~$0.85 each:
-$2.55 into one 6c market under a "$1 per trade" cap. Both are and are clipped to HARD_MAX_* in code so a
+$2.55 into one 6c market under a "$1 per trade" cap. Both are clipped to HARD_MAX_* in code so a
 typo in that file cannot authorise $5,000. max_days_to_settle (default 30, clipped to HARD_MAX_DAYS_TO_SETTLE) skips
 opening any market expected to settle further out, or whose date cannot be
 read. An opening into a sports game being played right now (halftime
@@ -652,6 +652,19 @@ def ledger_rows():
     return out
 
 
+def _outcome_unknown(r):
+    """An "error" row whose order may still have reached the book.
+
+    A 4xx answer, or a refusal raised before anything was sent, spent nothing.
+    A timeout, a dropped connection or a 5xx proves nothing either way."""
+    if r.get("status") != "error":
+        return False
+    err = str(r.get("error") or "")
+    if err.startswith("KalshiOrderRejected: HTTP 5"):
+        return True
+    return not err.startswith(("KalshiOrderRejected:", "KalshiNotArmed:", "ValueError:"))
+
+
 def _in_mode(r, live):
     """Does this ledger row count toward the caps of the mode being run?
     live=True counts only real orders, live=False only paper rows, None both
@@ -664,20 +677,23 @@ def _in_mode(r, live):
     spent money; nor does a paper position give a live exit anything to sell."""
     if live is None:
         return True
-    return r.get("status") == ("placed" if live else "paper")
+    if live:
+        return r.get("status") == "placed" or _outcome_unknown(r)
+    return r.get("status") == "paper"
 
 
 def _opening_cost(r):
     """Dollars one ledger row committed to opening a position. Live rows count
-    what filled; a live row with no fill count is charged in full, because an
-    unknown fill must not reopen the budget."""
+    what filled; a live row with no fill count, and an order whose outcome is
+    unknown (_outcome_unknown), are charged in full, because an unknown fill
+    must not reopen the budget."""
     if r.get("reduce_only"):
         return 0.0
     if r.get("status") == "placed":
         req, filled = r.get("count") or 0, r.get("fill_count")
         frac = (float(filled) / req) if (filled is not None and req) else 1.0
         return float(r.get("cost_usd") or 0) * min(max(frac, 0.0), 1.0)
-    if r.get("status") == "paper":
+    if r.get("status") == "paper" or _outcome_unknown(r):
         return float(r.get("cost_usd") or 0)
     return 0.0
 
@@ -700,7 +716,7 @@ def market_contracts(ticker, rows=None, live=None):
         if r.get("status") == "placed":
             f = kc.parse_size(r.get("fill_count"))
             n += float(r.get("count") or 0) if f is None else f
-        elif r.get("status") == "paper":
+        elif r.get("status") == "paper" or _outcome_unknown(r):
             n += float(r.get("count") or 0)
     return n
 
@@ -737,7 +753,7 @@ def market_spent(ticker, rows=None, live=None):
 # ------------------------------------------------------------------- loop --
 
 def poll_once(cfg, state, now=None, fetch=fetch_trades, place=kc.place_order,
-              cash=None):
+              cash=None, read=None):
     """One pass over every leader. Mutates `state` (seen ids). Returns rows written.
 
     `cash` is the per-shard balance map (shard_cash); when given, an opening
@@ -753,7 +769,9 @@ def poll_once(cfg, state, now=None, fetch=fetch_trades, place=kc.place_order,
     first follow seeded, so when the scout re-added richstrike on 11-20 the
     copier walked their last 100 fills (back to 11-15) and logged every one as
     "stale" — the 100 stale skips that read as a one-minute copy lag. The
-    copied trades' own lag that day was a median 9 s, max 20 s."""
+    copied trades' own lag that day was a median 9 s, max 20 s.
+
+    `read`, if given, collects the leaders whose trades could be read."""
     written = []
     settle_cache = {}
     is_live, why_not = armed()
@@ -773,6 +791,8 @@ def poll_once(cfg, state, now=None, fetch=fetch_trades, place=kc.place_order,
             continue
         if d.get("visibility_state") == "hidden":
             continue
+        if read is not None:
+            read.add(leader)
         trades = [t for t in d.get("trades") or [] if t.get("trade_id")]
         prior = list(state.setdefault("seen", {}).get(leader, []))
         seen = dict.fromkeys(prior)             # insertion-ordered set
@@ -866,6 +886,7 @@ def run_for(seconds):
         end = time.time() + seconds
         held = {"cash": None, "at": -1e18}
         n_done = n_tried = 0
+        feeds_read = set()
 
         def cash_now():
             """Per-shard cash, read at most once per CASH_REFRESH_S and only
@@ -885,7 +906,7 @@ def run_for(seconds):
             state = _read_json(STATE_FILE, {})
             if not isinstance(state, dict):
                 state = {}
-            for r in poll_once(cfg, state, cash=cash_now):
+            for r in poll_once(cfg, state, cash=cash_now, read=feeds_read):
                 if r.get("status") != "skipped":
                     n_tried += 1
                     if r.get("status") in ("placed", "paper"):
@@ -900,14 +921,18 @@ def run_for(seconds):
             left = min(cfg["poll_s"] - (time.time() - started), end - time.time())
             if left > 0:
                 time.sleep(left)
-        # Liveness (G06): one beat per copier run. Copies attempted that all
-        # errored is NO_OUTCOME; leaders who did not trade is (0, 0) = OK; a
-        # copier that stopped running goes STALE. Reads nothing new from Kalshi.
-        try:
-            import liveness
-            liveness.beat("kalshi_copy_trader", n_done, n_tried)
-        except Exception:
-            pass
+        # Liveness (G06): one beat per run that could read a leader. Copies
+        # attempted that all errored is NO_OUTCOME; a followed leader who did
+        # not trade is (0, 0) = OK. No beat, so STALE after max_silence_hours,
+        # means the copier stopped, follows nobody, or cannot read anyone it
+        # follows. Until 2026-12-10 those last two beat (0, 0) = OK forever:
+        # it followed nobody from 11-25 to 12-09 and nothing said so.
+        if feeds_read:
+            try:
+                import liveness
+                liveness.beat("kalshi_copy_trader", n_done, n_tried)
+            except Exception:
+                pass
     return 0
 
 

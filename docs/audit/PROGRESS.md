@@ -26,9 +26,9 @@ Status values: `TODO`, `IN PROGRESS`, `DONE` (all gates pass), `DONE-WITH-FINDIN
 |---|---|---|---|---|---|---|
 | M00 | Liveness watcher + registry (build; see LIVENESS_GAPS) | 0 | DONE-WITH-FINDINGS | 2026-11-13 | 3/4 | Built by PR audit/M00-liveness-2026-11-13; VM gate BLOCKED until deployed (Jack). 0 of 15 features instrumented yet |
 | M01 | Order path & choke point | 1 | DONE-WITH-FINDINGS | 2026-11-16 | 4/8 PASS, 1 FAIL, 1 PARTIAL, 1 BLOCKED, +suite | Pass 1. PR audit/M01-order-path-2026-11-16. TRIM-on-short fixed; Mac entry 11-12; no 7% cap at choke point (CIT) |
-| M02 | Positions, entry dates, max-hold | 1 | TODO | — | 0/4 | Open HIGH chairman item (re-buy dating) |
-| M03 | Manager, picks, CRO | 1 | TODO | — | 0/4 | |
-| M04 | Kalshi copy-trader / manager / scout | 1 | TODO | — | 0/6 | Shard balance issue 11-09 |
+| M02 | Positions, entry dates, max-hold | 1 | BLOCKED | 2026-11-19 | — | Audited on branch `audit/M02-positions-2026-11-19` (95a7c5d): pushed, **no PR, not merged** (found 11-25). Merge it, then update this row; do not re-audit from scratch |
+| M03 | Manager, picks, CRO | 1 | BLOCKED | 2026-11-25 | 1 PASS, 1 PARTIAL, 1 FAIL, 1 BLOCKED, +suite | Pass 1. B1 has 6 of 30 days of logs (full window ~12-20); F1 needs Jack (reject vs raise). PR #88 + #89, both still open 12-10 |
+| M04 | Kalshi copy-trader / manager / scout | 1 | DONE-WITH-FINDINGS | 2026-12-10 | 5/6 PASS, 1 FAIL (fixed in PR), +suite | Pass 1. PR audit/M04-kalshi-copytrade-2026-12-10; not deployed. Jack: cap defaults, exits while halted |
 | M05 | Kalshi scanner / calibration / mirror | 1 | TODO | — | 0/4 | |
 | M06 | Pods: budgets & boards | 1 | TODO | — | 0/4 | |
 | M07 | Board meeting & deputy board | 2 | TODO | — | 0/4 | Vote crash fixed PR #22; deputy 0 decisions all week (finding 11-12) |
@@ -82,6 +82,11 @@ Record the pass number in the run log.
 | 2026-11-16 | M01 | LLM calls failed in the test run: "credit balance is too low" (claude-fable-5 and fallback) | A | Pushed to Jack; check production key/credits |
 | 2026-11-16 | M01 | PROGRESS.md on main had unresolved merge-conflict markers in the run log | C | **Fixed** in this PR |
 | 2026-11-11 | baseline | Coherence `deployed_set_matches_repo` VIOLATED (5 files differ) and `positions_conserve` VIOLATED | B | M19 / M02 |
+| 2026-12-10 | M04 | Copier liveness alarm could not fire: following nobody for 14 days read as healthy | A | Fixed in M04 PR; deploy needs Jack |
+| 2026-12-10 | M04 | Loss breaker dropped a position held over 7 days the moment it settled as a loss (-$3.20 shown, -$4.61 true) | A | Fixed in M04 PR; deploy needs Jack |
+| 2026-12-10 | M04 | Timed-out orders did not count against caps; scout dry run refreshed the staleness signal | B/C | Fixed in M04 PR |
+| 2026-12-10 | M04 | Code cap defaults ($5/$20) looser than approved ($1/$3); halt also stops exits | B | Jack |
+| 2026-12-10 | M04 | Order sent before ledger write; fetch error starts 14-day cool-off; backtest omits live-game filter | C | Open: pass 2 / M16 |
 
 ## Run log
 
@@ -93,6 +98,7 @@ Record the pass number in the run log.
 | 2026-11-13 | recurring | M00 (pass 1) | Built liveness.py + registry + 8 tests; host MAC (MacBook-Air-173.local) | — |
 | 2026-11-12 | follow-up | M13 (partial) | Routine prompt made host-aware (records hostname; MAC vs CLOUD branches; cloud marks VM/Mac gates BLOCKED). Logged pregenerate retirement, hook-python fix, test-queue leak; fixed HR attendance/roster disagreement | — |
 | 2026-11-16 | recurring | M01 (pass 1) | Host MAC (MacBook-Air-173.local), worktree /Users/jackbeard/apex-audit-2026-11-16. Order path audited; 15 sites gated; TRIM-on-short fixed; `order_gate` heartbeat added (registry entry uninstrumented until deploy) | — |
+| 2026-12-10 | recurring | M04 (pass 1) | Host MAC (MacBook-Air-173.local), pwd /Users/jackbeard/Claude investment strategy, worktree /Users/jackbeard/apex-audit-2026-12-10. Real-money Kalshi desk audited; 15 tests added; 4 bugs fixed, not deployed | — |
 
 ## Budget
 Target is about 30% of the weekly token allowance. With a run every third day that comes
