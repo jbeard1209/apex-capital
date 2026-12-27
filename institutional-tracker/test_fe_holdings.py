@@ -22,7 +22,12 @@ NOW = datetime(2026, 12, 26, 15, 0, tzinfo=timezone.utc)
 class Base(unittest.TestCase):
     def setUp(self):
         self.tmp = Path(tempfile.mkdtemp())
-        for k, v in {"ORDERS": self.tmp / "o.json", "HEARTBEAT": self.tmp / "hb.json"}.items():
+        self.urgent = []
+        p = mock.patch.object(H, "send_urgent", lambda subj, body: self.urgent.append(subj))
+        p.start()
+        self.addCleanup(p.stop)
+        for k, v in {"ORDERS": self.tmp / "o.json", "HEARTBEAT": self.tmp / "hb.json",
+                     "STALE_ALERT": self.tmp / "stale.json"}.items():
             p = mock.patch.object(H, k, v)
             p.start()
             self.addCleanup(p.stop)
@@ -59,6 +64,29 @@ class TestExemptOnlyWhenEverythingAgrees(Base):
         self.assertEqual(self.own(), set())
         H.HEARTBEAT.unlink()
         self.assertEqual(self.own(), set())
+
+    def test_stale_exits_while_holding_emails_jack_once_per_6h(self):
+        # Fallback + alarm (2026-12-27): FE's shares go back to the firm-wide
+        # stops AND Jack hears at once that FE's own exits are not running.
+        H.write_heartbeat(1, now=NOW - timedelta(hours=30))
+        self.assertEqual(self.own(), set())
+        self.assertEqual(len(self.urgent), 1)
+        self.assertIn("stop-loss breach", self.urgent[0].lower())
+        self.own()                                       # same hour: no repeat
+        self.assertEqual(len(self.urgent), 1)
+        H.own_exits_symbols({"KO": 80}, now=NOW + timedelta(hours=7))
+        self.assertEqual(len(self.urgent), 2)
+
+    def test_no_alert_when_fe_holds_nothing_or_switch_off(self):
+        H.write_heartbeat(1, now=NOW - timedelta(hours=30))
+        self.assertEqual(self.own({"PG": 10}), set())    # FE's KO not held
+        self.cfg(False)
+        self.own()
+        self.assertEqual(self.urgent, [])
+
+    def test_fresh_heartbeat_no_alert(self):
+        self.own()
+        self.assertEqual(self.urgent, [])
 
     def test_heartbeat_from_the_future_is_not_trusted(self):
         H.write_heartbeat(1, now=NOW + timedelta(hours=3))

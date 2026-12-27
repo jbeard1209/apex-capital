@@ -36,6 +36,8 @@ BASE_DIR = Path(__file__).resolve().parent
 DATA_DIR = BASE_DIR / "data"
 ORDERS = DATA_DIR / "fe_orders.json"
 HEARTBEAT = DATA_DIR / "fe_exits_heartbeat.json"
+STALE_ALERT = DATA_DIR / "fe_exits_stale_alert.json"
+STALE_ALERT_EVERY_H = 6
 POD_ID = "pod_fe"
 
 
@@ -76,7 +78,7 @@ def heartbeat_fresh(now: datetime | None = None) -> bool:
 
 
 def write_heartbeat(n_checked: int, now: datetime | None = None) -> None:
-    """fe_executor.exits() calls this only after an ARMED run whose sells all
+    """fe_executor.exits() calls this only after a LIVE run whose sells all
     went through, or when FE holds nothing (open-bugs I5/I6, 2026-12-27)."""
     try:
         HEARTBEAT.parent.mkdir(parents=True, exist_ok=True)
@@ -108,13 +110,60 @@ def _explicit_pod(sym: str) -> str | None:
         return None
 
 
+def send_urgent(subject: str, body: str) -> bool:
+    """Email Jack now (not the digest). Tests replace this."""
+    try:
+        from email_sender import send_alert_email
+        return bool(send_alert_email(subject, body, force=True))
+    except Exception as e:
+        logger.error("[FEHoldings] urgent email failed: %s | %s", subject, e)
+        return False
+
+
+def _alert_stale_exits(syms: list, now: datetime | None = None) -> None:
+    """FE holds stock but its own exits have not checked in. The caller falls
+    back to the firm-wide stops; Jack hears about it at once (at most every
+    STALE_ALERT_EVERY_H hours), because FE's 25% stop and thesis exits are
+    not running."""
+    now = now or datetime.now(timezone.utc)
+    last = _load(STALE_ALERT, {})
+    try:
+        at = datetime.fromisoformat(str(last.get("at")))
+        if at.tzinfo is None:
+            at = at.replace(tzinfo=timezone.utc)
+        if timedelta(0) <= now - at < timedelta(hours=STALE_ALERT_EVERY_H):
+            return
+    except (TypeError, ValueError):
+        pass
+    hb = _load(HEARTBEAT, {}).get("at", "never")
+    logger.error("[FEHoldings] First Eagle exits stale (last %s) while holding %s: "
+                 "firm-wide stops apply", hb, syms)
+    try:
+        STALE_ALERT.parent.mkdir(parents=True, exist_ok=True)
+        STALE_ALERT.write_text(json.dumps({"at": now.isoformat(), "symbols": syms}))
+    except Exception:
+        pass
+    send_urgent("First Eagle stop-loss breach risk: FE's own exits are not running",
+                f"First Eagle holds {', '.join(syms)} but fe_executor --exits last "
+                f"checked in at {hb}. Until it runs again these names are back on the "
+                f"firm-wide stops (7% stop, +20% take-profit, 60-day hold, 15% broker "
+                f"stop) instead of FE's own 25% stop and thesis exits. Check the VM "
+                f"cron line for fe_executor --exits and its log.")
+
+
 def own_exits_symbols(held_qty: dict | None = None, now: datetime | None = None) -> set:
     """Symbols that follow only First Eagle's exits. `held_qty` is
     {SYMBOL: shares in the account}; without it, rule 4 can't be checked and
-    nothing is exempt."""
+    nothing is exempt. If FE holds stock and its exits heartbeat is stale,
+    nothing is exempt (the firm-wide stops take over) and Jack is emailed."""
     try:
         enabled, _ = _cfg()
-        if not enabled or held_qty is None or not heartbeat_fresh(now):
+        if not enabled or held_qty is None:
+            return set()
+        if not heartbeat_fresh(now):
+            held = sorted(s for s in fe_bought_qty() if _f(held_qty.get(s)) > 0)
+            if held:
+                _alert_stale_exits(held, now)
             return set()
         out = set()
         for sym, mine in fe_bought_qty().items():

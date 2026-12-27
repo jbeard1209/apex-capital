@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""APEX CAPITAL — FIRST EAGLE ORDER STEP (paper account; OFF unless armed)
+"""APEX CAPITAL — FIRST EAGLE ORDER STEP (paper account; buying OFF unless armed)
 
 First Eagle never had an order step: fe_pipeline sized its approvals and then
 only logged them, so not one was ever bought (VM order_ledger, 513 orders, 0
@@ -9,12 +9,16 @@ It buys ONLY a fundamental_trial proposal that Jack approved by name:
 
     python3 fe_executor.py --approve KO --by "Jack, thread msg 2026-12-24"
     python3 fe_executor.py --run            # dry run unless armed
-    python3 fe_executor.py --exits          # thesis-break / hard-stop sells
+    python3 fe_executor.py --exits          # thesis-break / hard-stop sells (live)
+    python3 fe_executor.py --exits --dry-run  # print only
     python3 fe_executor.py --report
 
 Safety, in the order an order meets it:
-  * OFF by default. Without data/.fe_executor_armed it prints what it would
-    do and places nothing. Arming is Jack's call.
+  * BUYING is OFF by default. Without data/.fe_executor_armed --run prints
+    what it would buy and places nothing. Arming is Jack's call. The arm file
+    controls buying ONLY: FE's own exits run whether or not buying is on
+    (Jack 2026-12-26 19:12Z: FE holdings use only FE's own 25% stop and
+    thesis breaks; pausing buys must not undo that).
   * Only the designated trading host may buy (APEX_TRADING_HOST must be set
     and equal this host). Stricter than single_writer's shadow mode, which
     allows everything: a second host refuses here before reaching the broker.
@@ -44,9 +48,12 @@ Exits (thesis breaks), checked by --exits for every FE holding:
     value per share by more than 10%, or marked a kill criterion as hit
     (proposal["thesis_broken"] set by a reviewer).
   Entry and share count follow a stock split (the broker's split-adjusted
-  avg entry), so a split is never read as a fall. Only an ARMED run where every
+  avg entry), so a split is never read as a fall. Only a LIVE run where every
   sell went through writes the heartbeat that lets fe_holdings stand the
-  generic stops down; a dry run leaves them on.
+  generic stops down; a --dry-run writes nothing. If the heartbeat goes stale
+  while FE holds stock (cron gone, crashes, a refused sell), fe_holdings hands
+  FE's names back to the firm-wide stops and sends Jack an urgent email, so
+  FE's shares are never left with only the 30% broker backstop.
 """
 from __future__ import annotations
 
@@ -496,12 +503,12 @@ def split_adjust(order: dict, pos) -> float | None:
     return r
 
 
-def _clear_heartbeat() -> None:
+def _urgent(subject: str, body: str) -> None:
     try:
         import fe_holdings
-        fe_holdings.HEARTBEAT.unlink(missing_ok=True)
+        fe_holdings.send_urgent(subject, body)
     except Exception as e:  # pragma: no cover
-        logger.warning("[FEExec] heartbeat clear failed: %s", e)
+        logger.error("[FEExec] urgent alert failed: %s", e)
 
 
 def _heartbeat(n: int) -> None:
@@ -512,10 +519,12 @@ def _heartbeat(n: int) -> None:
         logger.warning("[FEExec] heartbeat failed: %s", e)
 
 
-def exits(client=None, *, live: bool | None = None, prices: dict | None = None) -> list:
-    """Sell FE holdings whose thesis broke. Exits are allowed from any host
-    (single_writer lets risk-reducing orders through), but still only when armed."""
-    live = armed() if live is None else live
+def exits(client=None, *, live: bool = True, prices: dict | None = None) -> list:
+    """Sell FE holdings whose thesis broke. LIVE whether or not buying is
+    armed: the arm file is the buying switch only (until 2026-12-27 it also
+    turned these sells into a dry run, so pausing buys left FE's stocks with
+    no FE stop). Allowed from any host: single_writer lets risk-reducing
+    orders through. live=False (--dry-run) prints and writes no heartbeat."""
     if not _load(ORDERS, []):
         _heartbeat(0)            # nothing held: nothing is exempt either way
         return []
@@ -576,6 +585,11 @@ def exits(client=None, *, live: bool | None = None, prices: dict | None = None) 
                 failed += 1
                 logger.error("[FEExec] %s sell refused: %s", t, e)
                 rec.update(status="refused", error=str(e)[:300])
+                _urgent(f"First Eagle stop-loss breach: the sale of {t} was refused",
+                        f"fe_executor --exits wanted to sell {qty} {t} ({'; '.join(why)}) "
+                        f"and the order was refused: {str(e)[:300]}. It retries next run; "
+                        f"if it keeps failing, FE's names go back to the firm-wide stops "
+                        f"once the exits heartbeat is stale.")
                 out.append(rec)
                 continue
             rec.update(status="submitted", order_id=str(getattr(sold, "id", "")))
@@ -584,17 +598,11 @@ def exits(client=None, *, live: bool | None = None, prices: dict | None = None) 
         out.append(rec)
     # The heartbeat tells fe_holdings that FE's own stop is being APPLIED, so
     # the generic stops may stand down for FE names. Only a live run where every
-    # sell went through says that. Before (open-bugs I6) a dry run (arm file
-    # removed to stop buying) also wrote it: FE names then had no live stop
-    # but the 30% broker backstop.
+    # sell went through says that. Before (open-bugs I6) a dry run also wrote
+    # it, and removing the arm file made every run a dry run: FE names then had
+    # no live stop but the 30% broker backstop.
     if live and not failed:
         _heartbeat(len(orders))
-    elif not live:
-        # Disarmed with FE holdings: end the exemption NOW. A heartbeat stays
-        # fresh for FE_EXITS_HEARTBEAT_HOURS (26 h); left alone, FE names would
-        # sit that long with FE's stop only printing and the generic stops
-        # standing down.
-        _clear_heartbeat()
     if touched:
         allo = _load(ORDERS, [])
         done = {o["client_order_id"]: o for o in touched}
@@ -603,7 +611,7 @@ def exits(client=None, *, live: bool | None = None, prices: dict | None = None) 
 
 
 def report() -> None:
-    print(f"armed: {armed()}  ({ARM_FILE})")
+    print(f"buying armed: {armed()}  ({ARM_FILE}); exits run whenever FE holds stock")
     props = _load(PROPOSALS, [])
     for st in ("awaiting_jack", APPROVED, "ordered", "filled"):
         names = [p["ticker"] for p in props if p.get("status") == st]
@@ -622,6 +630,7 @@ if __name__ == "__main__":
     ap.add_argument("--by", default="")
     ap.add_argument("--run", action="store_true")
     ap.add_argument("--exits", action="store_true")
+    ap.add_argument("--dry-run", action="store_true", help="with --exits: print only")
     ap.add_argument("--report", action="store_true")
     a = ap.parse_args()
     try:
@@ -634,7 +643,7 @@ if __name__ == "__main__":
             for r in run():
                 print(json.dumps(r, default=str))
         if a.exits:
-            for r in exits():
+            for r in exits(live=not a.dry_run):
                 print(json.dumps(r, default=str))
         if a.report or not (a.approve or a.reject or a.run or a.exits):
             report()

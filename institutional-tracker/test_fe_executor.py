@@ -99,7 +99,14 @@ class Base(unittest.TestCase):
         import fe_holdings
         import risk_gate
         import single_writer
+        self.urgent = []
+        p = mock.patch.object(fe_holdings, "send_urgent",
+                              lambda subj, body: self.urgent.append(subj))
+        p.start()
+        self.addCleanup(p.stop)
         for mod, k, v in ((fe_holdings, "HEARTBEAT", self.tmp / "hb.json"),
+                          (fe_holdings, "STALE_ALERT", self.tmp / "stale.json"),
+                          (fe_holdings, "ORDERS", self.tmp / "o.json"),
                           (risk_gate, "GATE_LOG", self.tmp / "gate_log.json"),
                           (single_writer, "BLOCK_LOG", self.tmp / "sw_log.json")):
             p = mock.patch.object(mod, k, v)
@@ -575,38 +582,74 @@ class TestOneBadSellDoesNotStopTheRest(_Held, Base):
                          "a run that could not act on a stop must not stand the generic stops down")
 
 
-class TestDisarmedExitsKeepTheGenericStops(_Held, Base):
-    def test_I6_dry_run_exits_do_not_switch_off_the_generic_stops(self):
-        # Jack removes the arm file to stop FE buying. --exits then only
-        # prints; before, it still wrote the heartbeat, so fe_holdings kept KO
-        # off the 7% stop while nothing would ever sell it.
+class TestBuyingSwitchIsForBuyingOnly(_Held, Base):
+    """Jack 2026-12-26 19:12Z: FE holdings use only FE's own 25% stop and
+    thesis breaks. 2026-12-27: the arm file switches BUYING only; FE's exits
+    run (live) whether or not buying is on. Every combination below."""
+
+    def _own(self):
+        import fe_holdings
+        with mock.patch.object(fe_holdings, "_cfg", lambda: (True, 26)), \
+                mock.patch.object(fe_holdings, "_explicit_pod", lambda s: "pod_fe"):
+            return fe_holdings.own_exits_symbols({"KO": self.broker.positions.get("KO", (0,))[0]})
+
+    def test_buying_off_holding_at_minus_30_is_sold_by_fe_stop(self):
         self._held(now=40.0)
-        out = X.exits(self.broker.handle("vm"))       # not armed
+        self.assertFalse(X.armed())
+        out = X.exits(self.broker.handle("vm"))
+        self.assertEqual(out[0]["status"], "submitted")
+        self.assertNotIn("KO", self.broker.positions)
+
+    def test_buying_off_holding_at_minus_10_keeps_fe_rules_not_7pct(self):
+        self._held(now=54.0)
+        self.assertEqual(X.exits(self.broker.handle("vm")), [])
+        self.assertEqual(self._own(), {"KO"})          # 7%/+20%/60d stand down
+        self.assertEqual(self.urgent, [])
+
+    def test_buying_on_holding_at_minus_10_keeps_fe_rules(self):
+        self._held(now=54.0)
+        self.arm()
+        self.assertEqual(X.exits(self.broker.handle("vm")), [])
+        self.assertEqual(self._own(), {"KO"})
+
+    def test_buying_on_holding_at_minus_30_is_sold(self):
+        self._held(now=40.0)
+        self.arm()
+        out = X.exits(self.broker.handle("vm"))
+        self.assertEqual(out[0]["status"], "submitted")
+
+    def test_buying_off_and_nothing_held(self):
+        self.assertEqual(X.exits(self.broker.handle("vm")), [])
+        self.assertEqual(self.broker.submits, [])
+
+    def test_I6_dry_run_writes_no_heartbeat(self):
+        # A dry run checks nothing for real: it must not stand the firm-wide
+        # stops down (before, it wrote the heartbeat).
+        self._held(now=40.0)
+        out = X.exits(self.broker.handle("vm"), live=False)
         self.assertEqual(out[0]["status"], "dry_run")
         import fe_holdings
-        self.assertFalse(fe_holdings.heartbeat_fresh(),
-                         "dry-run exits kept KO exempt from every live stop")
-
-    def test_I6_disarming_ends_the_exemption_at_once_not_26h_later(self):
-        # An armed run wrote a fresh heartbeat; Jack then removes the arm
-        # file. The next (dry) run must end the exemption now: a heartbeat is
-        # good for 26 h, and in that window FE's stop only prints while the
-        # generic stops stand down.
-        import fe_holdings
-        self._held(now=55.0)
-        self.arm()
-        X.exits(self.broker.handle("vm"))
-        self.assertTrue(fe_holdings.heartbeat_fresh())
-        X.ARM_FILE.unlink()
-        X.exits(self.broker.handle("vm"))
         self.assertFalse(fe_holdings.heartbeat_fresh())
+        self.assertIn("KO", self.broker.positions)
 
-    def test_I6_armed_exits_do_keep_the_exemption(self):
-        self._held(now=55.0)
-        self.arm()
-        X.exits(self.broker.handle("vm"))
-        import fe_holdings
-        self.assertTrue(fe_holdings.heartbeat_fresh())
+    def test_exits_not_running_falls_back_and_alerts(self):
+        # No exits run within 26 h while FE holds KO: firm-wide stops take
+        # over (never only the 30% broker stop) and Jack is emailed now.
+        self._held(now=54.0)
+        self.assertEqual(self._own(), set())
+        self.assertEqual(len(self.urgent), 1)
+        self.assertIn("stop-loss breach", self.urgent[0].lower())
+
+    def test_refused_sell_alerts_at_once(self):
+        self._held(now=40.0)
+        c = self.broker.handle("vm")
+
+        def refuse(req):
+            raise Exception("insufficient qty available for order")
+        c.submit_order = refuse
+        out = X.exits(c)
+        self.assertEqual(out[0]["status"], "refused")
+        self.assertTrue(any("KO" in u for u in self.urgent))
 
 
 class TestTickerChange(_Held, Base):
