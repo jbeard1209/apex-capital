@@ -91,3 +91,18 @@ Backup before claim: VM `data/cit_implementation_queue.before-fixer-claim.<UTC s
 The PT-collision row's second half ("PROCESS_IMPROVEMENT unrouted") is not fixed: PT proposals go to
 `rd_pod_pending.json` → `rd_pod_board` → `rd_pod_approved.json`, and no executor reads
 `rd_pod_approved.json`. Whether R&D pod approvals should reach `board_dispatch` is a design call.
+
+## specialist-fixer-run 2026-12-26 ~11:45Z (read-only checks on the VM; stamp 428e86a = origin/main)
+
+Nothing claimed and no queue row changed. The queue still holds 712 rows. The newest is `loop-sig-2733dd4cbc6c`
+("ML drift monitor" cron stale), rerun and closed again by the dispatcher on 12-25 20:19Z; PR #86 stops that loop.
+Every open row in the six areas is in an open fixer PR or covered by a recorded check, by id or as a member of a group.
+
+**Fixed on `claude/fixer-wiring-20261226` (no queue row):** the VM slow gate has been red since the 2026-12-24 run.
+Causes in `data/slow_gate_report.json` (2026-12-26 03:58Z, both zones):
+
+| Failing test | Cause | Where fixed |
+|---|---|---|
+| `TestFirstEagleOnlyCrontabCut.test_scoreboard_line_is_added_once` | it assumed the crontab mirror lacks the scoreboard line, which went live 12-23. The Mac and CI would go red too, once a deploy pulls the mirror. After the First-Eagle-only cut is applied, two more tests in the class would fail | this branch |
+| `TestLiveSnapshotsCarryPriceFeatures` (2 tests) | pandas 3 on the VM: `bdate_range(end=<weekend>, periods=300)` returns 299 dates, so they error every Saturday and Sunday | this branch |
+| `TestEveryPodPnlIsRecordedDaily.test_publisher_runs_on_the_vm_without_ssh` | `fetch_scoreboard` is not mocked | PR #137; the same three mock lines are repeated here so this branch passes the gate |
