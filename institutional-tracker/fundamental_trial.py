@@ -493,6 +493,13 @@ class Model:
     notes: list[str] = field(default_factory=list)
 
 
+# Shown beside the automatic value, never used for ranking (2026-12-27): ADBE
+# was $391 automatic vs a $276 hand-built case. A point-in-time backtest of 161
+# companies x 18 quarter-ends (audit/fe-model-settings/) found these settings
+# rank no better or worse than the current ones, so only the display changes.
+CAUTIOUS_GROWTH_CAP, CAUTIOUS_DISCOUNT, CAUTIOUS_TERMINAL = 0.04, 0.10, 0.02
+
+
 def _dcf_equity(fcf: float, g1: float, r: float, tg: float, years: int = 10) -> float:
     """Two-stage DCF of enterprise value: g1 for 5 years, fading linearly to the
     terminal rate by year 10, Gordon terminal value, mid-year discounting."""
@@ -599,6 +606,18 @@ def model_dcf(ticker: str, sector: str, facts: dict, price: Fact) -> Model:
     m.facts += [price, rev, ocf, capex, fcf_ttm, *([sbc] if sbc is not None else []), owner_ttm, fcf, cash, *debt_parts, debt, sh, cagr_f, g1, r,
                 tg, ev_f, eq, vps]
     m.value_per_share = vps.value
+    cg = max(0.0, min(cagr_f.value, CAUTIOUS_GROWTH_CAP))
+    cv = calc("Cautious value per share",
+              (_dcf_equity(fcf.value, cg, CAUTIOUS_DISCOUNT, CAUTIOUS_TERMINAL)
+               - debt.value + cash.value) / sh.value,
+              f"same DCF with growth {cg:.1%} (3-yr CAGR capped at "
+              f"{CAUTIOUS_GROWTH_CAP:.0%}), discount {CAUTIOUS_DISCOUNT:.0%}, "
+              f"long-run {CAUTIOUS_TERMINAL:.0%}", "USD/share")
+    m.facts.append(cv)
+    m.notes.append(f"Cautious value: ${cv.value:,.2f} a share (growth capped at "
+                   f"{CAUTIOUS_GROWTH_CAP:.0%}, {CAUTIOUS_DISCOUNT:.0%} discount, "
+                   f"{CAUTIOUS_TERMINAL:.0%} long-run). The automatic value is a screen; "
+                   f"neither is the case.")
     if implied is not None:
         imp = calc("Growth the price implies, years 1-5", implied,
                    "solve DCF(g) = market cap", "ratio")
@@ -1028,6 +1047,8 @@ def evaluate(ticker: str, *, facts_fn: Callable = _fetch_facts,
         "peer_group": peer_group_of(ticker, sector), "lists": fr.get("lists") or {},
         "date": today.isoformat(), "price_date": price.source.split(":")[-1] if price else None,
         "price": price.value if price else None, "value_per_share": m.value_per_share,
+        "cautious_value_per_share": next((f.value for f in m.facts
+                                          if f.label == "Cautious value per share"), None),
         "upside": upside, "verdict": "NONE", "status": m.status,
         "n_facts": len(m.facts), "n_judgments": sum(f.is_judgment for f in m.facts),
         "n_untraced": len(untraced(m.facts)), "notes": m.notes, "scores": {},
@@ -1169,6 +1190,7 @@ def record(batch: list[tuple[dict, Model, Optional[Fact]]]) -> None:
                           "sector": c["sector"],
                           "value_per_share": c["value_per_share"], "upside": c["upside"],
                           "model_value_per_share": c.get("model_value_per_share"),
+                          "cautious_value_per_share": c.get("cautious_value_per_share"),
                           "peer_median_upside": c.get("peer_median_upside"),
                           "factset_value_per_share": (c.get("factset") or {}).get("value_per_share"),
                           "factset_status": (c.get("factset") or {}).get("status"),
