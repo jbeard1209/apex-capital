@@ -197,11 +197,23 @@ def template_for(sic: Optional[int]) -> str:
 
 
 # ── XBRL frames: one call per concept per period covers every filer ──────────
-DUR = ("OperatingIncomeLoss", "Revenues", "RevenueFromContractWithCustomerExcludingAssessedTax",
+# Tag lists match fe_edgar_fundamentals (G1, 2026-12-26): one tag per
+# concept left CAT, DOW and FCX with no net income, DUK/HRL with no revenue.
+REVENUE_TAGS = ("Revenues", "RevenueFromContractWithCustomerExcludingAssessedTax",
+                "RevenueFromContractWithCustomerIncludingAssessedTax",
+                "RegulatedAndUnregulatedOperatingRevenue", "RevenuesNetOfInterestExpense",
+                "OperatingLeaseLeaseIncome")
+NI_TAGS = ("NetIncomeLoss", "NetIncomeLossAvailableToCommonStockholdersBasic", "ProfitLoss")
+DEBT_TAGS = ("LongTermDebt", "DebtLongtermAndShorttermCombinedAmount",
+             "LongTermDebtAndCapitalLeaseObligationsIncludingCurrentMaturities",
+             "LongTermDebtAndCapitalLeaseObligations")
+CASH_TAGS = ("CashAndCashEquivalentsAtCarryingValue",
+             "CashCashEquivalentsRestrictedCashAndRestrictedCashEquivalents")
+DUR = ("OperatingIncomeLoss", *REVENUE_TAGS,
        "NetCashProvidedByUsedInOperatingActivities", "PaymentsToAcquirePropertyPlantAndEquipment",
-       "DepreciationDepletionAndAmortization", "DepreciationAndAmortization", "NetIncomeLoss")
-INST = ("Assets", "LiabilitiesCurrent", "CashAndCashEquivalentsAtCarryingValue",
-        "LongTermDebt", "LongTermDebtNoncurrent", "LongTermDebtCurrent")
+       "DepreciationDepletionAndAmortization", "DepreciationAndAmortization", *NI_TAGS)
+INST = ("Assets", "LiabilitiesCurrent", *CASH_TAGS, *DEBT_TAGS,
+        "LongTermDebtNoncurrent", "LongTermDebtCurrent")
 
 
 def fetch_frames(years: Iterable[int], instant: str, shares_periods: Iterable[str]) -> dict:
@@ -245,15 +257,14 @@ def fundamentals(fr: dict, cik: int, years: list[int], instant: str,
         cfo = _v(fr, "NetCashProvidedByUsedInOperatingActivities", p, cik)
         capex = _v(fr, "PaymentsToAcquirePropertyPlantAndEquipment", p, cik)
         yrs[y] = {
-            "revenue": _first(_v(fr, "Revenues", p, cik),
-                              _v(fr, "RevenueFromContractWithCustomerExcludingAssessedTax", p, cik)),
+            "revenue": _first(*[_v(fr, t, p, cik) for t in REVENUE_TAGS]),
             "ebit": ebit,
             "da": _first(_v(fr, "DepreciationDepletionAndAmortization", p, cik),
                          _v(fr, "DepreciationAndAmortization", p, cik)),
             "fcf": (cfo - (capex or 0.0)) if cfo is not None else None,
-            "ni": _v(fr, "NetIncomeLoss", p, cik),
+            "ni": _first(*[_v(fr, t, p, cik) for t in NI_TAGS]),
         }
-    debt = _v(fr, "LongTermDebt", instant, cik)
+    debt = _first(*[_v(fr, t, instant, cik) for t in DEBT_TAGS])
     if debt is None and _v(fr, "LongTermDebtNoncurrent", instant, cik) is not None:
         debt = (_v(fr, "LongTermDebtNoncurrent", instant, cik)
                 + (_v(fr, "LongTermDebtCurrent", instant, cik) or 0.0))
@@ -261,8 +272,12 @@ def fundamentals(fr: dict, cik: int, years: list[int], instant: str,
         "years": yrs,
         "assets": _v(fr, "Assets", instant, cik),
         "cur_liab": _v(fr, "LiabilitiesCurrent", instant, cik),
-        "cash": _v(fr, "CashAndCashEquivalentsAtCarryingValue", instant, cik),
+        "cash": _first(*[_v(fr, t, instant, cik) for t in CASH_TAGS]),
         "debt": debt,
+        # A screen can't tell "no debt" from "debt under a tag we don't read";
+        # it treats it as 0 but says so, and the full model fails closed
+        # (fundamental_trial.no_debt) before any buy.
+        "debt_reported": debt is not None,
         "shares": _first(*[_v(fr, "EntityCommonStockSharesOutstanding", p, cik)
                            for p in shares_periods]),
     }
@@ -277,7 +292,8 @@ def metrics(f: dict, price: float, sic: Optional[int]) -> dict:
     cash = f.get("cash") or 0.0
     debt = f.get("debt") or 0.0
     ev = mc + debt - cash if mc else None
-    m = {"market_cap": mc, "ev": ev, "net_debt": debt - cash}
+    m = {"market_cap": mc, "ev": ev, "net_debt": debt - cash,
+         "debt_reported": f.get("debt_reported", True)}
     if not last:
         return m
     ebit, da, fcf = last["ebit"], last.get("da"), last.get("fcf")
