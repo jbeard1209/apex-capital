@@ -497,5 +497,44 @@ class TestUnknownTickerDoesNotSinkTheBatch(unittest.TestCase):
         self.assertIn("not in the trial universe", out[0]["notes"][0])
 
 
+class TestSplitAfterTheShareCount(unittest.TestCase):
+    """open-bugs I13 (2026-12-27). The share count is the 10-Q cover page;
+    prices are Yahoo's split-adjusted closes. After a 2:1 split between the
+    cover date and today, value per share was the whole company over the
+    PRE-split count, against a POST-split price: upside doubled, a false BUY."""
+
+    def _call(self, price, splits):
+        today = date(2026, 12, 23)
+        days = [(today - timedelta(days=i)).isoformat() for i in range(1, 8)]
+        c, m, _ = ft.evaluate("PG", facts_fn=lambda t: make_facts(),
+                              closes_fn=closes_stub({"PG": {d: price for d in days}}),
+                              today=today, splits_fn=lambda t: splits)
+        return c
+
+    def test_a_split_after_the_cover_date_does_not_double_the_upside(self):
+        before = self._call(10.0, {})
+        after = self._call(5.0, {"2026-11-15": 2.0})
+        self.assertEqual(after["status"], "OK", after["notes"])
+        self.assertAlmostEqual(after["value_per_share"], before["value_per_share"] / 2, places=6)
+        self.assertAlmostEqual(after["upside"], before["upside"], places=6)
+        self.assertTrue(any("split" in n.lower() for n in after["notes"]))
+
+    def test_a_split_before_the_cover_date_changes_nothing(self):
+        # Already in the reported count.
+        a = self._call(10.0, {})
+        b = self._call(10.0, {"2026-06-01": 2.0})
+        self.assertAlmostEqual(a["value_per_share"], b["value_per_share"], places=6)
+
+    def test_unreadable_split_history_is_said_not_guessed(self):
+        def boom(t):
+            raise RuntimeError("yahoo down")
+        today = date(2026, 12, 23)
+        days = [(today - timedelta(days=i)).isoformat() for i in range(1, 8)]
+        c, m, _ = ft.evaluate("PG", facts_fn=lambda t: make_facts(),
+                              closes_fn=closes_stub({"PG": {d: 10.0 for d in days}}),
+                              today=today, splits_fn=boom)
+        self.assertEqual(c["status"], "CHECK_DATA")
+
+
 if __name__ == "__main__":
     unittest.main()
