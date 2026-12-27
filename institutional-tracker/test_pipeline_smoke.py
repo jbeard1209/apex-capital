@@ -15397,11 +15397,27 @@ class TestCoherenceLaws(unittest.TestCase):
         try:
             cl._scheduled_pipeline_runs_today = lambda now: 0
             with patch.object(cl, "_this_host", lambda: "apexcapitalc"), \
+                 patch.object(cl, "_crontab_pipeline_lines", lambda: []), \
                  patch.object(cl, "_designated_pipeline_host", lambda: "apexcapitalc"):
                 r = cl.law_runs_match_schedule()
             self.assertEqual(r.verdict, cl.VIOLATED, r.detail)
         finally:
             cl._scheduled_pipeline_runs_today = real
+
+    def test_a_weekend_is_not_an_unscheduled_pipeline(self):
+        """Digest 2026-12-26 (a Saturday): "its crontab schedules main.py ZERO
+        times. The pipeline is not scheduled anywhere." main.py's lines are
+        weekday-only, so today's count is 0 on every weekend."""
+        cl = self._law_sources()
+        line = "45 13,15,17,19 * * 1-5 cd ~/institutional-tracker && python3 main.py"
+        sat = datetime(2026, 12, 26, 14, 30)
+        with patch.object(cl, "_crontab_pipeline_lines", lambda: [line]), \
+             patch.object(cl, "_this_host", lambda: "apexcapitalc"), \
+             patch.object(cl, "_designated_pipeline_host", lambda: "apexcapitalc"):
+            self.assertEqual(cl._scheduled_pipeline_runs_today(sat), 0)
+            r = cl.law_runs_match_schedule(now=sat)
+        self.assertNotEqual(r.verdict, cl.VIOLATED, r.detail)
+        self.assertNotIn("ZERO", r.detail)
 
     def test_an_unreadable_schedule_is_not_reported_as_zero(self):
         """None and 0 mean opposite things and must not collapse."""
@@ -43144,6 +43160,33 @@ class TestTCAReadsAnEnumBuyAsABuy(unittest.TestCase):
         r = tca_agent.compute_slippage([{"ticker": "X", "side": "OrderSide.BUY",
                                           "fill_price": 101.0, "decision_price": 100.0}])
         self.assertAlmostEqual(r[0]["slippage_bps"], 100.0)
+
+
+class TestTheETFBoardSaysWhenAFreezeHoldsItsBuys(unittest.TestCase):
+    """Digest 2026-12-26: "ETF Pod 3 Board — APPROVED | Target: XLU, XLY, XLP
+    ... Execution proceeds per board governance" during the Chairman freeze,
+    when the order gate refuses every buy. The email must say they are held."""
+
+    def _send(self, pause):
+        import etf_pod_board as B, risk_gate, email_sender
+        seen = {}
+        orders = [{"action": "BUY", "ticker": "XLP", "qty": 27, "price": 89.01, "dollar_value": 2403}]
+        with patch.object(risk_gate, "pause_state", lambda *a, **k: pause), \
+             patch.object(email_sender, "send_daily_report",
+                          lambda **k: seen.update(k) or True):
+            B._send_board_summary("APPROVED", ["XLP"], orders, [], {"vix": 14.8, "spy_rsi": 56.6})
+        return seen
+
+    def test_a_freeze_is_named_in_the_subject_and_body(self):
+        seen = self._send({"active": True, "freeze": True, "expires_at": "2036-01-01"})
+        self.assertIn("HELD", seen["subject"])
+        self.assertIn("will NOT be sent", seen["html_body"])
+        self.assertNotIn("Execution proceeds", seen["html_body"])
+
+    def test_without_a_pause_the_email_is_unchanged(self):
+        seen = self._send(None)
+        self.assertNotIn("HELD", seen["subject"])
+        self.assertIn("Execution proceeds", seen["html_body"])
 
 
 class TestEveryTestClassIsDefinedBeforeTheSuiteRuns(unittest.TestCase):
