@@ -736,5 +736,26 @@ class TestNoBuyOnABrokenOrStaleCase(Base):
         self.assertEqual(out[0]["status"], "filled")
 
 
+class TestApprovalNamesTheCaseJackRead(Base):
+    def test_I15_two_open_cases_need_the_date(self):
+        # Jack reads the 12-20 case; a rerun on 12-26 writes a second
+        # awaiting case with other numbers. "--approve KO" approved whichever
+        # was newest, i.e. a case he may not have read.
+        self.props(proposal(status="awaiting_jack", date="2026-12-20", price=60.0),
+                   proposal(status="awaiting_jack", date="2026-12-26", price=66.0))
+        with self.assertRaises(X.Refused) as cm:
+            X.approve("KO", by="Jack in thread")
+        self.assertIn("2026-12-20", str(cm.exception))
+        p = X.approve("KO", by="Jack in thread", date="2026-12-20")
+        self.assertEqual(p["date"], "2026-12-20")
+        rows = {r["date"]: r["status"] for r in X._load(X.PROPOSALS, [])}
+        self.assertEqual(rows, {"2026-12-20": X.APPROVED, "2026-12-26": "awaiting_jack"})
+
+    def test_one_open_case_needs_no_date(self):
+        self.props(proposal(status="filled", date="2026-11-20"),
+                   proposal(status="awaiting_jack", date="2026-12-20"))
+        self.assertEqual(X.approve("KO", by="Jack")["date"], "2026-12-20")
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=1)

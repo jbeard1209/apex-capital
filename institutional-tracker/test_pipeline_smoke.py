@@ -43033,6 +43033,154 @@ class TestHeldStockExitsSurviveBrokerOddities(unittest.TestCase):
         self.assertIn('report.get("error")', main)
 
 
+class TestScoreboardFollowsCorporateActions(unittest.TestCase):
+    """open-bugs I12 (2026-12-27). Lots are rebuilt from fills, and a split,
+    a ticker change or a merger is not a fill: after one, the rebuilt quantity
+    and open P&L disagree with the broker, so the board reads
+    DOES_NOT_RECONCILE every day until the position is sold (and the sale of
+    the extra shares opens a phantom short lot). That breaks the 5-day match
+    First Eagle's buying waits on. Dividends and fees move equity with no
+    fill, so the gap grows past the $100 tolerance over time. The broker's
+    own corporate-action and activity records now feed the rebuild."""
+
+    SPY = {"2026-03-23": 100.0, "2026-06-01": 110.0, "2026-07-01": 105.0,
+           "2026-12-22": 120.0}
+
+    def _f(self, i, sym, side, qty, px, d):
+        return dict(id=str(i), client_order_id="apex-vm-manageragent-bbbbbbbbbbbb",
+                    symbol=sym, side=side, qty=qty, price=px, date=d, ts=d + "T15:00:00")
+
+    def _board(self, fills, prices, broker_qty, equity, actions=None, income=None):
+        import scoreboard as sb
+        broker = (fills, prices, broker_qty, equity, self.SPY)
+        if actions is not None or income is not None:
+            broker = broker + ({"actions": actions or [], "income_usd": income},)
+        return sb.compute(today="2026-12-22", broker=broker, attribution=({}, {}, frozenset()))
+
+    def test_split_without_records_does_not_reconcile(self):
+        b = self._board([self._f(1, "NNN", "buy", 10, 40.0, "2026-06-01")],
+                        {"NNN": 21.0}, {"NNN": 20.0}, 100020.0)
+        self.assertEqual(b["status"], "DOES_NOT_RECONCILE")
+
+    def test_forward_split_reconciles(self):
+        b = self._board([self._f(1, "NNN", "buy", 10, 40.0, "2026-06-01")],
+                        {"NNN": 21.0}, {"NNN": 20.0}, 100020.0,
+                        actions=[{"type": "split", "symbol": "NNN", "date": "2026-07-01",
+                                  "ratio": 2.0}])
+        self.assertEqual(b["status"], "RECONCILED", b["problems"])
+        self.assertEqual(b["books"]["Legacy"]["total_usd"], 20.0)
+        # SPY on the same money still uses the $400 that was spent
+        self.assertAlmostEqual(b["books"]["Legacy"]["spy_same_money_usd"], 400 * (120 / 110 - 1), 2)
+
+    def test_sale_after_a_split_closes_the_lot_with_no_phantom_short(self):
+        import scoreboard as sb
+        fills = [self._f(1, "NNN", "buy", 10, 40.0, "2026-06-01"),
+                 self._f(2, "NNN", "sell", 20, 22.0, "2026-08-01")]
+        lots, open_qty = sb.build_lots(fills, lambda f: sb.LEGACY, actions=[
+            {"type": "split", "symbol": "NNN", "date": "2026-07-01", "ratio": 2.0}])
+        self.assertTrue(lots["1"]["closed"])
+        self.assertAlmostEqual(lots["1"]["realized"], 40.0)
+        self.assertNotIn("2", lots)
+        self.assertAlmostEqual(open_qty.get("NNN", 0.0), 0.0)
+
+    def test_reverse_split(self):
+        b = self._board([self._f(1, "NNN", "buy", 100, 4.0, "2026-06-01")],
+                        {"NNN": 50.0}, {"NNN": 10.0}, 100100.0,
+                        actions=[{"type": "split", "symbol": "NNN", "date": "2026-07-01",
+                                  "ratio": 0.1}])
+        self.assertEqual(b["status"], "RECONCILED", b["problems"])
+
+    def test_ticker_change(self):
+        b = self._board([self._f(1, "MMC", "buy", 10, 200.0, "2026-06-01")],
+                        {"MRSH": 210.0}, {"MRSH": 10.0}, 100100.0,
+                        actions=[{"type": "rename", "symbol": "MMC", "new_symbol": "MRSH",
+                                  "date": "2026-07-01"}])
+        self.assertEqual(b["status"], "RECONCILED", b["problems"])
+
+    def test_stock_merger(self):
+        # 10 AAA @ $50 become 5 BBB (0.5 BBB per AAA), BBB now $110: +$50.
+        b = self._board([self._f(1, "AAA", "buy", 10, 50.0, "2026-06-01")],
+                        {"BBB": 110.0}, {"BBB": 5.0}, 100050.0,
+                        actions=[{"type": "stock_merger", "symbol": "AAA", "new_symbol": "BBB",
+                                  "ratio": 0.5, "date": "2026-07-01"}])
+        self.assertEqual(b["status"], "RECONCILED", b["problems"])
+
+    def test_cash_merger(self):
+        b = self._board([self._f(1, "AAA", "buy", 10, 50.0, "2026-06-01")],
+                        {}, {}, 100100.0,
+                        actions=[{"type": "cash_merger", "symbol": "AAA",
+                                  "cash_per_share": 60.0, "date": "2026-07-01"}])
+        self.assertEqual(b["status"], "RECONCILED", b["problems"])
+        self.assertEqual(b["books"]["Legacy"]["closed"], 1)
+
+    def test_spin_off(self):
+        # 10 FDX @ $200; spin-off 0.5 FDXF per FDX. FDX now $180, FDXF $50:
+        # 10*180 + 5*50 = 2050 vs 2000 cost = +$50.
+        b = self._board([self._f(1, "FDX", "buy", 10, 200.0, "2026-05-01")],
+                        {"FDX": 180.0, "FDXF": 50.0}, {"FDX": 10.0, "FDXF": 5.0}, 100050.0,
+                        actions=[{"type": "spin_off", "symbol": "FDX", "new_symbol": "FDXF",
+                                  "ratio": 0.5, "date": "2026-06-01"}])
+        self.assertEqual(b["status"], "RECONCILED", b["problems"])
+
+    def test_actions_on_dates_nothing_was_held_change_nothing(self):
+        # The broker lists every corporate action for a symbol, held or not
+        # (VM probe 12-27: KLAC split, AES/EXAS/VTYX cash mergers, FDX/SPGI
+        # spin-offs, none while we held them). They must be no-ops.
+        b = self._board([self._f(1, "KLAC", "sell", 26, 700.0, "2026-10-14"),
+                         self._f(2, "KLAC", "buy", 26, 690.0, "2026-11-05")],
+                        {}, {}, 100260.0,
+                        actions=[{"type": "split", "symbol": "KLAC", "date": "2026-06-12",
+                                  "ratio": 10.0},
+                                 {"type": "cash_merger", "symbol": "AES",
+                                  "cash_per_share": 15.0, "date": "2026-12-02"}])
+        self.assertEqual(b["status"], "RECONCILED", b["problems"])
+        self.assertEqual(b["books"]["Legacy"]["total_usd"], 260.0)
+
+    def test_dividends_and_fees_close_the_gap(self):
+        fills = [self._f(1, "NNN", "buy", 10, 40.0, "2026-06-01")]
+        no = self._board(fills, {"NNN": 40.0}, {"NNN": 10.0}, 100290.0)
+        self.assertEqual(no["status"], "DOES_NOT_RECONCILE")
+        yes = self._board(fills, {"NNN": 40.0}, {"NNN": 10.0}, 100290.0, income=290.0)
+        self.assertEqual(yes["status"], "RECONCILED", yes["problems"])
+        self.assertEqual(yes["account"]["income_usd"], 290.0)
+
+    def test_broker_records_are_read_into_actions(self):
+        import scoreboard as sb
+        from types import SimpleNamespace as NS
+        data = {"forward_splits": [NS(symbol="NNN", new_rate=2.0, old_rate=1.0,
+                                      ex_date="2026-07-01", process_date="2026-07-01")],
+                "reverse_splits": [NS(symbol="ZZZ", new_rate=1.0, old_rate=10.0,
+                                      ex_date="2026-07-02", process_date="2026-07-02")],
+                "name_changes": [NS(old_symbol="MMC", new_symbol="MRSH",
+                                    process_date="2026-07-03")],
+                "stock_mergers": [NS(acquiree_symbol="AAA", acquirer_symbol="BBB",
+                                     acquiree_rate=2.0, acquirer_rate=1.0,
+                                     effective_date="2026-07-04", process_date="2026-07-04")],
+                "cash_mergers": [NS(acquiree_symbol="CCC", rate=60.0,
+                                    effective_date="2026-07-05", process_date="2026-07-05")],
+                "cash_dividends": [NS(symbol="NNN", rate=0.5, ex_date="2026-07-06")],
+                "stock_dividends": [NS(symbol="SDV", rate=0.05, ex_date="2026-07-07")],
+                "spin_offs": [NS(source_symbol="FDX", new_symbol="FDXF", source_rate=1.0,
+                                 new_rate=0.5, ex_date="2026-06-01", process_date="2026-06-01")]}
+        acts = {(a["type"], a["symbol"]): a for a in sb.actions_from_corporate_actions(data)}
+        self.assertEqual(acts[("split", "NNN")]["ratio"], 2.0)
+        self.assertEqual(acts[("split", "ZZZ")]["ratio"], 0.1)
+        self.assertEqual(acts[("rename", "MMC")]["new_symbol"], "MRSH")
+        self.assertEqual(acts[("stock_merger", "AAA")]["ratio"], 0.5)
+        self.assertEqual(acts[("cash_merger", "CCC")]["cash_per_share"], 60.0)
+        self.assertAlmostEqual(acts[("split", "SDV")]["ratio"], 1.05)
+        self.assertEqual(acts[("spin_off", "FDX")]["new_symbol"], "FDXF")
+        self.assertEqual(len(acts), 7, "cash dividends are income, not a lot change")
+        inc = sb.income_from_activities([
+            {"activity_type": "FILL", "net_amount": "999"},
+            {"activity_type": "DIV", "net_amount": "12.50"},
+            {"activity_type": "DIVNRA", "net_amount": "-1.25"},
+            {"activity_type": "FEE", "net_amount": "-0.40"},
+            {"activity_type": "INT", "net_amount": "3.00"},
+            {"activity_type": "MA", "net_amount": "600"},       # cash merger: in the lots
+            {"activity_type": "JNLC", "net_amount": "100000"}])  # the starting deposit
+        self.assertAlmostEqual(inc, 13.85)
+
 
 
 class TestTheRDRunDoesNotRunOutOfFiles(unittest.TestCase):
