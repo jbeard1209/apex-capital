@@ -587,6 +587,88 @@ class TestCITSpecificityGate(unittest.TestCase):
         return spike[0]
 
 
+class TestCITOnlyExoneratesOnTodaysBlock(unittest.TestCase):
+    """`alerts_today` is never cleared, so "fired ORANGE today" was always true.
+
+    Measured on the VM 2026-12-28: 570 entries, 2026-07-13 to 2026-12-24, canary
+    GREEN, yet the CIT memo said buys_blocked=True and exonerated all 22 agents
+    with a zero-pick streak. HR passes every research agent on that flag. The
+    finding "N exonerated, 0 genuine concern" was then filed every session.
+    """
+
+    def _run(self, alerts=(), pause=None, level="GREEN", czc=12, **canary):
+        import cit_director as cd
+        import risk_gate
+        with tempfile.TemporaryDirectory() as d:
+            data = Path(d) / "data"
+            data.mkdir()
+            (Path(d) / "logs").mkdir()
+            memo_path = data / "cit_hr_memo.json"
+            (data / "canary_state.json").write_text(json.dumps(
+                dict(canary, last_level=level, alerts_today=list(alerts))))
+            (data / "risk_manager_report.json").write_text(json.dumps(
+                {"risk_assessment": {"risk_level": "MODERATE"}}))
+            (data / "agent_registry.json").write_text(json.dumps({"agents": [
+                {"class_name": "QuantFactorScreenerAgent", "role": "quant factor",
+                 "status": "active", "consecutive_zero_cycles": czc}]}))
+            if pause is not None:
+                (data / "buy_pause.json").write_text(json.dumps(pause))
+            with unittest.mock.patch.object(cd, "DATA_DIR", data), \
+                    unittest.mock.patch.object(cd, "LOG_DIR", Path(d) / "logs"), \
+                    unittest.mock.patch.object(cd, "CIT_HR_MEMO", memo_path), \
+                    unittest.mock.patch.object(risk_gate, "PAUSE_PATH",
+                                               data / "buy_pause.json"):
+                findings = cd.CITPipelineMonitor().analyze()
+            memo = json.loads(memo_path.read_text())
+        return memo, [f for f in findings if "zero-pick streaks" in f.get("title", "")]
+
+    @staticmethod
+    def _alert(days_ago, level="ORANGE"):
+        return {"level": level, "triggers": [],
+                "time": (datetime.now() - timedelta(days=days_ago)).isoformat()}
+
+    def test_an_old_alert_does_not_exonerate(self):
+        memo, found = self._run([self._alert(4), self._alert(160),
+                                 {"level": "ORANGE"}, {"level": "RED", "time": "junk"}])
+        self.assertFalse(memo["buys_blocked"])
+        self.assertEqual(1, len(memo["genuine_concern"]))
+        self.assertEqual([], memo["exonerated"])
+        self.assertEqual(1, len(found), "a genuine concern must still be filed")
+        self.assertEqual("HIGH", found[0]["severity"])
+
+    def test_an_alert_from_today_still_exonerates(self):
+        memo, found = self._run([self._alert(4), self._alert(0)])
+        self.assertTrue(memo["buys_blocked"])
+        self.assertEqual(1, len(memo["exonerated"]))
+        self.assertEqual([], found, "nobody to act on is not a BUG_FIX proposal")
+
+    def test_a_red_earlier_today_exonerates(self):
+        """The canary's RED branch stamps last_red_time but not alerts_today."""
+        memo, _ = self._run(last_red_time=datetime.now().isoformat())
+        self.assertTrue(memo["buys_blocked"])
+
+    def test_a_buy_pause_in_force_exonerates(self):
+        """The Chairman froze every team but First Eagle on 2026-12-23. Without
+        this, dropping the stale alerts would blame agents for that freeze."""
+        def pause(days):
+            exp = datetime.now(timezone.utc) + timedelta(days=days)
+            return {"active": True, "freeze": True, "source": "chairman_freeze:cli",
+                    "reason": "freeze", "expires_at": exp.isoformat()}
+        memo, found = self._run(pause=pause(30))
+        self.assertTrue(memo["buys_blocked"])
+        self.assertIn("chairman_freeze:cli",
+                      memo["exonerated"][0]["exoneration_reasons"][0])
+        self.assertEqual([], found)
+        memo, _ = self._run(pause=pause(-1))
+        self.assertFalse(memo["buys_blocked"], "an expired pause blocks nothing")
+
+    def test_no_reader_uses_the_raw_list(self):
+        src = (Path(__file__).parent / "cit_director.py").read_text()
+        self.assertEqual(1, src.count('.get("alerts_today"'),
+                         "read it through _canary_alerts_today; the raw list is "
+                         "every alert since July, not today's")
+
+
 class TestCITScannerPrecision(unittest.TestCase):
     """`_audit_files` pattern scanners must not flag known-good code.
 

@@ -456,6 +456,25 @@ def _load_json_safe(path) -> dict:
         return {}
 
 
+def _is_today(stamp) -> bool:
+    """True when an ISO timestamp falls on today's local date. The canary writes
+    naive local time on the same host, so both sides share one clock."""
+    try:
+        t = datetime.fromisoformat(str(stamp))
+    except ValueError:
+        return False
+    return (t.astimezone() if t.tzinfo else t).date() == datetime.now().date()
+
+
+def _canary_alerts_today(canary: dict) -> list:
+    """Today's entries of the canary's `alerts_today`, which is never cleared.
+
+    canary_agent only appends to it: on the VM on 2026-12-28 it held 570 alerts
+    going back to 2026-07-13, so every "fired today" test here was always true.
+    """
+    return [a for a in canary.get("alerts_today") or [] if _is_today(a.get("time"))]
+
+
 def _load_json_list_safe(path) -> list:
     """Load a JSON file expected to be a list, returning [] on any failure."""
     try:
@@ -1050,13 +1069,23 @@ class CITPipelineMonitor:
         # CRO level is nested under risk_assessment
         cro_level    = (risk_rpt.get("risk_assessment") or {}).get("risk_level") or risk_rpt.get("risk_level", "UNKNOWN")
         # Also treat as blocked if canary fired ORANGE/RED at any point today
-        alerts_today = canary.get("alerts_today", [])
-        canary_fired_today = any(a.get("level") in ("ORANGE", "RED") for a in alerts_today)
+        # (RED stamps last_red_time only; it never appends to alerts_today.)
+        canary_fired_today = (
+            any(a.get("level") in ("ORANGE", "RED") for a in _canary_alerts_today(canary))
+            or _is_today(canary.get("last_red_time"))
+        )
+        # A buy pause (emergency board, or a Chairman freeze) blocks approvals
+        # just as surely as the canary does, so agents are not blamed for it.
+        import risk_gate
+        buy_pause = risk_gate.pause_state()
         buys_blocked = (
             canary_level in ("ORANGE", "RED")
             or canary_fired_today
             or cro_level in ("CRITICAL",)
+            or buy_pause is not None
         )
+        pause_note = (f", buy pause={buy_pause.get('source', 'unknown')}"
+                      if buy_pause else "")
 
         assigned_sectors = {
             a.get("sector_name", "").lower()
@@ -1097,7 +1126,8 @@ class CITPipelineMonitor:
 
             if buys_blocked:
                 reason.append(
-                    f"canary={canary_level} (fired ORANGE today={canary_fired_today}), CRO={cro_level} — "
+                    f"canary={canary_level} (fired ORANGE/RED today={canary_fired_today}), "
+                    f"CRO={cro_level}{pause_note} — "
                     f"all capital deployment blocked system-wide; zero trades expected regardless of pick quality"
                 )
             is_research_agent = any(k in role.lower() for k in SECTOR_MAP)
@@ -1119,6 +1149,7 @@ class CITPipelineMonitor:
             "canary_level":    canary_level,
             "cro_level":       cro_level,
             "buys_blocked":    buys_blocked,
+            "buy_pause":       buy_pause,
             "assigned_sectors": sorted(assigned_sectors),
             "streak_agents":   streak_agents,
             "exonerated":      exonerated,
@@ -1134,10 +1165,13 @@ class CITPipelineMonitor:
         with open(CIT_HR_MEMO, "w") as f:
             json.dump(memo, f, indent=2, default=str)
 
-        if streak_agents:
+        # Filed only when someone needs action. With everyone exonerated the memo
+        # above is the whole output; "0 genuine concern" was filed as a BUG_FIX
+        # every session, asking for nothing.
+        if genuine_concern:
             n_exon = len(exonerated)
             n_real = len(genuine_concern)
-            severity = "HIGH" if n_real > 0 else "MEDIUM"
+            severity = "HIGH"
             findings.append({
                 "agent":       self.name,
                 "category":    "BUG_FIX",
@@ -1147,7 +1181,7 @@ class CITPipelineMonitor:
                 "description": (
                     f"{len(streak_agents)} agent(s) have ≥4 consecutive zero-pick cycles. "
                     f"CIT diagnosis: {n_exon} are exonerated (buys blocked system-wide by "
-                    f"canary={canary_level}/CRO={cro_level}, or sector not assigned this cycle). "
+                    f"canary={canary_level}/CRO={cro_level}{pause_note}, or sector not assigned this cycle). "
                     f"{n_real} show genuine underperformance with no mitigating factor. "
                     f"Full context written to data/cit_hr_memo.json for HR to read."
                 ),
@@ -1668,7 +1702,7 @@ class CITThinkTank:
 
         cro_level   = (risk_rpt.get("risk_assessment") or {}).get("risk_level", "UNKNOWN")
         canary_lvl  = canary.get("last_level", "GREEN")
-        alerts_today = canary.get("alerts_today", [])
+        alerts_today = _canary_alerts_today(canary)
         n_agents    = len(registry.get("agents", []))
 
         # ── 1. Regime-adaptive strategy switching ─────────────────────────────
@@ -1676,7 +1710,7 @@ class CITThinkTank:
         # In CRITICAL/HIGH risk periods (which we're in now), momentum names
         # get hit hardest. A regime-aware switcher would rotate to defensive
         # factors (low-beta, high-dividend, quality) automatically.
-        orange_days = sum(1 for a in canary.get("alerts_today", []) if a.get("level") in ("ORANGE","RED"))
+        orange_days = sum(1 for a in alerts_today if a.get("level") in ("ORANGE","RED"))
         if cro_level in ("CRITICAL", "HIGH") or orange_days >= 2:
             findings.append({
                 "agent":       self.name,
