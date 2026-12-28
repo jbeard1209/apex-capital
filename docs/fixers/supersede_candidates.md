@@ -91,3 +91,26 @@ Backup before claim: VM `data/cit_implementation_queue.before-fixer-claim.<UTC s
 The PT-collision row's second half ("PROCESS_IMPROVEMENT unrouted") is not fixed: PT proposals go to
 `rd_pod_pending.json` → `rd_pod_board` → `rd_pod_approved.json`, and no executor reads
 `rd_pod_approved.json`. Whether R&D pod approvals should reach `board_dispatch` is a design call.
+
+## specialist-fixer-run 2026-12-28, records run (read-only checks on the VM, ~14:50-15:55Z; VM at b19f58d)
+
+| Row(s) | Premise | Check | Verdict |
+|---|---|---|---|
+| `loop-sig-b0725b67137e`, `-b62d906d23a8` (ML data watchdog), `-41b3f4a76a2c`, `-38b8a2c066e0` (ML alpha decay monitor) | "Cron job stale on weekday ... no log found" | CORRECTS the earlier "still true, runs nowhere" record, which only looked for each job's own cron line. Both are run by `ml_research_team_leader.py` (cron `0 7 * * *`). Its 12-28 07:00Z log says "6 OK, 0 error(s)" and names both; `data/alpha_decay_report.json` is stamped 07:00Z. The detector no longer lists either job (see `apex_system_cit_agent.py:116`); the rows are 07-29 / 08-01 items still open in `chairman_action_required.json` | false, supersede. Do NOT add cron lines: they would run twice |
+| `loop-sig-6910a9e170de`, `-0f72893682f3` (`ml_research_team_leader`) | no log found | same run and cron line as above | false, supersede (agrees with the 11-26 record) |
+| `loop-sig-b29c358b47eb` (sweep: outputs nobody reads; 8 findings on 12-28) | written every run, read by nobody | each finding checked, table below | 3 false, 4 true, 1 dormant: keep the row |
+| `loop-sig-6e69805f2cff` (isolated agents) | outputs reach no one | `ml_longterm_data_watchdog`, `ml_longterm_drift_monitor`: no reader, no cron line, outputs last written Jul 30 | true; schedule or retire is Jack's call |
+| `loop-sig-78b3962c4a8b` (output never produced) | `ml_feature_drift_monitor` never writes its report | every run logs "recent: 884 rows, historical: 0 rows" and skips | true; choosing the baseline window is a decision, see PR #137 |
+
+Findings inside `loop-sig-b29c358b47eb`:
+
+| Finding | Check | Verdict |
+|---|---|---|
+| `internal_audit_agent -> zzpill_queue.json` | a poison pill written under a temp directory (`internal_audit_agent.py:340`), never in `data/` | false |
+| `cit_director -> watchdog_escalated_tasks.json` | `CITWatchdog` reads it back next run to avoid escalating a task twice | false: its own memory |
+| `fe_pipeline -> fe_research_nominations.json` | "written every run" is wrong. Only `run_pipeline_v2` writes it and nothing calls that; cron runs `run_pipeline`. The file does not exist on the VM. If v2 is ever revived, note that `fe_research_orchestrator` builds `fe_research_queue.json` and never reads the nominations file | false as stated: dead code, revive or delete |
+| `edgar_transcript_agent -> edgar_tone_signals.json`, `ml_pod_board -> ml_pod_approved.json`, `short_interest_monitor -> short_interest_alerts.json`, `tech_short_pod -> tech_short_candidates.json` | written on the VM, no other module names them | true; who should act on each is a design call |
+| `dynamic_position_sizer -> position_sizes.json` | file absent on the VM | dormant; sizing is Jack's call |
+
+A blanket "the module reads its own file, so it is fine" rule in `agent_sweep.py` would be wrong:
+`short_interest_monitor` re-reads its alerts only to append to them, and that finding is real.
