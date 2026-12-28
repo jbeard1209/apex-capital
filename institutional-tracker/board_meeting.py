@@ -2786,11 +2786,29 @@ def _vote_batch(proposals: list) -> "tuple[list, int]":
     return uniq[:BOARD_VOTE_BATCH], held
 
 
+BOARD_VOTE_HISTORY_PATH = "data/board_vote_history.json"
+BOARD_VOTE_HISTORY_KEEP = 400
+
+
 def _write_vote_status(status: dict) -> None:
     try:
         aj.write(BOARD_VOTE_STATUS_PATH, status)
     except Exception as _e:   # status is advisory; never fail a meeting on it
         logger.warning(f"  could not write {BOARD_VOTE_STATUS_PATH}: {_e}")
+    # M07 audit 2026-12-28: the status file is overwritten each meeting and the
+    # VM keeps only ~4 board logs, so "the last 10 meetings voted N" could not be
+    # answered. Append one compact row per meeting (bounded).
+    try:
+        keys = ("session", "started_at", "finished_at", "ok", "stage", "pending",
+                "deferred", "voted", "approved", "rejected", "held_for_next_meeting",
+                "fatal_error")
+        row = {k: status.get(k) for k in keys}
+        row["n_row_errors"] = len(status.get("row_errors") or [])
+        with aj.update(BOARD_VOTE_HISTORY_PATH, default=[], expect=list) as hist:
+            hist.append(row)
+            del hist[:-BOARD_VOTE_HISTORY_KEEP]
+    except Exception as _e:
+        logger.warning(f"  could not append {BOARD_VOTE_HISTORY_PATH}: {_e}")
 
 
 def _run_cit_proposal_vote(proposals: list) -> dict:
