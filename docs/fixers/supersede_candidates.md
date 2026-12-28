@@ -91,3 +91,12 @@ Backup before claim: VM `data/cit_implementation_queue.before-fixer-claim.<UTC s
 The PT-collision row's second half ("PROCESS_IMPROVEMENT unrouted") is not fixed: PT proposals go to
 `rd_pod_pending.json` → `rd_pod_board` → `rd_pod_approved.json`, and no executor reads
 `rd_pod_approved.json`. Whether R&D pod approvals should reach `board_dispatch` is a design call.
+
+## specialist-fixer-run 2026-12-28 (read-only checks on the VM, ~12:00-12:30Z; VM at b19f58d)
+
+| Row(s) | Premise | Check | Verdict |
+|---|---|---|---|
+| `loop-sig-2679ff76d834` (Sweep: 13 inputs nobody produces) | 13 agent inputs have no producer | Old and patched `agent_sweep.collect(probe=False)` run side by side on the VM: 13 vs 8. False: `deploy_stamp.json` (repo root), `synthesis_memo.json` (23 ticker folders), `_meta.json` (tail of a built name), `index.json` and `sync_status.json` (fetched over the network). True: 4 dead names in `cit_director.py`, 4 in `dynamic_position_sizer.py` | 5 false alarms and the 4 `cit_director` names fixed on `claude/fixer-wiring-20261228-inputs`. The row stays open for the 4 below |
+| same row, `dynamic_position_sizer` (`cro_state`, `portfolio_summary`, `positions`, `signals`) | inputs missing | none of the first three exist on the VM, no active crontab line runs it, and no `data/position_siz*` output exists | TRUE, NOT fixed: it is dormant, and wiring it up is a position-sizing decision. Retire or rewire it: Jack's call |
+| `PHM-20261210153002-PROD` … `PHM-20261222153003-PROD` (STALE_CODE) | VM runs stale code | `deploy_stamp.json` b19f58d (12-27 19:38Z) = `origin/main` | false today, supersede |
+| ops disk rows | disk elevated | `df`: 90%, 940M free (84% on 12-27). `data/backups/2026-12-27` and `-28` are 407M and 420M, mostly the 321M `fe_funnel_cache` | TRUE and urgent. Fixed by PR #187 once merged and deployed |

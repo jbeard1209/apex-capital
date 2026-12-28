@@ -9985,6 +9985,71 @@ class TestSweepTaxonomyIsClosed(unittest.TestCase):
         self.assertEqual([], sorted(p.name for p in out.iterdir()),
                          "the probe left files behind in a directory it may only read")
 
+    def _unproduced(self, reads, files=(), stem="reader_agent"):
+        """Subjects the real collect() files for one agent reading `reads`."""
+        import agent_roster
+        import agent_sweep as S
+        base = Path(tempfile.mkdtemp(prefix="sweep_inputs_"))
+        self.addCleanup(shutil.rmtree, base, ignore_errors=True)
+        (base / "data").mkdir()
+        for rel in files:
+            (base / rel).parent.mkdir(parents=True, exist_ok=True)
+            (base / rel).write_text("{}")
+        (base / (stem + ".py")).write_text(
+            "import peer\n" + "".join("x = load(%r)\n" % r for r in reads))
+        (base / "peer.py").write_text("")
+        roster = {"agents": [{"name": stem, "file": stem + ".py",
+                              "file_exists": True, "employment": "employed",
+                              "runs_via": ["cron"]}]}
+        with patch.object(S, "BASE", base), patch.object(S, "DATA", base / "data"), \
+                patch.object(agent_roster, "build", return_value=roster):
+            got = S.collect(probe=False, host="test")
+        return {f["subject"].split(" <- ")[1] for f in got["findings"]
+                if f["kind"] == "AGENT_INPUT_UNPRODUCED"}
+
+    def test_an_input_that_is_on_the_host_is_not_called_never_existed(self):
+        """2026-12-28: the VM sweep filed 13 "never existed on this host" inputs.
+        deploy_stamp.json sat in the repo root, synthesis_memo.json in 30 ticker
+        folders, and "_meta.json" was the tail of model_meta.json. The check
+        looked at data/<name> and nowhere else.
+        """
+        self.assertEqual(set(), self._unproduced(
+            ["deploy_stamp.json", "synthesis_memo.json", "_meta.json"],
+            ["deploy_stamp.json", "data/company_research/NVR/synthesis_memo.json",
+             "data/model_meta.json"]))
+
+    def test_an_input_that_is_nowhere_is_still_reported(self):
+        """The other half: absent, or surviving only in a backup, is a finding."""
+        self.assertEqual({"ghost.json", "old.json", "_tail.json"}, self._unproduced(
+            ["ghost.json", "old.json", "_tail.json"],
+            ["data/backups/2026-12-27/old.json", "data/digest_archive/ghost.json",
+             "data/model_meta.json"]))
+
+    def test_remote_inputs_are_excused_by_name_and_only_for_their_reader(self):
+        import agent_sweep as S
+        for (stem, fname), why in S._REMOTE_INPUTS.items():
+            src = (Path(__file__).parent / (stem + ".py")).read_text()
+            self.assertIn(fname, src, "stale excuse: %s no longer names it" % stem)
+            self.assertTrue(why)
+            self.assertEqual(set(), self._unproduced([fname], stem=stem))
+            self.assertEqual({fname}, self._unproduced([fname]))
+
+    def test_cit_director_names_no_input_that_nothing_writes(self):
+        """Its signals snapshot and three queue names pointed at files no module
+        has ever written, so each was a silent default."""
+        import cit_director
+        import wiring_audit
+        code = wiring_audit._code_only(
+            (Path(__file__).parent / "cit_director.py").read_text())
+        dead = {"latest_signals.json", "research_picks.json",
+                "fe_pod_pending.json", "etf_pod_pending.json"}
+        self.assertEqual(set(), dead & set(wiring_audit.DATA_JSON_RE.findall(code)))
+        # The router's table must agree with where proposals really go.
+        files = cit_director._pod_pending_files()
+        for pod in ("fe", "first eagle", "etf", "macro", "pod3"):
+            self.assertEqual("main", cit_director._effective_pod({"pod": pod}))
+            self.assertEqual("cit_pending_proposals.json", files[pod].name)
+
     def test_the_sandbox_must_not_manufacture_the_failure_it_reports(self):
         """POISON PILL. An agent that HANDLES a denied side effect is healthy.
 
