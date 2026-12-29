@@ -91,3 +91,14 @@ Backup before claim: VM `data/cit_implementation_queue.before-fixer-claim.<UTC s
 The PT-collision row's second half ("PROCESS_IMPROVEMENT unrouted") is not fixed: PT proposals go to
 `rd_pod_pending.json` → `rd_pod_board` → `rd_pod_approved.json`, and no executor reads
 `rd_pod_approved.json`. Whether R&D pod approvals should reach `board_dispatch` is a design call.
+
+## specialist-fixer-run 2026-12-10 afternoon (read-only checks on the VM, ~15:45Z; VM at d8b4986, deployed 2026-11-25)
+
+No code fix this run. Every open group in risk/ops/wiring/fe/research/kalshi already has an open
+fixer PR (#64-#103) or a recorded check. Only new rows were checked.
+
+| Row(s) | Premise | Check | Verdict |
+|---|---|---|---|
+| ops `loop-sig-59899b98d9df`, `-0fd24236addf`, `-084f0ca3f3e9`, `-ff9abac71121`, `-bdd145a69e42` (ML drift monitor log 56-104h old), `loop-sig-c83c20e19a7b` (EDGAR scraper no log), re-filed 2026-12-10 13:30/15:20Z | jobs stale | `apex_system_cit_agent._CRON_LOG_CHECKS` on the VM (md5 73859dd3… = main) no longer checks either label (removed in 33e1f4a); the scheduled `ml_feature_drift_monitor.py` writes `logs/ml_feature_drift.log`, last write 2026-12-10 15:20Z; `edgar_historical_scraper.py` runs Mon 11:00 and wrote `logs/edgar_13f_20261207.log`. The text comes from 9 July/August `apex-sys-cit-*-cron_job_stale_on_we` rows still `awaiting_chairman` in `chairman_action_required.json`, which keep each signature `present` in `problem_lifecycle.json` | false. Same mechanism as PR #101 (which file is authoritative for a Chairman close is Jack's call); supersede once that is settled, or they re-file |
+| ops `loop-sig-f62730f2afd9`, `loop-sig-645a591b2892` (disk 77%/78%) | disk elevated | `df -h /`: 74% of 9.7G, 2.5G free | true but not a code fix (unchanged from 2026-11-24) |
+| wiring `PHM-20261210001155-PROD` | VM stale | deploy_stamp d8b4986 (2026-11-25); main 1c63cf8 | true, deploy lag (Jack's call); duplicate that PR #103 stops once deployed |
