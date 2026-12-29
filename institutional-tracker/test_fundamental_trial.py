@@ -569,5 +569,68 @@ class TestHandBuiltValueTravels(unittest.TestCase):
         self.assertEqual(t["model_value_per_share"], 298.0)
 
 
+class TestCautiousValueShown(unittest.TestCase):
+    """2026-12-27: the automatic value grows owner cash at up to 8% a year at a
+    9% discount rate; ADBE showed $391 against a $276 hand-built case. A
+    backtest (audit/fe-model-settings) found no ranking gain from cautious
+    settings, so the ranking stays; every write-up now ALSO shows the value at
+    growth capped at 4%, 10% discount, 2% long-run, so nobody quotes the
+    generous figure as the value."""
+
+    def test_cautious_value_is_computed_and_lower(self):
+        today = date(2026, 12, 23)
+        days = [(today - timedelta(days=i)).isoformat() for i in range(1, 8)]
+        c, m, _ = ft.evaluate("PG", facts_fn=lambda t: make_facts(),
+                              closes_fn=closes_stub({"PG": {d: 10.0 for d in days}}),
+                              today=today, splits_fn=lambda t: {})
+        f = {x.label: x.value for x in m.facts}
+        g = max(0.0, min(f["Revenue growth, 3-yr CAGR"], ft.CAUTIOUS_GROWTH_CAP))
+        want = (ft._dcf_equity(f["Owner cash flow (base)"], g, ft.CAUTIOUS_DISCOUNT,
+                               ft.CAUTIOUS_TERMINAL)
+                + f["Equity value"] - f["Enterprise value (DCF)"]) / (f["Equity value"] / f["Value per share"])
+        self.assertAlmostEqual(c["cautious_value_per_share"], want, places=6)
+        self.assertLessEqual(c["cautious_value_per_share"], c["value_per_share"])
+        self.assertEqual(c["n_untraced"], 0)
+        self.assertTrue(any("Cautious value" in n for n in m.notes))
+
+    def test_proposal_carries_it(self):
+        src = open(ft.__file__).read()
+        self.assertIn('"cautious_value_per_share": c.get("cautious_value_per_share")', src)
+
+
+class TestThesisMustHoldOnEntry(unittest.TestCase):
+    """B18 (2026-12-27): ADBE's write-up said BUY while its own "Shares
+    outstanding > 386M" kill criterion already fired (SEC count 389.2M), so
+    fe_executor --exits would sell on its first check after the buy. A thesis
+    whose sell trigger is already hit, or whose hand-built value is below the
+    price, is not a BUY."""
+
+    def _run(self, kc, mv=None):
+        th = {"date": "2026-12-27", "written_by": "x", "why_market_wrong": "w" * 210,
+              "evidence": "e", "what_proves_it_wrong": "p", "kill_criteria": kc}
+        if mv is not None:
+            th["model_value_per_share"] = mv
+        c = {"ticker": "ADBE", "sector": "fe_other", "price": 209.3, "upside": 0.87,
+             "metrics": {"Shares outstanding": 389.2e6}}
+        m = ft.Model(value_per_share=391.5)
+        with mock.patch.object(ft, "factset_confirm", return_value={"status": "CONTRARIAN"}), \
+             mock.patch.object(ft, "thesis_for", return_value=(th, "")):
+            ft.finalize([(c, m, None)], [], date(2026, 12, 27), {})
+        return c, m
+
+    def test_kill_already_hit_is_not_a_buy(self):
+        c, m = self._run([{"metric": "Shares outstanding", "op": ">", "value": 386e6, "why": "y"}])
+        self.assertEqual(c["verdict"], "PASS")
+        self.assertTrue(any("already" in n for n in m.notes))
+
+    def test_hand_built_value_below_price_is_not_a_buy(self):
+        c, m = self._run([{"metric": "Shares outstanding", "op": ">", "value": 400e6, "why": "y"}], mv=180.0)
+        self.assertEqual(c["verdict"], "PASS")
+
+    def test_intact_thesis_stays_a_buy(self):
+        c, m = self._run([{"metric": "Shares outstanding", "op": ">", "value": 389.5e6, "why": "y"}], mv=276.0)
+        self.assertEqual(c["verdict"], "BUY")
+
+
 if __name__ == "__main__":
     unittest.main()
