@@ -15408,6 +15408,7 @@ class TestCoherenceLaws(unittest.TestCase):
         try:
             cl._scheduled_pipeline_runs_today = lambda now: 0
             with patch.object(cl, "_this_host", lambda: "mac"), \
+                 patch.object(cl, "_crontab_pipeline_lines", lambda: []), \
                  patch.object(cl, "_designated_pipeline_host", lambda: "apexcapitalc"):
                 r = cl.law_runs_match_schedule()
             self.assertEqual(r.verdict, cl.CANNOT_TELL, r.detail)
@@ -15434,6 +15435,32 @@ class TestCoherenceLaws(unittest.TestCase):
             self.assertEqual(r.verdict, cl.VIOLATED, r.detail)
         finally:
             cl._scheduled_pipeline_runs_today = real
+
+    def test_the_schedule_tests_do_not_read_this_hosts_crontab(self):
+        """Green on the Mac, red on the VM (nightly slow gate, 2026-12-29).
+
+        When the law learned to tell a weekend from an empty crontab, it began
+        reading `crontab -l` a second time. The two "schedules nothing" tests
+        faked only the run count, so on the VM the real main.py lines leaked in.
+        Run them here under a crontab like the VM's, so any host catches it.
+        """
+        import subprocess
+        busy = subprocess.CompletedProcess(
+            ["crontab", "-l"], 0,
+            stdout="45 13 * * 1-5 cd /x && python3 main.py >> logs/cron.log\n",
+            stderr="")
+        real_run = subprocess.run
+
+        def fake_run(cmd, *a, **k):
+            if list(cmd)[:1] == ["crontab"]:
+                return busy
+            return real_run(cmd, *a, **k)
+
+        with patch("subprocess.run", fake_run):
+            self.assertEqual(len(self._law_sources()._crontab_pipeline_lines()), 1,
+                             "the fake crontab is not being read, so this test proves nothing")
+            self.test_a_host_that_schedules_no_pipeline_is_not_blamed_on_main_py()
+            self.test_the_designated_host_scheduling_zero_runs_is_a_violation()
 
     def test_a_weekend_is_not_an_unscheduled_pipeline(self):
         """Digest 2026-12-26 (a Saturday): "its crontab schedules main.py ZERO
