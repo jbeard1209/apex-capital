@@ -763,12 +763,17 @@ def drop_incoherent(rows, markets=None):
     universe = _ladder_rows_from_markets(markets) if markets is not None else rows
     ladders = cl._ladders(universe)
 
-    bad_events, checked_events = set(), set()
-    for (ev, direction), rungs in ladders.items():
+    # `rungs_of` answers per TICKER for events holding several subjects: one
+    # player's clean ladder says nothing about another player's lone rung.
+    bad_events, checked_events, split_events, rungs_of = set(), set(), set(), {}
+    for (ev, direction, subject), rungs in ladders.items():
         _o, _a, _b, hit, pairs = cl._ladder_fault(rungs, direction)
         if not pairs:
             continue          # one-sided: not checked, so not a pass either
         checked_events.add(ev)
+        if subject:
+            split_events.add(ev)
+            rungs_of.update({r.get("ticker"): len(rungs) for r in rungs.values()})
         if hit is not None:
             bad_events.add(ev)
 
@@ -780,9 +785,12 @@ def drop_incoherent(rows, markets=None):
                 r, coherence="VIOLATED",
                 dropped_reason="a nested pair on this event quotes ask(wide) below "
                                "bid(narrow) — no set of probabilities produces it"))
-        elif ev in checked_events:
-            dropped_from = len(ladders.get((ev, "above"), {})) or \
-                len(ladders.get((ev, "below"), {}))
+        elif ev in split_events and r.get("ticker") in rungs_of:
+            kept.append(dict(r, coherence="HOLDS",
+                             rungs_checked=rungs_of[r.get("ticker")]))
+        elif ev in checked_events and ev not in split_events:
+            dropped_from = len(ladders.get((ev, "above", ""), {})) or \
+                len(ladders.get((ev, "below", ""), {}))
             kept.append(dict(r, coherence="HOLDS", rungs_checked=dropped_from))
         else:
             # Not a pass. Nobody could place this event on the number line —
