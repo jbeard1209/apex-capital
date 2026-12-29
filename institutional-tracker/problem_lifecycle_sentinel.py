@@ -409,6 +409,30 @@ def _is_open(status: str) -> bool:
     return not _is_resolved(status) and not _is_wont_fix(status)
 
 
+def effective_statuses(items: list) -> list:
+    """Each row's status, except that a CLOSED proposal closes its older copies.
+
+    The implementation queue appends a new row when a proposal recurs, and
+    board_dispatch closes only the latest row of a proposal_id. Read row by row,
+    the older copies still say `queued`: on the VM (2026-12-29) nine of them held
+    four problems OPEN, 200+ days "stale", though every latest copy had been
+    superseded on 11-19. An entry stuck OPEN also cannot register a recurrence.
+
+    The older copy takes the latest status rather than being skipped: its title
+    may differ, and a signature that leaves the scan reads as a SILENT_DROP.
+    One direction only: an older closed copy of a reopened proposal stays closed.
+    Rows without a proposal_id keep their own status.
+    """
+    latest = {r["proposal_id"]: _status_of(r) for r in items
+              if isinstance(r, dict) and r.get("proposal_id")}
+    out = []
+    for r in items:
+        st = _status_of(r) if isinstance(r, dict) else ""
+        last = latest.get(r.get("proposal_id"), st) if isinstance(r, dict) else st
+        out.append(last if _is_open(st) and not _is_open(last) else st)
+    return out
+
+
 # ---------------------------------------------------------------------------
 # Scan the live queues into a signature -> aggregate snapshot.
 # ---------------------------------------------------------------------------
@@ -518,10 +542,10 @@ def outcome_ledgers():
 def _scan() -> dict:
     snap: dict = {}
     for path, kind in scanned_queues():
-        for item in _load(path, []):
+        items = _load(path, [])
+        for item, st in zip(items, effective_statuses(items)):
             if not isinstance(item, dict):
                 continue
-            st = _status_of(item)
             title = item.get("title") or item.get("description") or "(untitled)"
             subj = derived_subject(item)
             _register(snap, view_aware_signature(item, kind), kind, title, st,
@@ -931,10 +955,10 @@ def flag_stale_in_place(sig: str, h: dict, now: str) -> int:
         if not isinstance(items, list):
             continue
         touched = False
-        for it in items:
+        for it, st in zip(items, effective_statuses(items)):
             if not isinstance(it, dict) or signature(it, kind) != sig:
                 continue
-            if not _is_open(_status_of(it)):
+            if not _is_open(st):
                 continue
             # first_flagged is written once: it is when the SLA was breached,
             # not when the sentinel last looked at it.

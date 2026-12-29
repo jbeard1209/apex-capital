@@ -91,3 +91,14 @@ Backup before claim: VM `data/cit_implementation_queue.before-fixer-claim.<UTC s
 The PT-collision row's second half ("PROCESS_IMPROVEMENT unrouted") is not fixed: PT proposals go to
 `rd_pod_pending.json` → `rd_pod_board` → `rd_pod_approved.json`, and no executor reads
 `rd_pod_approved.json`. Whether R&D pod approvals should reach `board_dispatch` is a design call.
+
+## specialist-fixer-run 2026-12-29 (read-only checks on the VM, 08:44Z queue copy; VM at c45444d = origin/main)
+
+| Row(s) | Premise | Check | Verdict |
+|---|---|---|---|
+| 9 `queued` rows with no `owner_area`: `CIT-2026-1448`, `LT-015346-fi_never_run`, 4 `LT-*-zero_picks`, 3 `LO-*-zero_picks_anomaly` | open and unrouted | each is an older copy of a `proposal_id` whose latest row was superseded 2026-11-19 | not open work; nothing to supersede. `problem_lifecycle_sentinel` read them as open: fixed on this branch |
+| `PHM-*-PROD` STALE_CODE rows | VM runs old code | `deploy_stamp.json` sha c45444d, deployed 2026-12-29T06:50Z, equals origin/main | false today, supersede |
+
+No VM queue row was changed by this run. The fix closes the four signatures
+(`sig-04d42c780a5b`, `sig-4072ac0e598b`, `sig-84c3b477c788`, `sig-e358f3d29738`)
+in `problem_lifecycle.json` on the first sentinel run after a deploy.
