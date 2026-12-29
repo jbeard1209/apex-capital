@@ -91,3 +91,32 @@ Backup before claim: VM `data/cit_implementation_queue.before-fixer-claim.<UTC s
 The PT-collision row's second half ("PROCESS_IMPROVEMENT unrouted") is not fixed: PT proposals go to
 `rd_pod_pending.json` → `rd_pod_board` → `rd_pod_approved.json`, and no executor reads
 `rd_pod_approved.json`. Whether R&D pod approvals should reach `board_dispatch` is a design call.
+
+## specialist-fixer-run 2026-12-23 (read-only checks on the VM, ~02:45Z; VM at bc2180f, deployed 2026-12-23T01:59Z)
+
+Every open group in risk/ops/wiring/fe/research/kalshi already has an open fixer PR or a recorded
+check (latest: PR #109, opened 01:03Z today). One premise changed since then: the VM was deployed.
+
+| Row(s) | Premise | Check | Verdict |
+|---|---|---|---|
+| 20x `PHM-*-PROD` "[PROD] STALE_CODE: Deploy drift pod health": queued `PHM-20261210001155`, `-20261210153002`, `-20261211153002`, `-20261213221320`, `-20261214153002`, `-20261215153002`, `-20261216153003`, `-20261217153002`, `-20261218153002`, `-20261221153003`, `-20261222153003`; pr_open `PHM-20261124190050` and the 8 weekday rows 11-30..12-09 | VM runs stale code | VM `deploy_stamp.json` sha bc2180f, deployed 2026-12-23T01:59:28Z; `git ls-remote ... HEAD` from the VM = bc2180fc3acb; md5 of `pod_health_monitor.py`, `missed_winners_agent.py`, `alpaca_trader.py`, `main.py` identical Mac vs VM; `sync_drift_check --no-alert` IN_SYNC 02:45Z. The detector fires only when the sha differs AND the stamp is >3 days old, so it is false today | false (resolved by the deploy), supersede all 20 |
+
+The drift recurs whenever main moves and the VM is not deployed for 3 days. PR #103 (dedup of
+re-filed PHM findings) is still unmerged, so a recurrence will again file one row per weekday.
+
+## specialist-fixer-run 2026-12-23 ~05:45Z (read-only checks on the VM; stamp bc2180f)
+
+No code fix and nothing claimed. No row was filed after `LT-180358-loss_no_attribution` (12-22 18:04).
+Every open row in the six areas was matched by id against the open fixer PRs and this file; besides the
+`loss_no_attribution` and `pregenerate_lessons` copies already covered as groups, two had no record:
+
+| Row | Premise | Check | Verdict |
+|---|---|---|---|
+| wiring `loop-sig-560f1c2f7a96` ("[PROD] STALE_CODE: Deploy drift pod health") | VM runs stale code | md5 of `main.py`, `alpaca_trader.py`, `board_dispatch.py`, `pod_health_monitor.py` on the VM = `origin/main` at bc5d3e2; `problem_lifecycle.json`: RESOLVED, present=false | false, supersede (twin of the PHM rows above; PR #103 stops the re-filing) |
+| wiring `loop-sig-679b56a79446` (`pregenerate_lessons.py` orphan) | orphan file runs on the VM | file absent on the VM, 0 crontab lines; `problem_lifecycle.json`: RESOLVED, present=false, last seen 2026-11-19 | false, supersede (twin of the 27 `LT-*-wiring_contract_violation` rows) |
+
+Disk (`loop-sig-52f253043d5e`, `-f62730f2afd9`, `-645a591b2892`): 76% of 9.7G, 2.3G free, up from 74% on
+12-14. Still not a code fix.
+
+Merge state on GitHub at 05:45Z: 10 open fixer PRs conflict with main (#64 #66 #67 #68 #74 #75 #76 #81 #92
+#96), and so does #109. They need a rebase before they can be merged.
