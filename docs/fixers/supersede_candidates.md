@@ -114,3 +114,19 @@ Findings inside `loop-sig-b29c358b47eb`:
 
 A blanket "the module reads its own file, so it is fine" rule in `agent_sweep.py` would be wrong:
 `short_interest_monitor` re-reads its alerts only to append to them, and that finding is real.
+
+## specialist-fixer-run 2026-12-29, evening (read-only checks on the VM, ~20:44-20:55Z; VM at de104a1 = origin/main)
+
+No code fix and nothing claimed: every open row in the six areas matches an open fixer PR or a recorded check.
+Only the checks that are new or changed are listed.
+
+| Row(s) | Premise | Check | Verdict |
+|---|---|---|---|
+| `loop-sig-2945be2b1d8e` (zero picks) | research produces no picks | earlier record said "confirm before superseding". `manager_decisions.json` 20:18Z: 63 decisions, 49 of them new-buy candidates (all rejected); `research_team_report.json` 19:20Z: 66 recommendations; lifecycle RESOLVED, present=false | false, supersede |
+| `loop-sig-65007fa6e312`, `loop-sig-f51982771719`, `COUNCIL-HR-etf_picks-20261123120002` (ETF pod output) | ETF pod has 0 picks | `pod_health_20261229.log` 15:30Z: "[ETF] OK, 3 picks, 7h old, 0 errors". `sig-f51982771719` still reads OPEN, present=true although the detector is clear | false today, supersede |
+| `loop-sig-084f0ca3f3e9`, `loop-sig-0fd24236addf` (ML drift monitor log), queued again 16:13Z today | job stale | `logs/ml_feature_drift.log` written 20:19Z today | false, supersede. Same re-run loop as before; stops when PR #86 is merged and deployed |
+| 11x `PHM-*-PROD` and `loop-sig-560f1c2f7a96` (deploy drift) | VM runs old code | `deploy_stamp.json` sha de104a1, deployed 14:54Z today, equals origin/main | false today, supersede |
+| disk rows | disk filling up | `df -h /` 20:45Z: 87% used, 1.3G free (91% at 17:46Z) | still true; fix is PR #187, waiting for merge and deploy |
+
+Not a queue row, checked and not a defect: the Manager logs `Unknown source_agent 'agent <name>_cos' ... defaulting to
+pod1_rd` for research picks. `_resolve_pod_id` does not know those names, but pod1_rd is the right pod for them, so it is log noise.
