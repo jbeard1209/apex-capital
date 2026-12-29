@@ -91,3 +91,23 @@ Backup before claim: VM `data/cit_implementation_queue.before-fixer-claim.<UTC s
 The PT-collision row's second half ("PROCESS_IMPROVEMENT unrouted") is not fixed: PT proposals go to
 `rd_pod_pending.json` → `rd_pod_board` → `rd_pod_approved.json`, and no executor reads
 `rd_pod_approved.json`. Whether R&D pod approvals should reach `board_dispatch` is a design call.
+
+## specialist-fixer-run 2026-12-28 (read-only checks on the VM, ~05:45-06:45Z; VM at b19f58d = origin/main)
+
+Only rows with no earlier record or PR. Nothing here was superseded; that still needs a `board_dispatch.supersede` run.
+
+| Row(s) | Premise | Check | Verdict |
+|---|---|---|---|
+| `loop-sig-4fdba04d6b1d`, `loop-sig-481223f56aa2` (FE pipeline log 97h/121h stale) | FE pipeline not logging | `logs/fe_20261228.log` exists on the VM; same refiling cause as PRs #74/#86 | false, supersede |
+| `loop-sig-779a494d931b` (Mac/VM sync check stopped) | sync check dead | `sync_watchdog_report.json` checked 04:55Z: FRESH, published 2.6h earlier. It fires when the Mac is off | false today, supersede |
+| 9x `PHM-*-PROD` (deploy drift) | VM behind main | `deploy_stamp.json` sha b19f58d = origin/main | false, supersede (class also recorded in PR #187) |
+| `loop-sig-28f3502e61e5`, `loop-sig-966c67cd4118` (SPY/QQQ index gap) | market event | not a code defect | close |
+| `loop-sig-65007fa6e312` (ETF output OKR), `loop-sig-2945be2b1d8e` (zero picks, 36 agents) | zero picks | lifecycle sentinel shows both RESOLVED; not re-measured beyond that | likely false, confirm before superseding |
+
+Fixed this run: `loop-sig-8a1cad8e9084` (research, "N exonerated, 0 genuine concern"), branch
+`claude/fixer-research-20261228`. `canary_state.json::alerts_today` is append-only (570 entries since 2026-07-13),
+so CIT read "fired ORANGE today" as true every day and exonerated every zero-pick agent.
+
+Seen, not fixed (HR consequences, so Jack's call): `hr_agent.py` writes `action_required` rows keyed `agent`, while
+`chief_of_staff_agent.py`'s weekly HR coordination looks for `agent_name`/`class_name`/`name`. No HR flag reaches it
+from that list. Repairing it would add escalation pressure on agents.
