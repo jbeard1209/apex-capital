@@ -32,6 +32,7 @@
 # =============================================================================
 
 import argparse
+import hashlib
 import json
 import logging
 import os
@@ -114,9 +115,12 @@ def _ml_gate_enforcing() -> bool:
 
 def _finding(rule: str, severity: str, title: str,
              observation: str, why: str, suggestion: str,
-             agent: str = "LogicTeam") -> dict:
+             agent: str = "LogicTeam", subject: str = "") -> dict:
+    """`subject` says WHICH violation this is, for a rule that can report
+    several different ones in a run; it becomes part of the board id."""
     return {
         "rule":       rule,
+        "subject":    subject,
         "agent":      agent,
         "severity":   severity,
         "title":      title,
@@ -1081,6 +1085,7 @@ class WiringContractLogicAgent:
                 suggestion=("Fix the producer/consumer mismatch, then add a TestWiringContracts "
                             "case so it can't regress. Run `python3 wiring_audit.py` for full detail."),
                 agent=self.name,
+                subject=problem,
             ))
         return findings
 
@@ -1327,6 +1332,22 @@ def _dedup_norm(text: str) -> str:
     return re.sub(r"\d+", "#", text or "")
 
 
+def _board_id(f: dict) -> str:
+    """LT-{rule}, plus a short hash of the subject when the finding has one.
+
+    Every wiring_audit problem shares one rule, so LT-{rule} alone gave them
+    all one id: once the board approved one, filter_standing retired every
+    different one as already approved. Free-standing numbers (ages, counts)
+    and word order (set reprs) are ignored, so a re-sighting keeps its id."""
+    base = f"LT-{f['rule']}"
+    subject = f.get("subject") or ""
+    if not subject:
+        return base
+    text = re.sub(r"(?<![\w.])\d+(?:\.\d+)?", "#", subject)
+    words = " ".join(sorted(re.findall(r"[\w.#-]+", text)))
+    return f"{base}-{hashlib.sha1(words.encode()).hexdigest()[:8]}"
+
+
 def _submit_board_proposals(findings: list) -> int:
     serious = [f for f in findings if f.get("severity") in ("HIGH","CRITICAL")]
     if not serious:
@@ -1339,7 +1360,7 @@ def _submit_board_proposals(findings: list) -> int:
             # f"LT-{HHMMSS}-{rule}" gave every run a new id, so
             # board_dispatch.filter_standing never saw a re-sighting and the
             # board queued the same finding again each run (135 LT rows).
-            "id":           f"LT-{f['rule']}",
+            "id":           _board_id(f),
             "source":       f"Logic Team / {f.get('agent','?')}",
             "category":     "IMPROVEMENT",
             "severity":     f["severity"],

@@ -72,6 +72,25 @@ negative equity, consistent. Fix: in `_fetch_edgar_fundamentals`, fill missing `
 LiabilitiesAndStockholdersEquity minus StockholdersEquity(IncludingNCI). Row is `claimed` on the VM
 (backup `data/cit_implementation_queue.before-fixer-claim.*.json`); release it or let the 3-day expiry return it.
 
+## specialist-fixer-run 2026-12-23 (read-only checks on the VM, ~14:45-15:00Z; VM at 7f1b0d4, deployed 11:05Z)
+
+Nothing claimed: every open group already has an open fixer PR or a recorded check. Rows new since the
+05:45Z run, plus the ones whose premise could have moved with today's deploy:
+
+| Row(s) | Premise | Check | Verdict |
+|---|---|---|---|
+| ops `loop-sig-4fdba04d6b1d`, `loop-sig-481223f56aa2` | FE pipeline log 97h / 121h old, limit 36h | `fe_pipeline.py` is scheduled weekdays 15:00Z; `logs/fe_20261222.log` written 12-22 15:15Z; the detector's limit is now 73h. The text comes from Jul-Sep rows still `awaiting_chairman` in `chairman_action_required.json` whose inbox mirrors are `resolved_upstream` | false, supersede |
+| fe `loop-sig-f590f52eb1a1` | EDGAR cache: 281 of 1095 files stale | 901 files today, 38 older than 30 days. Its source row's mirror is `escalated_to_board`: not touched | numbers false; PR #108 covers the re-filing |
+| ml `loop-sig-59899b98d9df`, `loop-sig-c83c20e19a7b` | drift job / 13F job not running | `ml_feature_drift.log` written 14:40Z today; `edgar_13f_20261221.log` exists | false (re-filed copies), supersede |
+| `PHM-*-PROD` STALE_CODE | VM runs stale code | `sync_drift_check --no-alert`: IN_SYNC | false, supersede |
+| wiring `LT-000034-wiring_contract_violation` (`pregenerate_lessons.py`) | orphan file runs on the VM | file absent | false, supersede |
+| risk `LT-loss_no_attribution` | no current loss attribution | TRUE. One row, `times_reseen` 1, so the stable id from PR #112 works. Writing the attribution is a board/Chairman judgment | not a fixer row |
+| ops disk rows | disk elevated | 78% of 9.7G, 2.1G free (76% at 05:45Z) | true, not a code fix |
+
+Found while checking the wiring group, not a queue row: the stable id `LT-{rule}` gave every
+`wiring_audit` problem the same id, so one approved violation would retire every different one unvoted.
+Fixed in the PR that adds this section (`logic_team._board_id`).
+
 ## specialist-fixer-run 2026-11-24 (read-only checks on the VM, ~18:50-19:20Z; VM at f818ede, deployed 2026-11-20)
 
 | Row(s) | Premise | Check | Verdict |
