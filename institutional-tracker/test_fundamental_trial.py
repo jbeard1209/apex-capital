@@ -569,6 +569,50 @@ class TestHandBuiltValueTravels(unittest.TestCase):
         self.assertEqual(t["model_value_per_share"], 298.0)
 
 
+class TestStaleBuyIsWithdrawn(unittest.TestCase):
+    """B19 (2026-12-29): the Dec 27 ADBE BUY stayed awaiting_jack after the
+    Dec 29 rerun said PASS ("already broken on entry"): record() only added
+    BUYs, never took one back, so Jack could approve a case the code itself
+    no longer backs. A later non-BUY call withdraws older open proposals."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        d = Path(self.tmp.name)
+        self.p = [mock.patch.object(ft, "CALLS_PATH", d / "calls.json"),
+                  mock.patch.object(ft, "PROPOSALS_PATH", d / "props.json")]
+        for x in self.p:
+            x.start()
+        ft.PROPOSALS_PATH.write_text(json.dumps([
+            {"ticker": "ADBE", "date": "2026-12-27", "status": "awaiting_jack"},
+            {"ticker": "ADBE", "date": "2026-12-20", "status": "approved"},
+            {"ticker": "DECK", "date": "2026-12-27", "status": "awaiting_jack"}]))
+
+    def tearDown(self):
+        for x in self.p:
+            x.stop()
+        self.tmp.cleanup()
+
+    def _rec(self, verdict, notes=()):
+        c = {"ticker": "ADBE", "date": "2026-12-29", "verdict": verdict, "price": 205.0,
+             "sector": "fe_other", "value_per_share": 391.0, "upside": 0.9}
+        ft.record([(c, ft.Model(notes=list(notes)), None)])
+        return {(r["ticker"], r["date"]): r for r in json.loads(ft.PROPOSALS_PATH.read_text())}
+
+    def test_pass_withdraws_the_open_buy_only(self):
+        p = self._rec("PASS", ["Thesis already broken on entry: x"])
+        self.assertEqual(p[("ADBE", "2026-12-27")]["status"], "withdrawn")
+        self.assertIn("PASS", p[("ADBE", "2026-12-27")]["withdrawn_why"])
+        self.assertIn("already broken", p[("ADBE", "2026-12-27")]["withdrawn_why"])
+        self.assertEqual(p[("ADBE", "2026-12-20")]["status"], "approved")   # Jack's, untouched
+        self.assertEqual(p[("DECK", "2026-12-27")]["status"], "awaiting_jack")
+
+    def test_a_new_buy_supersedes_the_older_one(self):
+        with mock.patch.object(ft, "board_checks", return_value=[]):
+            p = self._rec("BUY")
+        self.assertEqual(p[("ADBE", "2026-12-27")]["status"], "superseded")
+        self.assertEqual(p[("ADBE", "2026-12-29")]["status"], "awaiting_jack")
+
+
 class TestCautiousValueShown(unittest.TestCase):
     """2026-12-27: the automatic value grows owner cash at up to 8% a year at a
     9% discount rate; ADBE showed $391 against a $276 hand-built case. A

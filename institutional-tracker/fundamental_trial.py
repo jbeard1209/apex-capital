@@ -1181,6 +1181,22 @@ def record(batch: list[tuple[dict, Model, Optional[Fact]]]) -> None:
         props = [x for x in props if not (x.get("ticker") == c["ticker"]
                                           and x.get("date") == c["date"]
                                           and x.get("status") == "awaiting_jack")]
+        # B19 (2026-12-29): a later call takes back an older open case. The
+        # Dec 27 ADBE BUY stayed awaiting_jack after the Dec 29 rerun said PASS,
+        # so Jack could approve a case the code no longer backs. Only open
+        # (awaiting_jack) cases change; anything Jack already decided is his.
+        for x in props:
+            if (x.get("ticker") == c["ticker"] and x.get("status") == "awaiting_jack"
+                    and str(x.get("date", "")) < c["date"]):
+                if c["verdict"] == "BUY":
+                    x.update(status="superseded", superseded_by=c["date"])
+                else:
+                    why = next((n for n in m.notes if n.startswith(
+                        ("Thesis already broken", "Hand-built value", "FactSet stage",
+                         "Screen said BUY"))), "")
+                    x.update(status="withdrawn", withdrawn_on=c["date"],
+                             withdrawn_why=f"{c['date']} rerun: {c['verdict']} "
+                                           f"({c.get('status', '')}) {why}".strip())
         if c["verdict"] == "BUY":
             checks = board_checks(c)
             # team stamps the source so a later executor can tag the order:
