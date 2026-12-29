@@ -29,7 +29,7 @@ Freshness/json findings are filed here as a single consolidated Chairman item wh
 they are genuinely blocking, never one-per-file (queue-noise is its own anti-pattern).
 """
 from __future__ import annotations
-import json, math, re, argparse, datetime
+import json, math, os, re, argparse, datetime, tempfile
 from pathlib import Path
 
 DATA = Path(__file__).resolve().parent / "data"
@@ -117,12 +117,15 @@ def check_freshness():
 def check_json_health():
     findings, worst = [], "GREEN"
     for p in sorted(DATA.glob("*.json")):
-        raw = p.read_text() if p.exists() else ""
+        try:
+            raw = p.read_text()
+        except FileNotFoundError:
+            continue  # consumed or renamed since the glob
         # 1) BARE NaN/Infinity tokens that Python's json writes but standards forbid.
-        # Must use the token regex, not a substring scan: the words "NaN"/"Infinity"
+        # Must be string-aware, not a substring scan: the words "NaN"/"Infinity"
         # legitimately appear inside string values (e.g. "pe_ratio": "Infinity") and in
         # prose (this sentinel's own report). Only unquoted structural tokens are corrupt.
-        if _NONFINITE.search(raw):
+        if _null_bare_tokens(raw)[1]:
             findings.append({"file": p.name, "note": "contains NaN/Infinity — invalid JSON; "
                              "downstream json.loads in other languages/tools will fail."})
             worst = "RED"
@@ -145,29 +148,77 @@ CHECKS = [check_fundamentals, check_risk_and_model, check_freshness, check_json_
 
 _RANK = {"GREEN": 0, "YELLOW": 1, "RED": 2}
 
-# Match the invalid JSON tokens as standalone values (after ':' or in an array),
-# never inside a string. json.dump writes them bare, so they always sit between
-# structural chars.
+# Cheap prefilter: a file with no match here has no bare token. A match is NOT proof,
+# because prose matches too ("cannot convert float NaN to integer").
 _NONFINITE = re.compile(r'(?<=[:\[,\s])(-?Infinity|NaN)(?=[\s,\]\}])')
+# Whole strings are consumed first, so group 1 is only ever a token outside one.
+_STRING_OR_BARE = re.compile(r'"(?:[^"\\]|\\.)*"|(-?Infinity|NaN)')
+
+
+def _null_bare_tokens(raw: str) -> tuple[str, int]:
+    """(raw with every bare NaN/Infinity replaced by null, how many there were).
+    Text inside JSON strings is never touched."""
+    if not _NONFINITE.search(raw):
+        return raw, 0
+    n = 0
+
+    def sub(m):
+        nonlocal n
+        if m.group(1) is None:
+            return m.group(0)
+        n += 1
+        return "null"
+    fixed = _STRING_OR_BARE.sub(sub, raw)
+    return fixed, n
+
+
+def _replace_if_unchanged(p: Path, text: str, seen: os.stat_result) -> bool:
+    """Swap `text` in atomically, unless the file moved on since `seen`. Every file
+    here belongs to another job: overwriting its newer write, or recreating a
+    one-shot file its consumer already took, is worse than healing next run."""
+    fd, tmp = tempfile.mkstemp(dir=p.parent, prefix=f".{p.name}.", suffix=".tmp")
+    try:
+        os.chmod(tmp, seen.st_mode & 0o777)
+        with os.fdopen(fd, "w") as f:
+            f.write(text)
+        try:
+            now = p.stat()
+        except FileNotFoundError:
+            return False
+        if (now.st_ino, now.st_mtime_ns, now.st_size) != (
+                seen.st_ino, seen.st_mtime_ns, seen.st_size):
+            return False
+        os.replace(tmp, p)
+        return True
+    finally:
+        if os.path.exists(tmp):
+            os.unlink(tmp)
 
 
 def heal_json_health() -> list[str]:
     """Rewrite any data/*.json containing NaN/Infinity, replacing those invalid
     tokens with null (valid JSON; downstream .get()/None-handling already tolerates
     it). This is a safe, universal net that cleans corruption regardless of which
-    producer emitted the non-finite value. Only top-level data/ files, not backups."""
+    producer emitted the non-finite value. Only top-level data/ files, not backups.
+
+    2026-12-23: a file consumed between the glob and the read raised here and killed
+    the whole sweep, and prose containing "NaN" was rewritten to "null" every run."""
     healed = []
     for p in sorted(DATA.glob("*.json")):
-        raw = p.read_text()
-        if not _NONFINITE.search(raw):
+        try:
+            seen = p.stat()
+            raw = p.read_text()
+        except FileNotFoundError:
+            continue  # consumed or renamed since the glob
+        fixed, n_bare = _null_bare_tokens(raw)
+        if not n_bare:
             continue
-        fixed = _NONFINITE.sub("null", raw)
         try:
             json.loads(fixed)  # only write if the result is now valid JSON
         except Exception:
             continue           # couldn't safely heal — leave it for the RED flag
-        p.write_text(fixed)
-        healed.append(p.name)
+        if _replace_if_unchanged(p, fixed, seen):
+            healed.append(p.name)
     return healed
 
 

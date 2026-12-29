@@ -91,3 +91,16 @@ Backup before claim: VM `data/cit_implementation_queue.before-fixer-claim.<UTC s
 The PT-collision row's second half ("PROCESS_IMPROVEMENT unrouted") is not fixed: PT proposals go to
 `rd_pod_pending.json` → `rd_pod_board` → `rd_pod_approved.json`, and no executor reads
 `rd_pod_approved.json`. Whether R&D pod approvals should reach `board_dispatch` is a design call.
+
+## specialist-fixer-run 2026-12-24 (read-only checks on the VM, ~18:45Z; VM at 428e86a = origin/main)
+
+**Fixed on `claude/fixer-wiring-20261224-heal`:** `job-failure-921862b01fec` (wiring). Premise true:
+`logs/data_integrity_20261223.log` shows `heal_json_health` dying with FileNotFoundError on the one-shot
+`data/irm_to_cro_tip.json`, which `risk_manager_agent.py` renames away once read.
+
+| Row(s) | Premise | Check | Verdict |
+|---|---|---|---|
+| `loop-sig-084f0ca3f3e9`, `loop-sig-ff9abac71121`, `loop-sig-bdd145a69e42`, `loop-sig-2733dd4cbc6c` ("ML drift monitor" cron stale) | job stopped | crontab runs `ml_feature_drift_monitor.py` weekdays 12:00; `logs/ml_feature_drift.log` was written 2026-12-24 18:04. `ml_drift_monitor.py` has no crontab line, and the label "ML drift monitor" is no longer in `_CRON_LOG_CHECKS` | false, supersede. The dispatcher keeps rerunning the job for these rows (21 times on 12-23, 7 so far on 12-24); PR #86 stops that loop |
+
+Separate, not fixed: `ml_feature_drift_monitor.py` runs but measures nothing. It logs "Historical window is
+empty. Skipping." (850 recent rows, 0 historical), so its log being fresh does not mean drift was checked.
