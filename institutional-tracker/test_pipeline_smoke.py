@@ -42539,6 +42539,89 @@ class TestBackupsKeepHistoriesAndGoodSnapshots(unittest.TestCase):
         self.assertIn("2026-12-25_190000", left)   # newest of its day
         self.assertIn(r["backup_timestamp"], left)
 
+class TestTheDiskJanitorAndTheBackupAgreeOnWhatABackupIs(unittest.TestCase):
+    """2026-12-28, VM at 83% of 9.7GB. Two defects in the same disk budget.
+
+    fe_funnel's download cache (321MB of SEC index/frames/form4 files, new on
+    12-27) was copied into the daily snapshot: 310MB of a 407MB backup, times
+    three kept. And above 80% the janitor kept "the newest 2" entries of
+    data/backups/ by mtime, where cit_director's cit_inline/ is always one of
+    the two, so one real daily survived. backup_data's own pruner had that bug
+    until 2026-10-17; the janitor kept its private copy of the rule."""
+
+    def setUp(self):
+        import backup_data as bd
+        import disk_janitor as dj
+        self.bd, self.dj = bd, dj
+        self.root = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.root, True)
+        self.data = self.root / "data"
+        self.b = self.data / "backups"
+        self.b.mkdir(parents=True)
+        for p in (patch.object(bd, "DATA_DIR", self.data),
+                  patch.object(bd, "BACKUP_DIR", self.b)):
+            p.start(); self.addCleanup(p.stop)
+
+    def _snap(self, name, complete=True):
+        (self.b / name).mkdir()
+        (self.b / name / "state.json").write_text("{}")
+        if complete:
+            (self.b / name / "_manifest.json").write_text("{}")
+
+    def _left(self):
+        return sorted(d.name for d in self.b.iterdir())
+
+    def test_the_funnel_download_cache_is_not_in_the_snapshot(self):
+        import fe_funnel
+        cache = self.data / fe_funnel.CACHE_DIR.name
+        (cache / "idx").mkdir(parents=True)
+        (cache / "idx" / "form.idx").write_text("re-downloadable")
+        (self.data / "company_research").mkdir()
+        (self.data / "company_research" / "ABBV.json").write_text("{}")
+        (self.data / "fe_funnel_latest.json").write_text("{}")
+        snap = self.b / self.bd.run_backup(quiet=True)["backup_timestamp"]
+        self.assertFalse((snap / cache.name).exists(),
+                         "the funnel's download cache went into the backup")
+        # the funnel's result and ordinary folders are still backed up
+        self.assertTrue((snap / "fe_funnel_latest.json").exists())
+        self.assertTrue((snap / "company_research" / "ABBV.json").exists())
+
+    def test_the_janitor_keeps_two_real_dailies_beside_cit_inline(self):
+        for n in ("2026-12-25_090001", "2026-12-26_090001", "2026-12-27_090001"):
+            self._snap(n)
+        (self.b / "cit_inline").mkdir()            # newest mtime, as on the VM
+        self.assertEqual(self.dj.prune_backups(), 1)
+        self.assertEqual(self._left(),
+                         ["2026-12-26_090001", "2026-12-27_090001", "cit_inline"])
+
+    def test_the_janitor_never_deletes_a_folder_that_is_not_a_snapshot(self):
+        (self.b / "cit_inline").mkdir()
+        os.utime(self.b / "cit_inline", (1, 1))    # oldest: used to be deleted
+        for n in ("2026-12-25_090001", "2026-12-26_090001", "2026-12-27_090001"):
+            self._snap(n)
+        self.dj.prune_backups()
+        self.assertIn("cit_inline", self._left())
+
+    def test_a_dead_run_is_removed_and_a_running_one_is_left_alone(self):
+        self._snap("2026-12-24_090001")
+        self._snap("2026-12-25_090001", complete=False)   # died mid-copy
+        self._snap("2026-12-26_090001")
+        self._snap("2026-12-27_090001", complete=False)   # may still be copying
+        self.dj.prune_backups()
+        self.assertEqual(self._left(), ["2026-12-24_090001", "2026-12-26_090001",
+                                        "2026-12-27_090001"])
+
+    def test_the_cron_entry_point_uses_it(self):
+        """The rule is only real if the script's __main__ block calls it."""
+        tree = ast.parse((Path(__file__).parent / "disk_janitor.py").read_text())
+        main = [n for n in tree.body if isinstance(n, ast.If)
+                and "__main__" in ast.unparse(n.test)]
+        self.assertEqual(len(main), 1)
+        calls = [ast.unparse(c.func) for c in ast.walk(main[0]) if isinstance(c, ast.Call)]
+        self.assertIn("prune_backups", calls)
+        self.assertNotIn("shutil.rmtree", calls)
+
+
 class TestACrashedGateStillHoldsTheFreeze(unittest.TestCase):
     """F5. risk_gate.check catches every exception and returned
     ALLOW_UNVERIFIED, and its try covers the exit test and the pause test. So

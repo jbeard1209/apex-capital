@@ -91,3 +91,20 @@ Backup before claim: VM `data/cit_implementation_queue.before-fixer-claim.<UTC s
 The PT-collision row's second half ("PROCESS_IMPROVEMENT unrouted") is not fixed: PT proposals go to
 `rd_pod_pending.json` → `rd_pod_board` → `rd_pod_approved.json`, and no executor reads
 `rd_pod_approved.json`. Whether R&D pod approvals should reach `board_dispatch` is a design call.
+
+## specialist-fixer-run 2026-12-28 (read-only checks on the VM, ~02:45-03:00Z; VM at b19f58d = origin/main)
+
+| Row(s) | Premise | Check | Verdict |
+|---|---|---|---|
+| `loop-sig-8d2b2facc6b9` | FE pipeline: no log found | crontab has `0 15 * * 1-5` for fe_pipeline.py; fe_20261223/24/25.log and fe_20261228.log (00:13Z) exist | false, supersede. Same refiling cause as PRs #74 / #86 |
+| 9 `*-PROD` STALE_CODE rows (20261210153002, 1211, 1214-1218, 1221, 1222) | VM runs stale code | `deploy_stamp.json` sha b19f58d equals origin/main | false today, supersede (class recorded in #117, #140) |
+| `loop-sig-f726a5bfa6fe` | loss attribution stale | true, but a written attribution is a board/Chairman judgment | not a fixer row |
+| `loop-sig-52f253043d5e`, `-f62730f2afd9`, `-645a591b2892` (disk) | disk elevated | `df` on the VM: 83%, 1.6G free of 9.7G | TRUE. Already `pr_open` under #138; this run adds two more causes, below |
+
+Disk causes fixed on branch `claude/fixer-ops-20261228` (no queue status changed: the rows already point at #138):
+1. `backup_data` copied `data/fe_funnel_cache` (re-downloadable SEC/Yahoo files) into every daily snapshot:
+   310MB of the 407MB snapshot of 12-27, with three kept.
+2. `disk_janitor` counted `backups/cit_inline` as one of its "newest 2 backups" above 80%, so one daily was left.
+
+Not fixed here: `data/fe_funnel_cache` itself (321MB) is never pruned; `data/historical_13f.before-two-sigma-cik.*.db`
+(155MB) is still on the VM and deleting it is Jack's call.

@@ -70,6 +70,8 @@ EXCLUDE_PATTERNS = {
     "filing_tickers.json",  # 102MB derived file, rebuilt by label builder
     "fe_fundamentals_cache",# re-downloadable EDGAR fundamentals
     "slow_gate_logs",       # 33MB of push-gate run logs — logs, not state
+    "fe_funnel_cache",      # fe_funnel.CACHE_DIR: SEC/Yahoo downloads. 310MB of
+                            # the VM's 407MB snapshot on 2026-12-27
 }
 
 # JSON at or above this size is stored gzipped (name.json.gz). Measured on the
