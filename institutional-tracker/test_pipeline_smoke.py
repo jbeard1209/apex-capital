@@ -2655,6 +2655,25 @@ class TestBoardVoteHeartbeatCountsDeferrals(unittest.TestCase):
         self.assertEqual(src.count('liveness.beat("board_vote"'), 1)
 
 
+class TestBoardVoteHistoryIsKept(unittest.TestCase):
+    """M07 2026-12-28: every meeting appends a bounded history row."""
+
+    def test_rows_append_and_are_capped(self):
+        import os, tempfile, board_meeting as bm
+        old = os.getcwd(); d = tempfile.mkdtemp(); os.makedirs(d + "/data")
+        os.chdir(d)
+        try:
+            for i in range(bm.BOARD_VOTE_HISTORY_KEEP + 3):
+                bm._write_vote_status({"session": "board_meeting", "pending": i,
+                                       "voted": 1, "row_errors": [{"id": "x"}]})
+            hist = json.load(open("data/board_vote_history.json"))
+            self.assertEqual(len(hist), bm.BOARD_VOTE_HISTORY_KEEP)
+            self.assertEqual(hist[-1]["pending"], bm.BOARD_VOTE_HISTORY_KEEP + 2)
+            self.assertEqual(hist[-1]["n_row_errors"], 1)
+        finally:
+            os.chdir(old)
+
+
 class TestWiringContracts(unittest.TestCase):
 
     def test_weather_edge_rows_reach_the_manager_and_the_copier_leaves_them_alone(self):

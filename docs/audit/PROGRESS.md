@@ -31,7 +31,7 @@ Status values: `TODO`, `IN PROGRESS`, `DONE` (all gates pass), `DONE-WITH-FINDIN
 | M04 | Kalshi copy-trader / manager / scout | 1 | TODO | — | 0/6 | Shard balance issue 11-09 |
 | M05 | Kalshi scanner / calibration / mirror | 1 | TODO | — | 0/4 | |
 | M06 | Pods: budgets & boards | 1 | TODO | — | 0/4 | |
-| M07 | Board meeting & deputy board | 2 | TODO | — | 0/4 | Vote crash fixed PR #22; deputy 0 decisions all week (finding 11-12) |
+| M07 | Board meeting & deputy board | 2 | DONE-WITH-FINDINGS | 2026-12-28 | 3 PASS, 1 PARTIAL (fixed) | Pass 1. Vote history file added; deputy approves 0/24 runs (B). Not yet deployed; issue_ledger deferred to pass 2 | Vote crash fixed PR #22; deputy 0 decisions all week (finding 11-12) |
 | M08 | Board → execution | 2 | BLOCKED | — | — | Owned by thread "Make board decisions actually get executed"; re-verify after it lands |
 | M09 | CIT director & routing | 2 | TODO | — | 0/2 | |
 | M10 | Logic team | 2 | TODO | — | 0/2 | |
@@ -93,6 +93,7 @@ Record the pass number in the run log.
 | 2026-11-13 | recurring | M00 (pass 1) | Built liveness.py + registry + 8 tests; host MAC (MacBook-Air-173.local) | — |
 | 2026-11-12 | follow-up | M13 (partial) | Routine prompt made host-aware (records hostname; MAC vs CLOUD branches; cloud marks VM/Mac gates BLOCKED). Logged pregenerate retirement, hook-python fix, test-queue leak; fixed HR attendance/roster disagreement | — |
 | 2026-11-16 | recurring | M01 (pass 1) | Host MAC (MacBook-Air-173.local), worktree /Users/jackbeard/apex-audit-2026-11-16. Order path audited; 15 sites gated; TRIM-on-short fixed; `order_gate` heartbeat added (registry entry uninstrumented until deploy) | — |
+| 2026-12-28 | recurring | M07 (pass 1) | Host MAC (MacBook-Air-173.local), pwd /Users/jackbeard/Claude investment strategy, worktree /Users/jackbeard/apex-audit-2026-12-28. VM reachable; 3/3 files match. F1 n=588, F2 n=719, L2 n=24. Board vote history added | — |
 
 ## Budget
 Target is about 30% of the weekly token allowance. With a run every third day that comes
