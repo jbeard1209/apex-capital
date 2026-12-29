@@ -91,3 +91,15 @@ Backup before claim: VM `data/cit_implementation_queue.before-fixer-claim.<UTC s
 The PT-collision row's second half ("PROCESS_IMPROVEMENT unrouted") is not fixed: PT proposals go to
 `rd_pod_pending.json` → `rd_pod_board` → `rd_pod_approved.json`, and no executor reads
 `rd_pod_approved.json`. Whether R&D pod approvals should reach `board_dispatch` is a design call.
+
+## specialist-fixer-run 2026-12-27 ~18:00Z (read-only checks on the VM; stamp d8275d2, one merge behind origin/main e08e0db)
+
+The queue still holds 712 rows, with none queued since 2026-12-25. Every open group is in an open fixer PR or has a recorded check.
+One row recorded earlier only as "cannot close" had a real cause:
+
+| Row(s) | Premise | Check | Verdict |
+|---|---|---|---|
+| `loop-sig-348c9edc9f33` (scheduled agents that have stopped producing), `fi_position_monitor` | silent for 86 days | cron is `0 10 1 1,4,7,10 *`; `fi_position_monitor.json` has `run_at` 2026-10-01T10:00:04Z | false: on time. The sweep's flat 14-day limit is the defect, fixed on `claude/fixer-wiring-20261227-cadence` |
+| same row, `ml_shortterm_experiment_runner` | silent for 177 days | cron is Mondays 04:30Z; all 6 entries in `ml_shortterm_experiment_queue.json` are `completed`, and the runner returns before writing when nothing is `queued` | output really is stale, most likely idle rather than broken (old logs are gone, so past runs are unproven). NOT fixed: the ML pod must queue experiments or the job should be retired. The sweep keeps reporting it, so this row will recur until then |
+| same row, `capital_efficiency_agent` (in the 2026-12-21 report) | silent for 39 days | `capital_efficiency_report.json` rewritten 2026-12-25 20:15Z | recovered |
+| `loop-sig-52f253043d5e`, `-f62730f2afd9`, `-645a591b2892` (disk) | disk elevated | TRUE and rising: 84%, 1.5G free (82% at 05:45Z today) | leave `pr_open` (PR #138) |
