@@ -39518,6 +39518,86 @@ class TestANonWriterHostCanOnlyEnforceStops(unittest.TestCase):
         self.assertEqual(calls, ["enforce"])
 
 
+class TestAClosedRowsOlderCopiesAreClosed(unittest.TestCase):
+    """board_dispatch appends a new row when a proposal recurs, and closes only
+    the LATEST row of a proposal_id. The sentinel read every row, so nine older
+    copies kept four closed problems OPEN and re-stamped 200+ days stale on the
+    VM (measured 2026-12-29: all nine latest copies were superseded 11-19)."""
+
+    setUp = TestProblemLifecycle.setUp
+    tearDown = TestProblemLifecycle.tearDown
+    _write = TestProblemLifecycle._write
+
+    def _row(self, status, pid="LT-1-fi_never_run",
+             title="Fixed Income pipeline has never run"):
+        return {"proposal_id": pid, "title": title, "status": status,
+                "queued_at": "2026-06-11T14:33:04"}
+
+    def _only(self):
+        hist = json.loads(self.S.HISTORY_PATH.read_text())
+        self.assertEqual(len(hist), 1, hist)
+        return next(iter(hist.values()))
+
+    def test_a_superseded_latest_row_closes_its_older_queued_copy(self):
+        self._write(self.impl, [self._row("queued"), self._row("superseded")])
+        rep = self.S.run()
+        self.assertEqual(rep["stale"], [])
+        self.assertEqual(self._only()["status"], "RESOLVED")
+        self.assertFalse(any(r.get("sla_breached")
+                             for r in json.loads(self.impl.read_text())))
+
+    def test_an_already_stale_entry_closes_rather_than_reading_as_a_drop(self):
+        self._write(self.impl, [self._row("queued")])
+        self.assertEqual(len(self.S.run()["stale"]), 1)
+        # The latest copy may carry a different title, hence another signature:
+        # the old signature must close, not vanish into SILENT_DROP.
+        self._write(self.impl, [self._row("queued"),
+                                self._row("superseded", title="FI runs now")])
+        rep = self.S.run()
+        self.assertEqual((rep["stale"], rep["silent_drop"]), ([], []))
+        self.assertEqual({h["status"] for h in json.loads(
+            self.S.HISTORY_PATH.read_text()).values()}, {"RESOLVED"})
+
+    def test_a_reopened_problem_is_still_open_and_still_stamped(self):
+        self._write(self.impl, [self._row("superseded"), self._row("queued")])
+        self.assertEqual(len(self.S.run()["stale"]), 1)
+        rows = json.loads(self.impl.read_text())
+        self.assertNotIn("sla_breached", rows[0])
+        self.assertTrue(rows[1]["sla_breached"])
+
+    def test_one_proposals_closure_does_not_close_anothers_same_titled_row(self):
+        self._write(self.impl, [self._row("queued", pid="a"),
+                                self._row("superseded", pid="b")])
+        self.assertEqual(len(self.S.run()["stale"]), 1)
+        rows = json.loads(self.impl.read_text())
+        self.assertTrue(rows[0]["sla_breached"])
+
+    def test_the_stamp_itself_skips_a_closed_proposals_older_copy(self):
+        """Two proposals share a title: the open one is stamped, the closed
+        one's leftover copy is not. Pins the second read site on its own."""
+        self._write(self.impl, [self._row("queued", pid="a"),
+                                self._row("superseded", pid="a"),
+                                self._row("queued", pid="b")])
+        self.S.run()
+        self.assertEqual([bool(r.get("sla_breached"))
+                          for r in json.loads(self.impl.read_text())],
+                         [False, False, True])
+
+    def test_latest_means_what_board_dispatch_means(self):
+        import board_dispatch as bd
+        q = [self._row("queued", pid="a"), self._row("executed", pid="a"),
+             self._row("executed", pid="b"), self._row("queued", pid="b"),
+             {"title": "no id", "status": "queued"}]
+        latest = bd._latest_rows(q)
+        for pid, row in latest.items():
+            if row["status"] in bd.DONE_STATUSES:
+                for st, r in zip(self.S.effective_statuses(q), q):
+                    if r.get("proposal_id") == pid:
+                        self.assertIn(st, bd.DONE_STATUSES)
+        self.assertEqual(self.S.effective_statuses(q),
+                         ["executed", "executed", "executed", "queued", "queued"])
+
+
 class TestFixerLifecycle(unittest.TestCase):
     """Specialist-fixer lifecycle (2026-11-19, docs/fixer_build_plan.md).
 
