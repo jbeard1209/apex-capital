@@ -2801,7 +2801,7 @@ def _write_vote_status(status: dict) -> None:
     try:
         keys = ("session", "started_at", "finished_at", "ok", "stage", "pending",
                 "deferred", "voted", "approved", "rejected", "held_for_next_meeting",
-                "fatal_error")
+                "fatal_error", "deputy_compared", "deputy_agreed")
         row = {k: status.get(k) for k in keys}
         row["n_row_errors"] = len(status.get("row_errors") or [])
         with aj.update(BOARD_VOTE_HISTORY_PATH, default=[], expect=list) as hist:
@@ -2827,6 +2827,8 @@ def _run_cit_proposal_vote(proposals: list) -> dict:
     n_approved   = 0
     n_rejected   = 0
     row_errors   = []
+    dep_compared = 0
+    dep_agreed   = 0
 
     for prop in proposals:
         try:
@@ -2844,6 +2846,16 @@ def _run_cit_proposal_vote(proposals: list) -> dict:
 
         if llm_reason:
             prop["board_llm_reason"] = llm_reason
+
+        # Advisory only: did the deputies' tally (stamped at hand-off) point the
+        # same way as this rule tally? Never changes the outcome.
+        _rec = prop.get("deputy_recommendation")
+        if isinstance(_rec, dict) and "would_approve" in _rec:
+            dep_compared += 1
+            _same = bool(_rec["would_approve"]) == bool(approved)
+            dep_agreed += int(_same)
+            logger.info(f"  deputy advisory {_rec.get('approves')}/{_rec.get('of')} approve "
+                        f"-> {'AGREES' if _same else 'DIFFERS from'} board")
 
         if approved:
             approved_ids.append(prop.get("id", ""))
@@ -2866,6 +2878,8 @@ def _run_cit_proposal_vote(proposals: list) -> dict:
         "voted_ids":    voted_ids,
         "approved_ids": approved_ids,
         "row_errors":   row_errors,
+        "deputy_compared": dep_compared,
+        "deputy_agreed":   dep_agreed,
     }
 
 
@@ -3270,7 +3284,9 @@ def run_board_meeting(dry_run: bool = False, send_email: bool = True) -> dict:
             cit_vote_results["rejected"] = vote_result["rejected"]
             _vote_status.update(voted=vote_result["voted"],
                                 approved=vote_result["approved"],
-                                rejected=vote_result["rejected"])
+                                rejected=vote_result["rejected"],
+                                deputy_compared=vote_result.get("deputy_compared", 0),
+                                deputy_agreed=vote_result.get("deputy_agreed", 0))
 
             logger.info(f"  CIT vote complete: {cit_vote_results['approved']} approved, "
                         f"{cit_vote_results['rejected']} rejected.")

@@ -712,7 +712,25 @@ def _vote_on_proposal(proposal: dict) -> dict:
     }
 
 
-def _hand_to_full_board(proposal: dict, reason: str, dry_run: bool = False):
+def _recommendation(vote_result: Optional[dict]) -> Optional[dict]:
+    """Compact deputy tally for the full board; None when there was no vote."""
+    if not vote_result or not vote_result.get("votes"):
+        return None
+    votes = vote_result["votes"]
+    return {
+        "approves":  int(vote_result.get("approves") or 0),
+        "rejects":   int(vote_result.get("rejects") or 0),
+        "defers":    int(vote_result.get("defers") or 0),
+        "clarifies": int(vote_result.get("clarifies") or 0),
+        "of":        len(votes),
+        "blocked_by": [v["deputy"] for v in votes if v.get("vote") == "DEFER"],
+        "would_approve": (int(vote_result.get("approves") or 0) >= APPROVAL_THRESHOLD
+                          and int(vote_result.get("rejects") or 0) == 0),
+    }
+
+
+def _hand_to_full_board(proposal: dict, reason: str, dry_run: bool = False,
+                        vote_result: Optional[dict] = None):
     """Leave the row pending for board_meeting and take it out of deputy scope.
 
     Stamped on the pending row so later deputy runs (4x/day) skip it instead
@@ -721,6 +739,13 @@ def _hand_to_full_board(proposal: dict, reason: str, dry_run: bool = False):
     """
     proposal["deputy_handoff_at"] = datetime.now().isoformat()
     proposal["deputy_handoff_reason"] = reason
+    # Advisory tally (2026-12-29): the full board's rule tally never read the
+    # seven deputy votes, so the deputies' work was thrown away at hand-off.
+    # Carried forward as ADVISORY only -- board_meeting logs whether its own
+    # decision agreed, so promotion to a real input can be judged on data.
+    rec = _recommendation(vote_result)
+    if rec:
+        proposal["deputy_recommendation"] = rec
     if dry_run:
         return
     try:
@@ -729,6 +754,8 @@ def _hand_to_full_board(proposal: dict, reason: str, dry_run: bool = False):
                 if p.get("id") == proposal.get("id"):
                     p["deputy_handoff_at"] = proposal["deputy_handoff_at"]
                     p["deputy_handoff_reason"] = reason
+                    if rec:
+                        p["deputy_recommendation"] = rec
                     p.pop("needs_revote", None)
                     break
     except Exception as e:
@@ -1045,7 +1072,8 @@ def run_deputy_board(dry_run: bool = False) -> dict:
         else:
             if cls == "FULL_BOARD":
                 _hand_to_full_board(prop, "deputies cannot decide; clarification "
-                                          "cannot change the outcome", dry_run)
+                                          "cannot change the outcome", dry_run,
+                                    vote_result=vote_result)
             deferred.append(prop)
 
     # Build report

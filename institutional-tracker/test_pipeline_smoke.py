@@ -2655,6 +2655,27 @@ class TestBoardVoteHeartbeatCountsDeferrals(unittest.TestCase):
         self.assertEqual(src.count('liveness.beat("board_vote"'), 1)
 
 
+class TestDeputyAdvisoryReachesTheBoard(unittest.TestCase):
+    """Deputy tally is stamped at hand-off and compared (never obeyed) by the board."""
+
+    def test_recommendation_and_agreement(self):
+        import deputy_board, board_meeting
+        vr = {"approves": 5, "rejects": 0, "defers": 2, "clarifies": 0,
+              "votes": [{"deputy": f"D{i}", "vote": "APPROVE" if i < 5 else "DEFER"}
+                        for i in range(7)]}
+        rec = deputy_board._recommendation(vr)
+        self.assertTrue(rec["would_approve"])
+        self.assertEqual(rec["blocked_by"], ["D5", "D6"])
+        self.assertIsNone(deputy_board._recommendation(None))
+        prop = {"id": "T-1", "severity": "HIGH", "category": "VISION",
+                "confidence": 90, "deputy_recommendation": rec}
+        out = board_meeting._run_cit_proposal_vote([prop])
+        self.assertEqual(out["deputy_compared"], 1)
+        # advisory never changes the outcome: same result with the stamp removed
+        bare = dict(prop); bare.pop("deputy_recommendation")
+        self.assertEqual(out["approved"], board_meeting._run_cit_proposal_vote([bare])["approved"])
+
+
 class TestBoardVoteHistoryIsKept(unittest.TestCase):
     """M07 2026-12-28: every meeting appends a bounded history row."""
 
