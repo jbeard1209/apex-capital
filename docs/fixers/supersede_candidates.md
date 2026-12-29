@@ -91,3 +91,22 @@ Backup before claim: VM `data/cit_implementation_queue.before-fixer-claim.<UTC s
 The PT-collision row's second half ("PROCESS_IMPROVEMENT unrouted") is not fixed: PT proposals go to
 `rd_pod_pending.json` → `rd_pod_board` → `rd_pod_approved.json`, and no executor reads
 `rd_pod_approved.json`. Whether R&D pod approvals should reach `board_dispatch` is a design call.
+
+## specialist-fixer-run 2026-12-13 evening (read-only checks on the VM, ~03:40Z 12-14; VM at d8b4986, deployed 2026-11-25)
+
+No code fix this run. Every open risk/ops/wiring/research/kalshi group either has an open fixer PR
+(#64 #67 #68 #74 #75 #76 #81 #82 #83 #86 #87 #92 #96 #103) or a check recorded here or in the
+open record PRs (#93 #97 #98 #101 #105).
+
+| Row(s) | Premise | Check | Verdict |
+|---|---|---|---|
+| fe `loop-sig-3320b605c966` (re-filed 2026-12-10 13:30Z) | "EDGAR cache partially stale -- 23 of 84 file(s) older than 30d" | `apex_system_cit_agent._EDGAR_CACHE_DIR` on the VM is `data/fe_fundamentals_cache`: 901 files, **1** older than 30d, 783 written 2026-12-14. The text comes from 7 Jul-Sep `apex-sys-cit-*-edgar_cache_partiall*` rows still `awaiting_chairman` in `chairman_action_required.json` (their mirrors in `chairman_decision_queue.json` are 3 `resolved_upstream`, 4 `escalated_to_board`), which keep the signature `present` in `problem_lifecycle.json` (kinds = `chairman`) | false. Same mechanism as PR #101; supersede once Jack settles which file is authoritative for a Chairman close |
+| ops `loop-sig-0fd24236addf`, `-084f0ca3f3e9`, `-ff9abac71121`, `-bdd145a69e42`, `-59899b98d9df` (ML drift monitor), `-c83c20e19a7b` (EDGAR scraper), re-filed again 2026-12-14 00:13Z | jobs stale | unchanged from the 12-10 check: `logs/ml_feature_drift.log` last written 2026-12-14 00:13Z; the scraper (Mon 11:00 UTC) wrote `logs/edgar_13f_20261211.log`; neither label is in `_CRON_LOG_CHECKS` | false, same mechanism; they re-file each run until the stale chairman rows close |
+| ops `loop-sig-f62730f2afd9`, `-645a591b2892` (disk 77%/78%) | disk elevated | `df -h /` 74% (2.4G free) | true but not a code fix (Jack: delete backups or grow the disk) |
+| wiring `PHM-20261213221320-PROD` (CRITICAL) | VM stale | deploy stamp d8b4986, 18d; main 1c63cf8 | true, deploy lag (Jack's call). PR #103 stops the re-filing once deployed |
+| wiring 40+ `LT-*-loss_no_attribution` since 12-01 | attribution stale | 5 new rows per weekday | true but not a fixer row (a written attribution is a board/Chairman judgment); PR #76 stops the re-filing once merged and deployed |
+| risk `loop-sig-b92740cbf61d`, `LO-20261118201625-unexplained_loss` | attribution stale | unchanged | not a fixer row |
+
+Backlog note: 19 fixer PRs are open and unmerged, the oldest from 2026-11-19, and the VM has not been
+deployed since 2026-11-25. Most of the new rows above re-file because those fixes have not reached
+the VM. A new fixer PR adds nothing until they are merged and deployed.
