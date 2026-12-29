@@ -159,11 +159,13 @@ def _pod_pending_files():
         "pod2":  DATA_DIR / "ml_pod_pending.json",
         "fi":    DATA_DIR / "fi_pod_pending.json",   # fi_board reads fi_picks_queue; ops via fi_pod_pending
         "fixed income": DATA_DIR / "fi_pod_pending.json",
-        "fe":    DATA_DIR / "fe_pod_pending.json",
-        "first eagle": DATA_DIR / "fe_pod_pending.json",
-        "etf":   DATA_DIR / "etf_pod_pending.json",
-        "macro": DATA_DIR / "etf_pod_pending.json",
-        "pod3":  DATA_DIR / "etf_pod_pending.json",
+        # No FE or ETF board reads a pending file; _effective_pod() sends both to
+        # the main board queue, so that is the file named here.
+        "fe":    DATA_DIR / "cit_pending_proposals.json",
+        "first eagle": DATA_DIR / "cit_pending_proposals.json",
+        "etf":   DATA_DIR / "cit_pending_proposals.json",
+        "macro": DATA_DIR / "cit_pending_proposals.json",
+        "pod3":  DATA_DIR / "cit_pending_proposals.json",
     }
 
 _FIRM_LEVEL_KEYWORDS = [
@@ -3209,7 +3211,7 @@ class CITPodAuditor:
     name = "CITPodAuditor"
 
     _PODS = {
-        "rd":  {"pipeline_report": "research_team_report.json",    "queue": "research_picks.json",   "max_age_h": 30},
+        "rd":  {"pipeline_report": "research_team_report.json",    "queue": None,                    "max_age_h": 30},
         "ml":  {"pipeline_report": "ml_live_picks_log.json",        "queue": None,                    "max_age_h": 48},
         "fi":  {"pipeline_report": "fi_picks_queue.json",           "queue": "fi_approved_picks.json","max_age_h": 30},
         "fe":  {"pipeline_report": "fe_pipeline_log.json",          "queue": "fe_picks_queue.json",   "max_age_h": 30},
@@ -3909,20 +3911,6 @@ def _build_context_snapshot() -> dict:
             open_issues = [i for i in issues_list if i.get("status") not in ("RESOLVED", "CLOSED")]
             snap["open_issues_count"]    = len(open_issues)
             snap["open_critical_issues"] = sum(1 for i in open_issues if i.get("severity") == "CRITICAL")
-    except Exception:
-        pass
-
-    # Most recent signals
-    try:
-        import json as _j
-        sig_path = DATA_DIR / "latest_signals.json"
-        if sig_path.exists():
-            sigs = _j.loads(sig_path.read_text())
-            if isinstance(sigs, list):
-                snap["top_signals"] = [
-                    {"ticker": s.get("ticker"), "score": s.get("conviction_score")}
-                    for s in sorted(sigs, key=lambda x: x.get("conviction_score", 0), reverse=True)[:5]
-                ]
     except Exception:
         pass
 

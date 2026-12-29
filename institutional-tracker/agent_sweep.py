@@ -87,6 +87,17 @@ _HANDOFF_RE = re.compile(
     r'|memo|inbox|request|task|escalat|position_sizes)', re.I)
 _TERMINAL_RE = re.compile(r'(report|briefing|audit|cache|_state|history|results|_meta)', re.I)
 
+# Inputs that are never a file on this host because the agent fetches them over the
+# network. Named per reader, so the same filename in any other module still counts
+# as a missing input. test_remote_inputs_are_excused_by_name_... fails if an entry
+# outlives the code it describes.
+_REMOTE_INPUTS = {
+    ("edgar_transcript_agent", "index.json"):
+        "SEC filing index, downloaded from www.sec.gov/Archives",
+    ("sync_check_watchdog", "sync_status.json"):
+        "published to the apex-reports repo by tools/sync_drift_check.py on the Mac",
+}
+
 # Timestamp fields agents actually stamp their reports with, best first. Preferred
 # over mtime: a deploy or a git checkout rewrites mtime and would fake freshness.
 _TS_KEYS = ("generated_at", "timestamp", "last_run", "updated_at", "as_of", "date")
@@ -319,6 +330,30 @@ def _graph(sources: dict) -> dict:
             "refs_of": refs_of, "imported_by": imported_by}
 
 
+def _files_on_host() -> set:
+    """Every *.json name in the repo root or anywhere under data/.
+
+    Backup and archive folders do not count: a copy that survives only there is
+    an input nobody produces any more.
+    """
+    names = {p.name for p in BASE.glob("*.json")}
+    for _root, dirs, files in os.walk(DATA):
+        dirs[:] = [d for d in dirs if "backup" not in d and "archive" not in d]
+        names.update(f for f in files if f.endswith(".json"))
+    return names
+
+
+def _input_exists(stem: str, fname: str, on_host: set) -> bool:
+    """Can this input be accounted for, on disk or as a known remote document?
+
+    A name starting with "_" is usually the tail of one built at run time
+    (path.stem + "_meta.json"), so any data file ending in it counts.
+    """
+    if fname in on_host or (stem, fname) in _REMOTE_INPUTS:
+        return True
+    return fname.startswith("_") and any(n.endswith(fname) for n in on_host)
+
+
 def _age_days(fname: str, now: datetime.datetime):
     """Age of a data file in days, or None if it has never existed.
 
@@ -366,6 +401,7 @@ def collect(probe: bool = True, host: str = None, now: datetime.datetime = None,
     host = host or os.uname().nodename
     sources = _sources()
     g = _graph(sources)
+    on_host = _files_on_host()
     roster = agent_roster.build(BASE, host=host)
     agents = roster.get("agents", [])
     findings, stats = [], {"agents_seen": 0, "probed": 0}
@@ -471,7 +507,11 @@ def collect(probe: bool = True, host: str = None, now: datetime.datetime = None,
                 # module writes this" is routinely wrong for a file that plainly
                 # exists on disk. Gating on existence turned 72 confident false
                 # positives into the handful of genuinely never-produced inputs.
-                if not g["writers_of"].get(fl, set()) and not (DATA / fl).exists():
+                # "Exists" means anywhere the host keeps live files, not only
+                # data/<name>: 5 of the VM's 13 findings on 2026-12-28 were files
+                # it had, name fragments, or documents fetched from the network.
+                if not g["writers_of"].get(fl, set()) and \
+                        not _input_exists(stem, fl, on_host):
                     add("AGENT_INPUT_UNPRODUCED", "%s <- %s" % (stem, fl),
                         "%s reads %s, but no module writes it and it has never "
                         "existed on %s — the agent runs on a default forever."
