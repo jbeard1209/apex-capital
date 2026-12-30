@@ -91,3 +91,63 @@ Backup before claim: VM `data/cit_implementation_queue.before-fixer-claim.<UTC s
 The PT-collision row's second half ("PROCESS_IMPROVEMENT unrouted") is not fixed: PT proposals go to
 `rd_pod_pending.json` → `rd_pod_board` → `rd_pod_approved.json`, and no executor reads
 `rd_pod_approved.json`. Whether R&D pod approvals should reach `board_dispatch` is a design call.
+
+## specialist-fixer-run 2026-12-28, records run (read-only checks on the VM, ~14:50-15:55Z; VM at b19f58d)
+
+| Row(s) | Premise | Check | Verdict |
+|---|---|---|---|
+| `loop-sig-b0725b67137e`, `-b62d906d23a8` (ML data watchdog), `-41b3f4a76a2c`, `-38b8a2c066e0` (ML alpha decay monitor) | "Cron job stale on weekday ... no log found" | CORRECTS the earlier "still true, runs nowhere" record, which only looked for each job's own cron line. Both are run by `ml_research_team_leader.py` (cron `0 7 * * *`). Its 12-28 07:00Z log says "6 OK, 0 error(s)" and names both; `data/alpha_decay_report.json` is stamped 07:00Z. The detector no longer lists either job (see `apex_system_cit_agent.py:116`); the rows are 07-29 / 08-01 items still open in `chairman_action_required.json` | false, supersede. Do NOT add cron lines: they would run twice |
+| `loop-sig-6910a9e170de`, `-0f72893682f3` (`ml_research_team_leader`) | no log found | same run and cron line as above | false, supersede (agrees with the 11-26 record) |
+| `loop-sig-b29c358b47eb` (sweep: outputs nobody reads; 8 findings on 12-28) | written every run, read by nobody | each finding checked, table below | 3 false, 4 true, 1 dormant: keep the row |
+| `loop-sig-6e69805f2cff` (isolated agents) | outputs reach no one | `ml_longterm_data_watchdog`, `ml_longterm_drift_monitor`: no reader, no cron line, outputs last written Jul 30 | true; schedule or retire is Jack's call |
+| `loop-sig-78b3962c4a8b` (output never produced) | `ml_feature_drift_monitor` never writes its report | every run logs "recent: 884 rows, historical: 0 rows" and skips | true; choosing the baseline window is a decision, see PR #137 |
+
+Findings inside `loop-sig-b29c358b47eb`:
+
+| Finding | Check | Verdict |
+|---|---|---|
+| `internal_audit_agent -> zzpill_queue.json` | a poison pill written under a temp directory (`internal_audit_agent.py:340`), never in `data/` | false |
+| `cit_director -> watchdog_escalated_tasks.json` | `CITWatchdog` reads it back next run to avoid escalating a task twice | false: its own memory |
+| `fe_pipeline -> fe_research_nominations.json` | "written every run" is wrong. Only `run_pipeline_v2` writes it and nothing calls that; cron runs `run_pipeline`. The file does not exist on the VM. If v2 is ever revived, note that `fe_research_orchestrator` builds `fe_research_queue.json` and never reads the nominations file | false as stated: dead code, revive or delete |
+| `edgar_transcript_agent -> edgar_tone_signals.json`, `ml_pod_board -> ml_pod_approved.json`, `short_interest_monitor -> short_interest_alerts.json`, `tech_short_pod -> tech_short_candidates.json` | written on the VM, no other module names them | true; who should act on each is a design call |
+| `dynamic_position_sizer -> position_sizes.json` | file absent on the VM | dormant; sizing is Jack's call |
+
+A blanket "the module reads its own file, so it is fine" rule in `agent_sweep.py` would be wrong:
+`short_interest_monitor` re-reads its alerts only to append to them, and that finding is real.
+
+## specialist-fixer-run 2026-12-29, evening (read-only checks on the VM, ~20:44-20:55Z; VM at de104a1 = origin/main)
+
+No code fix and nothing claimed: every open row in the six areas matches an open fixer PR or a recorded check.
+Only the checks that are new or changed are listed.
+
+| Row(s) | Premise | Check | Verdict |
+|---|---|---|---|
+| `loop-sig-2945be2b1d8e` (zero picks) | research produces no picks | earlier record said "confirm before superseding". `manager_decisions.json` 20:18Z: 63 decisions, 49 of them new-buy candidates (all rejected); `research_team_report.json` 19:20Z: 66 recommendations; lifecycle RESOLVED, present=false | false, supersede |
+| `loop-sig-65007fa6e312`, `loop-sig-f51982771719`, `COUNCIL-HR-etf_picks-20261123120002` (ETF pod output) | ETF pod has 0 picks | `pod_health_20261229.log` 15:30Z: "[ETF] OK, 3 picks, 7h old, 0 errors". `sig-f51982771719` still reads OPEN, present=true although the detector is clear | false today, supersede |
+| `loop-sig-084f0ca3f3e9`, `loop-sig-0fd24236addf` (ML drift monitor log), queued again 16:13Z today | job stale | `logs/ml_feature_drift.log` written 20:19Z today | false, supersede. Same re-run loop as before; stops when PR #86 is merged and deployed |
+| 11x `PHM-*-PROD` and `loop-sig-560f1c2f7a96` (deploy drift) | VM runs old code | `deploy_stamp.json` sha de104a1, deployed 14:54Z today, equals origin/main | false today, supersede |
+| disk rows | disk filling up | `df -h /` 20:45Z: 87% used, 1.3G free (91% at 17:46Z) | still true; fix is PR #187, waiting for merge and deploy |
+
+Not a queue row, checked and not a defect: the Manager logs `Unknown source_agent 'agent <name>_cos' ... defaulting to
+pod1_rd` for research picks. `_resolve_pod_id` does not know those names, but pod1_rd is the right pod for them, so it is log noise.
+
+## specialist-fixer-run 2026-12-30 (read-only checks on the VM, ~17:45-18:00Z; VM at de104a1 = origin/main)
+
+No code fix and nothing claimed: every open row in the six areas matches an open fixer PR or a recorded check.
+Only the checks that are new or changed are listed.
+
+| Row(s) | Premise | Check | Verdict |
+|---|---|---|---|
+| 11x `PHM-*-PROD` still queued, incl. `PHM-20261211153002`, `-20261214153002`, `-20261215153002`, `-20261216153003`, `-20261217153002`, `-20261218153002`, `-20261221153003` | VM runs old code | `deploy_stamp.json` sha de104a1 equals origin/main | false today, supersede |
+| `loop-sig-084f0ca3f3e9`, `loop-sig-0fd24236addf` (ML drift monitor log) | job stale | `logs/ml_feature_drift.log` written 16:09Z today | false, supersede (loop stops with PR #86) |
+| disk rows | disk filling up | `df -h /` 17:45Z: 92% used, 829M free (87% last night). `data/backups` 1.1G: two dailies of ~424M plus `cit_inline` 253M | still true and worse; fixes are PR #187 (dailies) and PR #138 (`cit_inline`), waiting for merge and deploy |
+| `job_failure_report.json`: `pick_gate_trial` FileNotFoundError, dated today | job failing | `data/pick_gate_trial.json` exists; today's 13:00Z run printed "Trial no longer ACTIVE" | false: old undated traceback, PR #139 covers it. It shares `sig_id=921862b01fec` with the `data_integrity` row because the signature drops the file name |
+
+New real defect, no queue row yet (ML area, outside this run's areas, not fixed):
+`ml_improvement_agent` crashed for the first time at 2026-12-30 07:00Z with `KeyError: 'effort'`.
+`ml_alpha_decay_monitor.py` (~line 414) appends REVIEW/PENDING rows to `data/ml_suggestions.json` without an
+`effort` field, and `ml_improvement_agent.build_digest_body` (line 868) reads `s['effort']` directly.
+Reproduced on main with one such row. Rows without `effort` on the VM: `alpha_decay_price_vs_52w_high_20261229`
+and `alpha_decay_volatility_20d_20261230`. The crash comes before they are marked EMAILED, so it will repeat
+on every run that reaches the digest, and no ML digest is sent until it is fixed. Fix: read optional fields with a default in the digest, have
+the monitor write `effort`, and test the digest against the row the monitor really builds.
