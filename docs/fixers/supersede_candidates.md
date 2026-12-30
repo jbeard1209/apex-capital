@@ -130,3 +130,24 @@ Only the checks that are new or changed are listed.
 
 Not a queue row, checked and not a defect: the Manager logs `Unknown source_agent 'agent <name>_cos' ... defaulting to
 pod1_rd` for research picks. `_resolve_pod_id` does not know those names, but pod1_rd is the right pod for them, so it is log noise.
+
+## specialist-fixer-run 2026-12-30 (read-only checks on the VM, ~17:45-18:00Z; VM at de104a1 = origin/main)
+
+No code fix and nothing claimed: every open row in the six areas matches an open fixer PR or a recorded check.
+Only the checks that are new or changed are listed.
+
+| Row(s) | Premise | Check | Verdict |
+|---|---|---|---|
+| 12x `PHM-*-PROD` still queued or recorded above, incl. `PHM-20261211153002`, `-20261214153002`, `-20261215153002`, `-20261216153003`, `-20261217153002`, `-20261218153002`, `-20261221153003` | VM runs old code | `deploy_stamp.json` sha de104a1 equals origin/main | false today, supersede |
+| `loop-sig-084f0ca3f3e9`, `loop-sig-0fd24236addf` (ML drift monitor log) | job stale | `logs/ml_feature_drift.log` written 16:09Z today | false, supersede (loop stops with PR #86) |
+| disk rows | disk filling up | `df -h /` 17:45Z: 92% used, 829M free (87% last night). `data/backups` 1.1G: two dailies of ~424M plus `cit_inline` 253M | still true and worse; fixes are PR #187 (dailies) and PR #138 (`cit_inline`), waiting for merge and deploy |
+| `job_failure_report.json`: `pick_gate_trial` FileNotFoundError, dated today | job failing | `data/pick_gate_trial.json` exists; today's 13:00Z run printed "Trial no longer ACTIVE" | false: old undated traceback, PR #139 covers it. It shares `sig_id=921862b01fec` with the `data_integrity` row because the signature drops the file name |
+
+New real defect, no queue row yet (ML area, outside this run's areas, not fixed):
+`ml_improvement_agent` crashed for the first time at 2026-12-30 07:00Z with `KeyError: 'effort'`.
+`ml_alpha_decay_monitor.py` (~line 414) appends REVIEW/PENDING rows to `data/ml_suggestions.json` without an
+`effort` field, and `ml_improvement_agent.build_digest_body` (line 868) reads `s['effort']` directly.
+Reproduced on main with one such row. Rows without `effort` on the VM: `alpha_decay_price_vs_52w_high_20261229`
+and `alpha_decay_volatility_20d_20261230`. The crash comes before they are marked EMAILED, so it will repeat
+on every run that reaches the digest, and no ML digest is sent until it is fixed. Fix: read optional fields with a default in the digest, have
+the monitor write `effort`, and test the digest against the row the monitor really builds.
